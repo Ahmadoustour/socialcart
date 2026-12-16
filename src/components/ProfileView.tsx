@@ -115,15 +115,26 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     title: string;
   } | null>(null);
 
+  const currentUsernameLower = (currentUser.username || '').toLowerCase();
   const myPosts = (posts || []).filter(
-    p => p.userId === currentUser.id || p.author?.username === currentUser.username
+    p =>
+      p.userId === currentUser.id ||
+      p.author?.id === currentUser.id ||
+      (currentUsernameLower && (p.author?.username || '').toLowerCase() === currentUsernameLower)
   );
 
   const myProducts = (products || []).filter(
-    p => p.sellerId === currentUser.id || p.seller?.username === currentUser.username
+    p =>
+      p.sellerId === currentUser.id ||
+      (currentUsernameLower && (p.seller?.username || '').toLowerCase() === currentUsernameLower)
   );
 
-  const totalLikesReceived = myPosts.reduce((acc, p) => acc + (p.likesCount || 0), 0);
+  const getPostLikesCount = (p: Post) =>
+    Array.isArray(p.likedUserIds)
+      ? p.likedUserIds.filter(uid => uid && uid !== 'guest').length
+      : (p.likesCount || 0);
+
+  const totalLikesReceived = myPosts.reduce((acc, p) => acc + getPostLikesCount(p), 0);
   const totalCommentsReceived = myPosts.reduce((acc, p) => acc + ((p.comments && p.comments.length) || 0), 0);
   const totalProductSales = myProducts.reduce((acc, p) => acc + (p.salesCount || 0), 0);
   const totalRevenue = myProducts.reduce((acc, p) => acc + ((p.price || 0) * (p.salesCount || 0)), 0);
@@ -1172,7 +1183,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     <div className="flex items-center gap-3 text-slate-500 dark:text-slate-400">
                       <span className="flex items-center gap-1">
                         <Heart className="w-3.5 h-3.5 text-rose-500 fill-rose-500" />
-                        <span className="font-bold">{post.likesCount}</span>
+                        <span className="font-bold">{getPostLikesCount(post)}</span>
                       </span>
                       <span className="flex items-center gap-1">
                         <MessageCircle className="w-3.5 h-3.5 text-indigo-500" />

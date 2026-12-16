@@ -53,8 +53,10 @@ export function isFakeComment(c: any): boolean {
 export interface MergePostOptions {
   pendingLikePostIds?: Set<string>;
   pendingCommentPostIds?: Set<string>;
+  pendingCreatePostIds?: Set<string>;
   deletedPostIds?: Set<string>;
   deletedCommentIds?: Set<string>;
+  isAuthoritativeSnapshot?: boolean;
 }
 
 function sortCommentsList(comments: any[]): any[] {
@@ -69,7 +71,8 @@ function sortCommentsList(comments: any[]): any[] {
 /**
  * Intelligently merges existing posts in state with incoming remote posts.
  * - Filters out any fake or dummy posts and comments.
- * - Respects in-flight local likes/comments and local deletions to guarantee zero UI flicker.
+ * - Respects in-flight local likes/comments/creations and local deletions to guarantee zero UI flicker.
+ * - Removes posts deleted remotely by another user when merging an authoritative server snapshot.
  * - STABILITY GUARANTEE: Existing posts retain their exact position in the feed;
  *   they will NEVER jump up or down. New posts are sorted deterministically and prepended.
  * - IMMUTABILITY: A post's createdAt timestamp is strictly preserved.
@@ -83,8 +86,10 @@ export function mergePostLists(
   const {
     pendingLikePostIds,
     pendingCommentPostIds,
+    pendingCreatePostIds,
     deletedPostIds,
-    deletedCommentIds
+    deletedCommentIds,
+    isAuthoritativeSnapshot
   } = options;
 
   const isDeletedPost = (id: string) => Boolean(deletedPostIds && deletedPostIds.has(id));
@@ -111,7 +116,9 @@ export function mergePostLists(
     const incoming = incomingMap.get(existing.id);
 
     if (!incoming) {
-      updatedExistingPosts.push(existing);
+      if (!isAuthoritativeSnapshot || (pendingCreatePostIds && pendingCreatePostIds.has(existing.id))) {
+        updatedExistingPosts.push(existing);
+      }
       return;
     }
 

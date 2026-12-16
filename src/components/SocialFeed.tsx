@@ -86,7 +86,9 @@ const PostCard: React.FC<PostCardProps> = React.memo(({
     const trimmed = commentText.trim();
     if (!trimmed) return;
     onAddComment(post.id, trimmed);
-    setCommentText('');
+    if (!isGuest) {
+      setCommentText('');
+    }
   };
 
   return (

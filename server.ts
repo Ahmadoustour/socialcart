@@ -8,7 +8,7 @@ import dotenv from "dotenv";
 dotenv.config();
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 // Enable CORS for Vercel Serverless deployments and preview environments
 app.use((req, res, next) => {
@@ -1145,8 +1145,12 @@ app.get("/api/posts", (req, res) => {
         const cleanComments = sortCommentsDeterministic(
           (Array.isArray(p.comments) ? p.comments : []).filter(c => !isServerFakeComment(c))
         );
-        const cleanLikes = (Array.isArray(p.likedUserIds) ? p.likedUserIds : []).filter(
-          (uid: any) => uid && uid !== "guest"
+        const cleanLikes = Array.from(
+          new Set(
+            (Array.isArray(p.likedUserIds) ? p.likedUserIds : []).filter(
+              (uid: any) => uid && uid !== "guest"
+            )
+          )
         );
         return {
           ...p,
@@ -1236,12 +1240,19 @@ app.post("/api/posts/:id/comments", (req, res) => {
     let postIndex = posts.findIndex(p => p.id === id);
     if (postIndex < 0) {
       if (postFallback && postFallback.id) {
+        const cleanFallbackLikes = Array.from(
+          new Set(
+            (Array.isArray(postFallback.likedUserIds) ? postFallback.likedUserIds : []).filter(
+              (u: any) => u && u !== "guest"
+            )
+          )
+        );
         posts.unshift({
           ...postFallback,
           id,
           comments: [],
-          likedUserIds: (Array.isArray(postFallback.likedUserIds) ? postFallback.likedUserIds : []).filter((u: any) => u && u !== "guest"),
-          likesCount: Array.isArray(postFallback.likedUserIds) ? postFallback.likedUserIds.filter((u: any) => u && u !== "guest").length : 0,
+          likedUserIds: cleanFallbackLikes,
+          likesCount: cleanFallbackLikes.length,
           createdAt: postFallback.createdAt || new Date().toISOString()
         });
         postIndex = 0;
@@ -1268,8 +1279,10 @@ app.post("/api/posts/:id/comments", (req, res) => {
       ...post,
       comments: updatedComments
     };
-    savePostsStore(posts, true);
-    res.json({ success: true, comment: newComment, comments: updatedComments, post: posts[postIndex] });
+    const sortedPosts = sortPostsDeterministic(posts);
+    savePostsStore(sortedPosts, true);
+    const updatedPost = sortedPosts.find(p => p.id === id) || posts[postIndex];
+    res.json({ success: true, comment: newComment, comments: updatedComments, post: updatedPost });
   } catch (error: any) {
     res.status(500).json({ error: error.message || "Failed to add comment" });
   }
@@ -1375,7 +1388,7 @@ app.post("/api/posts/:id/like", (req, res) => {
       }
     }
 
-    likedUserIds = likedUserIds.filter(uid => uid && uid !== "guest");
+    likedUserIds = Array.from(new Set(likedUserIds.filter(uid => uid && uid !== "guest")));
 
     const updatedPost = {
       ...post,
@@ -1383,7 +1396,8 @@ app.post("/api/posts/:id/like", (req, res) => {
       likesCount: likedUserIds.length
     };
     posts[postIndex] = updatedPost;
-    savePostsStore(posts, true);
+    const sortedPosts = sortPostsDeterministic(posts);
+    savePostsStore(sortedPosts, true);
     res.json({
       success: true,
       id: updatedPost.id,
@@ -1392,6 +1406,55 @@ app.post("/api/posts/:id/like", (req, res) => {
     });
   } catch (error: any) {
     res.status(500).json({ error: error.message || "Failed to toggle post like" });
+  }
+});
+
+// Atomic author metadata sync endpoint (never touches likesCount, likedUserIds, or comments)
+app.post("/api/posts/sync-author", (req, res) => {
+  try {
+    const { userId, oldUsername, newUsername, displayName, avatar } = req.body || {};
+    const cleanOld = (oldUsername || "").replace(/^@/, "").toLowerCase().trim();
+    const cleanNew = (newUsername || "").replace(/^@/, "").toLowerCase().trim();
+    const cleanId = (userId || "").trim();
+
+    if (!cleanId && !cleanOld && !cleanNew) {
+      return res.status(400).json({ error: "Missing user identifier" });
+    }
+
+    const posts = [...getPostsStore()];
+    let updatedCount = 0;
+
+    const nextPosts = posts.map(p => {
+      const pUserId = (p.userId || "").trim();
+      const pAuthorId = (p.author?.id || "").trim();
+      const pAuthorUser = (p.author?.username || "").replace(/^@/, "").toLowerCase().trim();
+
+      const isMatch =
+        (cleanId && (pUserId === cleanId || pAuthorId === cleanId)) ||
+        (cleanOld && pAuthorUser === cleanOld) ||
+        (cleanNew && pAuthorUser === cleanNew);
+
+      if (!isMatch) return p;
+
+      updatedCount += 1;
+      return {
+        ...p,
+        author: {
+          ...(p.author || {}),
+          id: p.author?.id || cleanId || undefined,
+          displayName: displayName || p.author?.displayName,
+          username: cleanNew || p.author?.username,
+          avatar: avatar || p.author?.avatar
+        }
+      };
+    });
+
+    if (updatedCount > 0) {
+      savePostsStore(nextPosts, true);
+    }
+    res.json({ success: true, updatedCount });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message || "Failed to sync author metadata" });
   }
 });
 

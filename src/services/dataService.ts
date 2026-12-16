@@ -60,12 +60,14 @@ function sortCommentsDeterministic(comments: any[]): any[] {
   });
 }
 
-export async function fetchRemotePosts(): Promise<Post[]> {
+export async function fetchRemotePostsWithStatus(): Promise<{ posts: Post[]; authoritative: boolean }> {
   let firestorePosts: Post[] = [];
-  
+  let firestoreOk = false;
+
   if (isFirebaseReady()) {
     try {
       const snap = await getDocs(collection(db, 'posts'));
+      firestoreOk = true;
       if (!snap.empty) {
         snap.forEach(d => {
           const data = d.data() as Post;
@@ -81,13 +83,18 @@ export async function fetchRemotePosts(): Promise<Post[]> {
 
   // Fetch server posts
   let serverPosts: Post[] = [];
+  let serverOk = false;
   try {
     const res = await fetch('/api/posts');
     if (res.ok) {
       const data = await res.json();
-      serverPosts = (Array.isArray(data) ? data : (data?.posts || [])).filter(
-        (p: Post) => p && p.id && !deletedPostIds.has(p.id)
-      );
+      const rawArr = Array.isArray(data) ? data : (Array.isArray(data?.posts) ? data.posts : null);
+      if (rawArr) {
+        serverOk = true;
+        serverPosts = rawArr.filter(
+          (p: Post) => p && p.id && !deletedPostIds.has(p.id)
+        );
+      }
     }
   } catch (err) {
     console.warn('Notice: Server posts fetch:', err);
@@ -100,7 +107,7 @@ export async function fetchRemotePosts(): Promise<Post[]> {
       const cleanComments = sortCommentsDeterministic(
         (Array.isArray(p.comments) ? p.comments : []).filter(c => c && c.id && !deletedCommentIds.has(c.id))
       );
-      const cleanLikes = (Array.isArray(p.likedUserIds) ? p.likedUserIds : []).filter(uid => uid && uid !== 'guest');
+      const cleanLikes = Array.from(new Set((Array.isArray(p.likedUserIds) ? p.likedUserIds : []).filter(uid => uid && uid !== 'guest')));
       postMap.set(p.id, {
         ...p,
         comments: cleanComments,
@@ -125,7 +132,7 @@ export async function fetchRemotePosts(): Promise<Post[]> {
         const cleanComments = sortCommentsDeterministic(
           (Array.isArray(p.comments) ? p.comments : []).filter(c => c && c.id && !deletedCommentIds.has(c.id))
         );
-        const cleanLikes = (Array.isArray(p.likedUserIds) ? p.likedUserIds : []).filter(uid => uid && uid !== 'guest');
+        const cleanLikes = Array.from(new Set((Array.isArray(p.likedUserIds) ? p.likedUserIds : []).filter(uid => uid && uid !== 'guest')));
         postMap.set(p.id, {
           ...p,
           comments: cleanComments,
@@ -156,7 +163,12 @@ export async function fetchRemotePosts(): Promise<Post[]> {
     if (timeB !== timeA) return timeB - timeA;
     return String(b.id).localeCompare(String(a.id));
   });
-  return combined;
+  return { posts: combined, authoritative: serverOk || firestoreOk };
+}
+
+export async function fetchRemotePosts(): Promise<Post[]> {
+  const { posts } = await fetchRemotePostsWithStatus();
+  return posts;
 }
 
 export async function addRemoteComment(
@@ -351,7 +363,63 @@ export async function deleteRemotePost(postId: string): Promise<void> {
   }
 }
 
-export function subscribeToRemotePosts(onUpdate: (posts: Post[]) => void): () => void {
+export async function syncRemoteAuthorProfile(params: {
+  userId?: string;
+  oldUsername?: string;
+  newUsername?: string;
+  displayName?: string;
+  avatar?: string;
+}): Promise<void> {
+  bumpPostMutationEpoch();
+
+  if (isFirebaseReady()) {
+    try {
+      const snap = await getDocs(collection(db, 'posts'));
+      const cleanOld = (params.oldUsername || '').replace(/^@/, '').toLowerCase().trim();
+      const cleanNew = (params.newUsername || '').replace(/^@/, '').toLowerCase().trim();
+      const updates: Promise<any>[] = [];
+      snap.forEach(d => {
+        const data = d.data() as Post;
+        const pUser = (data?.author?.username || '').replace(/^@/, '').toLowerCase().trim();
+        const isMatch =
+          (params.userId && (data.userId === params.userId || data.author?.id === params.userId)) ||
+          (cleanOld && pUser === cleanOld) ||
+          (cleanNew && pUser === cleanNew);
+        if (isMatch) {
+          updates.push(
+            updateDoc(doc(db, 'posts', d.id), {
+              author: {
+                ...(data.author || {}),
+                displayName: params.displayName || data.author?.displayName,
+                username: cleanNew || data.author?.username,
+                avatar: params.avatar || data.author?.avatar
+              }
+            }).catch(() => {})
+          );
+        }
+      });
+      await Promise.all(updates);
+    } catch (err) {
+      console.warn('Notice: Firestore author sync:', err);
+    }
+  }
+
+  try {
+    await fetch('/api/posts/sync-author', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params)
+    });
+  } catch (err) {
+    console.warn('Notice: Server author sync:', err);
+  } finally {
+    bumpPostMutationEpoch();
+  }
+}
+
+export function subscribeToRemotePosts(
+  onUpdate: (posts: Post[], isAuthoritative?: boolean) => void
+): () => void {
   let unsubFirestore: Unsubscribe | null = null;
 
   if (isFirebaseReady()) {
@@ -377,7 +445,7 @@ export function subscribeToRemotePosts(onUpdate: (posts: Post[]) => void): () =>
               if (timeB !== timeA) return timeB - timeA;
               return String(b.id).localeCompare(String(a.id));
             });
-            onUpdate(list);
+            onUpdate(list, false);
           }
         }
       }, (err) => {
@@ -401,15 +469,13 @@ export function subscribeToRemotePosts(onUpdate: (posts: Post[]) => void): () =>
           return;
         }
         const filtered = serverPosts.filter(p => p && p.id && !deletedPostIds.has(p.id));
-        if (filtered.length > 0) {
-          const sorted = [...filtered].sort((a, b) => {
-            const timeA = new Date(a.createdAt || 0).getTime() || 0;
-            const timeB = new Date(b.createdAt || 0).getTime() || 0;
-            if (timeB !== timeA) return timeB - timeA;
-            return String(b.id).localeCompare(String(a.id));
-          });
-          onUpdate(sorted);
-        }
+        const sorted = [...filtered].sort((a, b) => {
+          const timeA = new Date(a.createdAt || 0).getTime() || 0;
+          const timeB = new Date(b.createdAt || 0).getTime() || 0;
+          if (timeB !== timeA) return timeB - timeA;
+          return String(b.id).localeCompare(String(a.id));
+        });
+        onUpdate(sorted, true);
       })
       .catch(() => {});
   }, 7000);
