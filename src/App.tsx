@@ -28,6 +28,9 @@ import {
   toggleRemotePostLike,
   deleteRemotePost,
   subscribeToRemotePosts,
+  getDeletedPostIds,
+  getDeletedCommentIds,
+  bumpPostMutationEpoch,
   fetchRemoteProducts,
   saveRemoteProduct,
   deleteRemoteProduct,
@@ -660,22 +663,48 @@ export default function App() {
     } catch {}
   }, []);
 
+  const postsRef = useRef<Post[]>(posts);
+  useEffect(() => {
+    postsRef.current = posts;
+  }, [posts]);
+
+  const pendingLikeCountsRef = useRef<Map<string, number>>(new Map());
+  const pendingCommentCountsRef = useRef<Map<string, number>>(new Map());
+  const likeQueueRef = useRef<Map<string, Promise<void>>>(new Map());
+
+  const getMergePostOptions = useCallback(() => {
+    const pendingLikes = new Set<string>();
+    pendingLikeCountsRef.current.forEach((count, postId) => {
+      if (count > 0) pendingLikes.add(postId);
+    });
+    const pendingComments = new Set<string>();
+    pendingCommentCountsRef.current.forEach((count, postId) => {
+      if (count > 0) pendingComments.add(postId);
+    });
+    return {
+      pendingLikePostIds: pendingLikes,
+      pendingCommentPostIds: pendingComments,
+      deletedPostIds: getDeletedPostIds(),
+      deletedCommentIds: getDeletedCommentIds()
+    };
+  }, []);
+
   // 1. Real-time Subscription and Remote Synchronization for Posts
   useEffect(() => {
     fetchRemotePosts().then(remotePosts => {
       if (Array.isArray(remotePosts) && remotePosts.length > 0) {
-        setPosts(prev => mergePostLists(prev, remotePosts, currentUserRef.current));
+        setPosts(prev => mergePostLists(prev, remotePosts, currentUserRef.current, getMergePostOptions()));
       }
     });
 
     const unsubPosts = subscribeToRemotePosts(updatedPosts => {
       if (Array.isArray(updatedPosts) && updatedPosts.length > 0) {
-        setPosts(prev => mergePostLists(prev, updatedPosts, currentUserRef.current));
+        setPosts(prev => mergePostLists(prev, updatedPosts, currentUserRef.current, getMergePostOptions()));
       }
     });
 
     return () => unsubPosts();
-  }, []);
+  }, [getMergePostOptions]);
 
   // 2. Real-time Subscription and Remote Synchronization for Products
   useEffect(() => {
@@ -1278,109 +1307,184 @@ export default function App() {
     const currentUserId = user.id;
     const currentUsername = (user.username || '').toLowerCase().trim().replace(/^@/, '');
 
-    let willBeLiked = false;
-    let targetPostForServer: Post | null = null;
+    const currentPost = postsRef.current.find(p => p.id === postId);
+    if (!currentPost) return;
 
-    // Optimistic UI toggle
+    const isCurrentlyLiked = isPostLikedByUser(currentPost, user);
+    const willBeLiked = !isCurrentlyLiked;
+
+    const existingLikedUserIds: string[] = (Array.isArray(currentPost.likedUserIds)
+      ? [...currentPost.likedUserIds]
+      : (currentPost.likedByMe ? [currentUserId] : [])).filter(id => id && id !== 'guest');
+
+    let newLikedUserIds: string[];
+    if (isCurrentlyLiked) {
+      newLikedUserIds = existingLikedUserIds.filter(id => {
+        if (!id || id === 'guest') return false;
+        const s = String(id).trim().replace(/^@/, '').toLowerCase();
+        const matchesId = currentUserId && (id === currentUserId || s === currentUserId.toLowerCase());
+        const matchesUser = currentUsername && (s === currentUsername);
+        return !matchesId && !matchesUser;
+      });
+    } else {
+      newLikedUserIds = Array.from(new Set([...existingLikedUserIds, currentUserId])).filter(id => id && id !== 'guest');
+    }
+    const newLikesCount = newLikedUserIds.length;
+
+    const optimisticPost: Post = {
+      ...currentPost,
+      likedUserIds: newLikedUserIds,
+      likedByMe: willBeLiked,
+      likesCount: newLikesCount
+    };
+
+    // Update ref & state synchronously for instant, flicker-free UI
+    bumpPostMutationEpoch();
+    pendingLikeCountsRef.current.set(postId, (pendingLikeCountsRef.current.get(postId) || 0) + 1);
+    postsRef.current = postsRef.current.map(p => (p.id === postId ? optimisticPost : p));
     setPosts(prev => prev.map(p => {
-      if (p.id === postId) {
-        const isCurrentlyLiked = isPostLikedByUser(p, user);
-        willBeLiked = !isCurrentlyLiked;
-
-        const existingLikedUserIds: string[] = (Array.isArray(p.likedUserIds)
-          ? [...p.likedUserIds]
-          : (p.likedByMe ? [currentUserId] : [])).filter(id => id && id !== 'guest');
-
-        let newLikedUserIds: string[];
-        let newLikesCount: number;
-
-        if (isCurrentlyLiked) {
-          // Remove all matching variants of current user id or username
-          newLikedUserIds = existingLikedUserIds.filter(id => {
-            if (!id || id === 'guest') return false;
-            const s = String(id).trim().replace(/^@/, '').toLowerCase();
-            const matchesId = currentUserId && (id === currentUserId || s === currentUserId.toLowerCase());
-            const matchesUser = currentUsername && (s === currentUsername);
-            return !matchesId && !matchesUser;
-          });
-          newLikesCount = Math.max(0, (typeof p.likesCount === 'number' ? p.likesCount : existingLikedUserIds.length) - 1);
-        } else {
-          // Add primary identifier (authenticated user ID)
-          newLikedUserIds = Array.from(new Set([...existingLikedUserIds, currentUserId])).filter(id => id && id !== 'guest');
-          newLikesCount = Math.max(newLikedUserIds.length, (typeof p.likesCount === 'number' ? p.likesCount : 0) + 1);
-        }
-
-        const updated = {
-          ...p,
-          likedUserIds: newLikedUserIds,
-          likedByMe: willBeLiked,
-          likesCount: newLikesCount
-        };
-        targetPostForServer = updated;
-        return updated;
-      }
-      return p;
+      if (p.id !== postId) return p;
+      return {
+        ...p,
+        likedUserIds: newLikedUserIds,
+        likedByMe: willBeLiked,
+        likesCount: newLikesCount
+      };
     }));
 
-    // Server atomic like toggle
-    const serverResult = await toggleRemotePostLike(postId, currentUserId, currentUsername, targetPostForServer);
-    if (serverResult) {
-      setPosts(prev => prev.map(p => {
-        if (p.id === postId) {
-          const isLiked = isPostLikedByUser(serverResult, currentUserRef.current);
-          return {
-            ...p,
-            likedUserIds: serverResult.likedUserIds,
-            likesCount: serverResult.likesCount,
-            likedByMe: isLiked
-          };
+    // Serialize like toggles per postId so rapid clicks always resolve in exact order
+    const prevQueue = likeQueueRef.current.get(postId) || Promise.resolve();
+    const nextQueue = prevQueue
+      .catch(() => {})
+      .then(async () => {
+        try {
+          const serverResult = await toggleRemotePostLike(
+            postId,
+            currentUserId,
+            currentUsername,
+            optimisticPost,
+            willBeLiked
+          );
+          const remaining = Math.max(0, (pendingLikeCountsRef.current.get(postId) || 1) - 1);
+          if (remaining === 0) {
+            pendingLikeCountsRef.current.delete(postId);
+          } else {
+            pendingLikeCountsRef.current.set(postId, remaining);
+          }
+
+          // Only apply server snapshot when this is the final queued like for this post
+          if (serverResult && remaining === 0) {
+            setPosts(prev => prev.map(p => {
+              if (p.id !== postId) return p;
+              const isLiked = isPostLikedByUser(serverResult, currentUserRef.current);
+              return {
+                ...p,
+                likedUserIds: serverResult.likedUserIds,
+                likesCount: serverResult.likesCount,
+                likedByMe: isLiked
+              };
+            }));
+          }
+        } catch (err) {
+          const remaining = Math.max(0, (pendingLikeCountsRef.current.get(postId) || 1) - 1);
+          if (remaining === 0) {
+            pendingLikeCountsRef.current.delete(postId);
+          } else {
+            pendingLikeCountsRef.current.set(postId, remaining);
+          }
+          console.warn('Like sync notice:', err);
         }
-        return p;
-      }));
-    }
+      });
+
+    likeQueueRef.current.set(postId, nextQueue);
+    await nextQueue;
   };
 
   const handleAddComment = async (postId: string, text: string) => {
     const trimmed = text.trim();
     if (!trimmed) return;
 
+    const user = currentUserRef.current;
     const newComment = {
-      id: `c_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-      userId: currentUser.id,
-      username: currentUser.username,
-      userAvatar: currentUser.avatar,
+      id: `c_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`,
+      userId: user.id,
+      username: user.username,
+      userAvatar: user.avatar,
       text: trimmed,
       createdAt: new Date().toISOString()
     };
 
-    let targetPost: Post | null = null;
+    const currentPost = postsRef.current.find(p => p.id === postId);
+    if (!currentPost) return;
+
+    const existingComments = Array.isArray(currentPost.comments) ? currentPost.comments : [];
+    const updatedPost: Post = {
+      ...currentPost,
+      comments: [newComment, ...existingComments.filter(c => c.id !== newComment.id)]
+    };
+
+    bumpPostMutationEpoch();
+    pendingCommentCountsRef.current.set(postId, (pendingCommentCountsRef.current.get(postId) || 0) + 1);
+    postsRef.current = postsRef.current.map(p => (p.id === postId ? updatedPost : p));
     setPosts(prev => prev.map(p => {
-      if (p.id === postId) {
-        const existingComments = Array.isArray(p.comments) ? p.comments : [];
-        const updated = {
-          ...p,
-          comments: [newComment, ...existingComments.filter(c => c.id !== newComment.id)]
-        };
-        targetPost = updated;
-        return updated;
-      }
-      return p;
+      if (p.id !== postId) return p;
+      const prevComments = Array.isArray(p.comments) ? p.comments : [];
+      return {
+        ...p,
+        comments: [newComment, ...prevComments.filter(c => c.id !== newComment.id)]
+      };
     }));
 
-    if (targetPost) {
-      await addRemoteComment(postId, newComment, targetPost);
+    try {
+      const serverRes = await addRemoteComment(postId, newComment, updatedPost);
+      const remaining = Math.max(0, (pendingCommentCountsRef.current.get(postId) || 1) - 1);
+      if (remaining === 0) {
+        pendingCommentCountsRef.current.delete(postId);
+      } else {
+        pendingCommentCountsRef.current.set(postId, remaining);
+      }
+
+      if (serverRes?.comments && remaining === 0) {
+        const deletedCids = getDeletedCommentIds();
+        setPosts(prev => prev.map(p => {
+          if (p.id !== postId) return p;
+          const map = new Map<string, any>();
+          serverRes.comments!.forEach(c => {
+            if (c && c.id && !deletedCids.has(c.id)) map.set(c.id, c);
+          });
+          (p.comments || []).forEach(c => {
+            if (c && c.id && !deletedCids.has(c.id) && !map.has(c.id)) map.set(c.id, c);
+          });
+          const merged = Array.from(map.values()).sort((a, b) => {
+            const tA = new Date(a?.createdAt || 0).getTime() || 0;
+            const tB = new Date(b?.createdAt || 0).getTime() || 0;
+            if (tB !== tA) return tB - tA;
+            return String(b?.id || '').localeCompare(String(a?.id || ''));
+          });
+          return { ...p, comments: merged };
+        }));
+      }
+    } catch (err) {
+      const remaining = Math.max(0, (pendingCommentCountsRef.current.get(postId) || 1) - 1);
+      if (remaining === 0) {
+        pendingCommentCountsRef.current.delete(postId);
+      } else {
+        pendingCommentCountsRef.current.set(postId, remaining);
+      }
+      console.warn('Comment sync notice:', err);
     }
   };
 
   const handleDeleteComment = async (postId: string, commentId: string) => {
+    const user = currentUserRef.current;
     // Check authorization: only the actual comment author can delete their comment
-    const postObj = posts.find(p => p.id === postId);
+    const postObj = postsRef.current.find(p => p.id === postId);
     const commentObj = postObj?.comments?.find(c => c.id === commentId);
     if (!commentObj) return;
 
-    const isCommentAuthor = currentUser && currentUser.id !== 'guest' && (
-      (commentObj.username && currentUser.username && commentObj.username.toLowerCase() === currentUser.username.toLowerCase()) ||
-      (commentObj.userId && currentUser.id && commentObj.userId === currentUser.id)
+    const isCommentAuthor = user && user.id !== 'guest' && (
+      (commentObj.username && user.username && commentObj.username.toLowerCase() === user.username.toLowerCase()) ||
+      (commentObj.userId && user.id && commentObj.userId === user.id)
     );
 
     if (!isCommentAuthor) {
@@ -1388,37 +1492,40 @@ export default function App() {
       return;
     }
 
-    let targetPost: Post | null = null;
+    bumpPostMutationEpoch();
+    postsRef.current = postsRef.current.map(p => (
+      p.id === postId ? { ...p, comments: (p.comments || []).filter(c => c.id !== commentId) } : p
+    ));
     setPosts(prev => prev.map(p => {
       if (p.id === postId) {
-        const updated = {
+        return {
           ...p,
           comments: (p.comments || []).filter(c => c.id !== commentId)
         };
-        targetPost = updated;
-        return updated;
       }
       return p;
     }));
 
-    if (targetPost) {
-      await deleteRemoteComment(postId, commentId, targetPost);
-    }
+    await deleteRemoteComment(postId, commentId, {
+      username: user.username,
+      userId: user.id
+    });
   };
 
   const handleCreatePost = async (title: string, description: string, media: MediaItem[], tags: string[]) => {
-    // Guard against multi-click duplicate submissions
+    // Guard against multi-click duplicate submissions during active save
     if (isCreatingPostRef.current) return;
     isCreatingPostRef.current = true;
-    setTimeout(() => { isCreatingPostRef.current = false; }, 1500);
 
+    const user = currentUserRef.current;
     const newPost: Post = {
-      id: `post_${Date.now()}`,
-      userId: currentUser.id,
+      id: `post_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`,
+      userId: user.id,
       author: {
-        username: currentUser.username,
-        displayName: currentUser.displayName,
-        avatar: currentUser.avatar,
+        id: user.id,
+        username: user.username,
+        displayName: user.displayName,
+        avatar: user.avatar,
         isVerified: true
       },
       title,
@@ -1426,24 +1533,32 @@ export default function App() {
       media,
       likesCount: 0,
       likedByMe: false,
+      likedUserIds: [],
       sharesCount: 0,
       comments: [],
       createdAt: new Date().toISOString(),
       tags
     };
 
-    // Optimistic UI update
-    setPosts(prev => [newPost, ...prev]);
-    setActiveSection('social');
-    setActiveTab('feed');
+    try {
+      bumpPostMutationEpoch();
+      postsRef.current = [newPost, ...postsRef.current];
+      setPosts(prev => [newPost, ...prev.filter(p => p.id !== newPost.id)]);
+      setActiveSection('social');
+      setActiveTab('feed');
 
-    // Remote persistence to Firebase and Express server
-    saveRemotePost(newPost);
+      // Remote persistence to Firebase and Express server
+      await saveRemotePost(newPost);
+    } finally {
+      isCreatingPostRef.current = false;
+    }
   };
 
   const handleDeletePost = async (postId: string) => {
+    bumpPostMutationEpoch();
+    postsRef.current = postsRef.current.filter(p => p.id !== postId);
     setPosts(prev => prev.filter(p => p.id !== postId));
-    deleteRemotePost(postId);
+    await deleteRemotePost(postId);
   };
 
   // 2. Marketplace Handlers

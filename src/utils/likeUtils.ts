@@ -36,9 +36,10 @@ export function isPostLikedByUser(
   const lowerUserId = rawUserId.toLowerCase();
   const cleanUsername = normalizeLikeId(user?.username);
 
-  // If we have a list of liked user IDs, match against current authenticated user
-  if (userIds.length > 0) {
-    const hasMatch = userIds.some(uid => {
+  // If likedUserIds array is present, it is the authoritative source of truth
+  if (Array.isArray(entity.likedUserIds)) {
+    if (userIds.length === 0) return false;
+    return userIds.some(uid => {
       if (!uid || uid === 'guest') return false;
       const rawUid = String(uid).trim();
       const lowerUid = rawUid.toLowerCase();
@@ -54,13 +55,8 @@ export function isPostLikedByUser(
       }
       return false;
     });
-
-    if (hasMatch) return true;
-
-    // Authenticated user is not in the likedUserIds list
-    return false;
   }
 
-  // Fallback to likedByMe ONLY for authenticated users before remote sync finishes
+  // Fallback to likedByMe ONLY if likedUserIds is absent
   return Boolean(entity.likedByMe);
 }

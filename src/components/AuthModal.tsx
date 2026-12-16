@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { 
   X, 
   LogIn, 
@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import { User } from '../types';
 import { auth, googleProvider } from '../lib/firebase';
-import { saveRemoteUser } from '../services/dataService';
+import { saveRemoteUser, isFirebaseReady } from '../services/dataService';
 import { RobotVerification } from './RobotVerification';
 import { 
   signInWithPopup, 
@@ -69,6 +69,23 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isRobotVerified, setIsRobotVerified] = useState(false);
 
+  useEffect(() => {
+    if (isOpen) {
+      setMode(initialMode);
+      setLoginIdentifier('');
+      setLoginPassword('');
+      setRegDisplayName('');
+      setRegUsername('');
+      setRegEmail('');
+      setRegPassword('');
+      setRegConfirmPassword('');
+      setErrorMsg(null);
+      setSuccessMsg(null);
+      setIsSubmitting(false);
+      setIsRobotVerified(false);
+    }
+  }, [isOpen, initialMode]);
+
   if (!isOpen) return null;
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
@@ -112,6 +129,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
 
     try {
+      if (!isFirebaseReady()) {
+        throw { code: 'auth/firebase-not-configured' };
+      }
+
       // 1. Attempt real Firebase Authentication
       const userCredential = await signInWithEmailAndPassword(auth, emailToAuth, loginPassword);
       const fbUser = userCredential.user;
@@ -153,16 +174,18 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       localStorage.setItem('socialcart_registered_users', JSON.stringify(savedUsers));
 
       // Persist to Firebase and server
-      saveRemoteUser(appUser);
+      await saveRemoteUser(appUser);
 
       setSuccessMsg(`أهلاً بك مجدداً يا ${appUser.displayName}! تم تسجيل الدخول بنجاح 🛡️`);
       setTimeout(() => {
         onLoginSuccess(appUser);
         onClose();
         setSuccessMsg(null);
-      }, 600);
+      }, 300);
     } catch (fbErr: any) {
-      console.warn('Firebase Email sign-in:', fbErr);
+      if (fbErr?.code !== 'auth/firebase-not-configured') {
+        console.warn('Firebase Email sign-in:', fbErr);
+      }
 
       // Check locally registered accounts in browser cache
       const savedUsersStr = localStorage.getItem('socialcart_registered_users');
@@ -195,7 +218,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           onLoginSuccess(localMatched);
           onClose();
           setSuccessMsg(null);
-        }, 600);
+        }, 300);
         return;
       }
 
@@ -212,7 +235,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         return;
       }
 
-      if (fbErr.code === 'auth/invalid-credential' || fbErr.code === 'auth/wrong-password' || fbErr.code === 'auth/user-not-found') {
+      if (fbErr.code === 'auth/invalid-credential' || fbErr.code === 'auth/wrong-password' || fbErr.code === 'auth/user-not-found' || fbErr.code === 'auth/firebase-not-configured') {
         setErrorMsg(`بيانات تسجيل الدخول غير صحيحة. متبقي لديك (${5 - nextAttempts}) محاولات.`);
       } else if (fbErr.code === 'auth/invalid-email') {
         setErrorMsg('صيغة البريد الإلكتروني غير صالحة.');
@@ -401,6 +424,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     } catch {}
 
     try {
+      if (!isFirebaseReady()) {
+        throw { code: 'auth/firebase-not-configured' };
+      }
+
       const userCredential = await createUserWithEmailAndPassword(auth, cleanEmail, regPassword);
       const fbUser = userCredential.user;
 
@@ -436,16 +463,18 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       savedUsers.push(newUser);
       localStorage.setItem('socialcart_registered_users', JSON.stringify(savedUsers));
 
-      saveRemoteUser(newUser);
+      await saveRemoteUser(newUser);
 
       setSuccessMsg(`تهانينا يا ${cleanName}! تم إنشاء حسابك الجديد بنجاح 🛡️`);
       setTimeout(() => {
         onLoginSuccess(newUser);
         onClose();
         setSuccessMsg(null);
-      }, 700);
+      }, 300);
     } catch (err: any) {
-      console.warn('Firebase registration error:', err);
+      if (err?.code !== 'auth/firebase-not-configured') {
+        console.warn('Firebase registration error:', err);
+      }
       if (err.code === 'auth/email-already-in-use') {
         setErrorMsg(`⚠️ البريد الإلكتروني (${cleanEmail}) مسجل مسبقاً بالفعل! لا يمكن إنشاء حساب جديد بنفس البريد.`);
       } else if (err.code === 'auth/weak-password') {
@@ -453,8 +482,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       } else if (err.code === 'auth/invalid-email') {
         setErrorMsg('صيغة البريد الإلكتروني غير صالحة.');
       } else {
-        // Fallback local registration ONLY if Firebase network failed AND not an existing user
-        // Double-check local storage again to never create duplicate
+        // Fallback / direct server registration when Firebase is not configured or unavailable
         const freshUsers: User[] = JSON.parse(localStorage.getItem('socialcart_registered_users') || '[]');
         if (freshUsers.some(u => (u.email && u.email.toLowerCase() === cleanEmail) || (u.username && u.username.toLowerCase().replace(/\s+/g, '') === cleanUsername))) {
           setErrorMsg('⚠️ هذا الحساب مسجل مسبقاً! يرجى الانتقال إلى تسجيل الدخول.');
@@ -462,7 +490,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         }
 
         const newUser: User = {
-          id: `usr_${Date.now()}`,
+          id: `usr_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
           username: cleanUsername,
           displayName: cleanName,
           email: cleanEmail,
@@ -479,11 +507,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           twoFactorEnabled: false
         };
 
-        // Ensure local state is immediately assigned to this brand-new user
-        localStorage.setItem('socialcart_user', JSON.stringify(newUser));
-        localStorage.setItem('socialcart_logged_in', 'true');
-
-        // Try backend registration with isRegistration flag
+        // Try backend registration with isRegistration flag BEFORE setting localStorage
         try {
           const srvRes = await fetch('/api/users', {
             method: 'POST',
@@ -501,6 +525,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           console.warn('Backend user registration error:', e);
         }
 
+        localStorage.setItem('socialcart_user', JSON.stringify(newUser));
+        localStorage.setItem('socialcart_logged_in', 'true');
         freshUsers.push(newUser);
         localStorage.setItem('socialcart_registered_users', JSON.stringify(freshUsers));
 
@@ -509,7 +535,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           onLoginSuccess(newUser);
           onClose();
           setSuccessMsg(null);
-        }, 700);
+        }, 300);
       }
     } finally {
       setIsSubmitting(false);

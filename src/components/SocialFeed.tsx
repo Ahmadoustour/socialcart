@@ -36,6 +36,392 @@ interface SocialFeedProps {
   onOpenDirectChat: (username: string, displayName: string, avatar: string) => void;
 }
 
+interface PostCardProps {
+  post: Post;
+  currentUser: User;
+  selectedTag: string | null;
+  isCopied: boolean;
+  activeMediaIdx: number;
+  onSetActiveMediaIndex: (postId: string, idx: number) => void;
+  onSelectTag: (tag: string | null) => void;
+  onLikePost: (postId: string) => void;
+  onAddComment: (postId: string, text: string) => void;
+  onDeleteComment?: (postId: string, commentId: string) => void;
+  onOpenReportModal: (targetType: 'post' | 'product', targetId: string, targetName: string) => void;
+  onOpenDirectChat: (username: string, displayName: string, avatar: string) => void;
+  onOpenLightbox: (
+    mediaList: MediaItem[],
+    initialIndex: number,
+    title?: string,
+    author?: { displayName: string; avatar: string; username?: string }
+  ) => void;
+  onShare: (post: Post) => void;
+}
+
+const PostCard: React.FC<PostCardProps> = React.memo(({
+  post,
+  currentUser,
+  selectedTag,
+  isCopied,
+  activeMediaIdx,
+  onSetActiveMediaIndex,
+  onSelectTag,
+  onLikePost,
+  onAddComment,
+  onDeleteComment,
+  onOpenReportModal,
+  onOpenDirectChat,
+  onOpenLightbox,
+  onShare
+}) => {
+  const [commentText, setCommentText] = useState('');
+  const currentMedia = post.media?.[activeMediaIdx];
+  const isGuest = !currentUser || !currentUser.id || currentUser.id === 'guest' || !currentUser.email;
+  const isLiked = !isGuest && isPostLikedByUser(post, currentUser);
+  const displayLikesCount = Array.isArray(post.likedUserIds)
+    ? post.likedUserIds.filter(uid => uid && uid !== 'guest').length
+    : (typeof post.likesCount === 'number' ? post.likesCount : 0);
+
+  const handleSubmit = () => {
+    const trimmed = commentText.trim();
+    if (!trimmed) return;
+    onAddComment(post.id, trimmed);
+    setCommentText('');
+  };
+
+  return (
+    <article
+      data-post-id={post.id}
+      className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-sm overflow-hidden transition hover:shadow-md"
+    >
+      {/* Header: Author Info */}
+      <div className="p-3 sm:p-4 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+          <img
+            src={post.author?.avatar || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80'}
+            alt={post.author?.displayName || 'مستخدم'}
+            className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl object-cover ring-1 ring-slate-200 dark:ring-slate-700 shrink-0"
+          />
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="font-bold text-xs sm:text-sm text-slate-900 dark:text-white truncate">
+                {post.author?.displayName || 'مستخدم'}
+              </span>
+              {post.author?.isVerified && (
+                <span title="ناشر موثوق" className="inline-flex">
+                  <BadgeCheck className="w-4 h-4 text-emerald-500" />
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-2 text-[11px] text-slate-400">
+              <span
+                onClick={() => onOpenDirectChat(
+                  post.author?.username || 'user',
+                  post.author?.displayName || 'مستخدم',
+                  post.author?.avatar || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80'
+                )}
+                className="hover:text-indigo-600 dark:hover:text-indigo-400 cursor-pointer font-medium"
+              >
+                @{post.author?.username || 'user'}
+              </span>
+              <span>•</span>
+              <span>{formatRelativeTime(post.createdAt, post.id)}</span>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1">
+          <button
+            onClick={() => onOpenDirectChat(
+              post.author?.username || 'user',
+              post.author?.displayName || 'مستخدم',
+              post.author?.avatar || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80'
+            )}
+            className="text-xs text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 font-bold px-2.5 py-1 rounded-lg transition"
+          >
+            مراسلة
+          </button>
+
+          <button
+            onClick={() => onOpenReportModal('post', post.id, post.title)}
+            className="text-slate-400 hover:text-rose-600 p-1.5 rounded-lg transition"
+            title="إبلاغ عن محتوى أو شبهة احتيال"
+          >
+            <ShieldAlert className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+
+      {/* Post Content */}
+      <div className="px-4 pb-3 space-y-2">
+        <h3 className="text-base font-bold text-slate-900 dark:text-white">
+          {post.title}
+        </h3>
+        <p className="text-xs leading-relaxed text-slate-700 dark:text-slate-300 whitespace-pre-line">
+          {post.description}
+        </p>
+
+        {/* Tags */}
+        {post.tags && post.tags.length > 0 && (
+          <div className="flex flex-wrap gap-1.5 pt-1">
+            {post.tags.map((tag, tIdx) => {
+              const cleanTag = tag.trim().replace(/^#/, '');
+              const isSelected = selectedTag?.toLowerCase() === cleanTag.toLowerCase();
+              return (
+                <button
+                  key={tIdx}
+                  type="button"
+                  onClick={() => onSelectTag(isSelected ? null : cleanTag)}
+                  className={`text-[11px] font-semibold px-2 py-0.5 rounded-md transition cursor-pointer ${
+                    isSelected
+                      ? 'bg-indigo-600 text-white shadow-xs'
+                      : 'bg-slate-100 dark:bg-slate-800 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/60'
+                  }`}
+                  title={`تصفية المنشورات حسب الوسم #${cleanTag}`}
+                >
+                  #{cleanTag}
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Media Carousel / Viewer (Images and Videos) */}
+      {post.media && post.media.length > 0 && (
+        <div className="relative bg-slate-950 dark:bg-black overflow-hidden select-none">
+          {currentMedia?.type !== 'video' && currentMedia?.url && (
+            <div
+              className="absolute inset-0 bg-cover bg-center filter blur-2xl opacity-25 scale-110 pointer-events-none"
+              style={{ backgroundImage: `url(${currentMedia.url})` }}
+            />
+          )}
+
+          {currentMedia?.type === 'video' ? (
+            <div className="relative w-full flex items-center justify-center min-h-[260px] max-h-[520px] bg-black/90">
+              <video
+                src={currentMedia.url}
+                controls
+                playsInline
+                className="w-full max-h-[520px] object-contain mx-auto"
+                poster="https://images.unsplash.com/photo-1555066931-4365d14bab8c?w=800&auto=format&fit=crop&q=80"
+              />
+              <button
+                onClick={() => onOpenLightbox(post.media, activeMediaIdx, post.title, post.author)}
+                className="absolute top-3 left-3 bg-black/70 hover:bg-black/90 text-white p-2 rounded-xl backdrop-blur-md border border-white/20 transition hover:scale-105 z-10 cursor-pointer shadow-lg"
+                title="عرض الفيديو بشاشة كاملة ومفردة"
+              >
+                <Maximize2 className="w-4 h-4" />
+              </button>
+            </div>
+          ) : (
+            <div
+              onClick={() => onOpenLightbox(post.media, activeMediaIdx, post.title, post.author)}
+              className="relative w-full flex items-center justify-center min-h-[260px] max-h-[520px] cursor-pointer group/media overflow-hidden"
+              title="انقر لرؤية الصورة لوحدها بالحجم الكامل"
+            >
+              <img
+                src={currentMedia?.url}
+                alt={post.title || 'صورة المنشور'}
+                className="relative z-10 w-auto h-auto max-w-full max-h-[520px] object-contain mx-auto transition-transform duration-300 group-hover/media:scale-[1.015]"
+              />
+
+              <div className="absolute inset-0 z-20 bg-black/30 opacity-0 group-hover/media:opacity-100 transition-opacity duration-200 flex items-center justify-center pointer-events-none">
+                <div className="bg-slate-900/90 backdrop-blur-md text-white text-xs font-bold px-4 py-2 rounded-full flex items-center gap-2 shadow-2xl border border-white/20">
+                  <Maximize2 className="w-4 h-4 text-indigo-400" />
+                  <span>انقر لرؤية الصورة بالحجم الكامل</span>
+                </div>
+              </div>
+
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenLightbox(post.media, activeMediaIdx, post.title, post.author);
+                }}
+                className="absolute top-3 left-3 z-30 bg-black/60 hover:bg-black/90 text-white p-2 rounded-xl backdrop-blur-md border border-white/20 transition hover:scale-105 cursor-pointer shadow-lg"
+                title="تكبير وعرض بالحجم الكامل"
+              >
+                <Maximize2 className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
+          {post.media.length > 1 && (
+            <div className="absolute bottom-2 left-3 text-[11px] bg-slate-900/80 backdrop-blur-sm text-white px-2.5 py-1 rounded-full font-bold pointer-events-none z-20 shadow-md">
+              <span>{activeMediaIdx + 1} / {post.media.length}</span>
+            </div>
+          )}
+
+          {post.media.length > 1 && (
+            <div className="p-2 bg-slate-950/90 flex items-center justify-center gap-2 overflow-x-auto border-t border-white/10 z-20">
+              {post.media.map((med, mIdx) => (
+                <button
+                  key={med.id || mIdx}
+                  onClick={() => onSetActiveMediaIndex(post.id, mIdx)}
+                  className={`relative w-12 h-12 rounded-lg overflow-hidden border-2 transition shrink-0 cursor-pointer ${
+                    activeMediaIdx === mIdx ? 'border-indigo-500 scale-105 ring-2 ring-indigo-500/50' : 'border-transparent opacity-60 hover:opacity-100'
+                  }`}
+                >
+                  {med.type === 'video' ? (
+                    <div className="w-full h-full bg-slate-800 flex items-center justify-center text-white">
+                      <Play className="w-4 h-4 fill-white" />
+                    </div>
+                  ) : (
+                    <img src={med.url} alt="" className="w-full h-full object-cover" />
+                  )}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Action Stats Bar */}
+      <div className="px-4 py-2.5 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+        <span className="font-semibold flex items-center gap-1.5">
+          <span className={`inline-block transition-transform duration-150 ${isLiked ? 'scale-110' : ''}`}>❤️</span>
+          <span data-testid={`likes-count-${post.id}`}>{displayLikesCount} إعجاب</span>
+        </span>
+        <div className="flex items-center gap-3">
+          <span data-testid={`comments-count-${post.id}`}>💬 {(post.comments || []).length} تعليق</span>
+          <span>🔗 {post.sharesCount || 0} مشاركة</span>
+        </div>
+      </div>
+
+      {/* Buttons Bar */}
+      <div className="px-2 sm:px-4 py-2 border-t border-slate-100 dark:border-slate-800 grid grid-cols-3 gap-1 sm:gap-2">
+        <button
+          type="button"
+          onClick={() => onLikePost(post.id)}
+          data-testid={`like-btn-${post.id}`}
+          className={`py-2 rounded-xl text-[11px] sm:text-xs font-bold flex items-center justify-center gap-1 sm:gap-1.5 transition cursor-pointer select-none active:scale-95 ${
+            isLiked
+              ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400'
+              : 'hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300'
+          }`}
+        >
+          <Heart className={`w-3.5 h-3.5 sm:w-4 sm:h-4 transition-transform duration-150 ${isLiked ? 'fill-rose-500 text-rose-500 scale-110' : ''}`} />
+          <span>{isLiked ? 'معجب' : 'أعجبني'}</span>
+        </button>
+
+        <button
+          onClick={() => {
+            const el = document.getElementById(`comment-input-${post.id}`);
+            el?.focus();
+          }}
+          className="py-2 rounded-xl text-[11px] sm:text-xs font-bold hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center justify-center gap-1 sm:gap-1.5 transition"
+        >
+          <MessageCircle className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+          <span>تعليق</span>
+        </button>
+
+        <button
+          onClick={() => onShare(post)}
+          className="py-2 rounded-xl text-[11px] sm:text-xs font-bold hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center justify-center gap-1 sm:gap-1.5 transition"
+        >
+          {isCopied ? (
+            <>
+              <Check className="w-4 h-4 text-emerald-500" />
+              <span className="text-emerald-600 dark:text-emerald-400">تم النسخ!</span>
+            </>
+          ) : (
+            <>
+              <Share2 className="w-4 h-4" />
+              <span>مشاركة</span>
+            </>
+          )}
+        </button>
+      </div>
+
+      {/* Comments Section */}
+      <div className="bg-slate-50 dark:bg-slate-800/40 p-4 border-t border-slate-100 dark:border-slate-800 space-y-3">
+        <div className="flex items-center gap-2">
+          <img
+            src={currentUser.avatar}
+            alt={currentUser.displayName}
+            className="w-8 h-8 rounded-lg object-cover ring-1 ring-slate-200 dark:ring-slate-700"
+          />
+          <input
+            id={`comment-input-${post.id}`}
+            type="text"
+            value={commentText}
+            onChange={(e) => setCommentText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') handleSubmit();
+            }}
+            placeholder="اكتب تعليقاً محترماً باسمك..."
+            className="flex-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs outline-none focus:ring-2 focus:ring-indigo-500 dark:text-white"
+          />
+          <button
+            type="button"
+            onClick={handleSubmit}
+            className="bg-indigo-600 hover:bg-indigo-700 text-white p-2 rounded-xl transition"
+            title="إرسال التعليق"
+          >
+            <Send className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        <div className="space-y-2">
+          {post.comments && post.comments.length > 0 ? (
+            post.comments.map(comment => {
+              const canDelete = currentUser && currentUser.id !== 'guest' && (
+                (comment.username && currentUser.username && comment.username.toLowerCase() === currentUser.username.toLowerCase()) ||
+                (comment.userId && currentUser.id && comment.userId === currentUser.id)
+              );
+
+              return (
+                <div
+                  key={comment.id}
+                  className="bg-white dark:bg-slate-900 p-2.5 rounded-xl border border-slate-200/80 dark:border-slate-800 flex items-start gap-2.5 group"
+                >
+                  <img
+                    src={comment.userAvatar}
+                    alt={comment.username}
+                    onClick={() => onOpenDirectChat(comment.username, comment.username, comment.userAvatar)}
+                    className="w-7 h-7 rounded-lg object-cover ring-1 ring-slate-200 dark:ring-slate-700 mt-0.5 cursor-pointer hover:opacity-80 transition shrink-0"
+                    title={`مراسلة @${comment.username}`}
+                  />
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center justify-between">
+                      <span
+                        onClick={() => onOpenDirectChat(comment.username, comment.username, comment.userAvatar)}
+                        className="font-bold text-[11px] text-slate-800 dark:text-slate-200 cursor-pointer hover:text-indigo-600 dark:hover:text-indigo-400 transition"
+                      >
+                        @{comment.username}
+                      </span>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span className="text-[10px] text-slate-400">{formatRelativeTime(comment.createdAt, comment.id)}</span>
+                        {canDelete && onDeleteComment && (
+                          <button
+                            type="button"
+                            onClick={() => onDeleteComment(post.id, comment.id)}
+                            className="text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 p-1 rounded-md transition"
+                            title="حذف هذا التعليق"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5 whitespace-pre-wrap break-words">
+                      {comment.text}
+                    </p>
+                  </div>
+                </div>
+              );
+            })
+          ) : (
+            <p className="text-center text-[11px] text-slate-400 py-1">
+              كن أول من يترك تعليقاً على هذا المنشور!
+            </p>
+          )}
+        </div>
+      </div>
+    </article>
+  );
+});
+
 export const SocialFeed: React.FC<SocialFeedProps> = ({
   posts,
   currentUser,
@@ -46,11 +432,41 @@ export const SocialFeed: React.FC<SocialFeedProps> = ({
   onOpenReportModal,
   onOpenDirectChat
 }) => {
-  const [commentInputs, setCommentInputs] = useState<Record<string, string>>({});
   const [copiedPostId, setCopiedPostId] = useState<string | null>(null);
   const [activeMediaIndex, setActiveMediaIndex] = useState<Record<string, number>>({});
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedTag, setSelectedTag] = useState<string | null>(null);
+
+  const callbacksRef = React.useRef({
+    onLikePost,
+    onAddComment,
+    onDeleteComment,
+    onOpenReportModal,
+    onOpenDirectChat
+  });
+  callbacksRef.current = {
+    onLikePost,
+    onAddComment,
+    onDeleteComment,
+    onOpenReportModal,
+    onOpenDirectChat
+  };
+
+  const stableLikePost = React.useCallback((postId: string) => callbacksRef.current.onLikePost(postId), []);
+  const stableAddComment = React.useCallback((postId: string, text: string) => callbacksRef.current.onAddComment(postId, text), []);
+  const stableDeleteComment = React.useCallback((postId: string, commentId: string) => {
+    callbacksRef.current.onDeleteComment?.(postId, commentId);
+  }, []);
+  const stableOpenReportModal = React.useCallback(
+    (targetType: 'post' | 'product', targetId: string, targetName: string) =>
+      callbacksRef.current.onOpenReportModal(targetType, targetId, targetName),
+    []
+  );
+  const stableOpenDirectChat = React.useCallback(
+    (username: string, displayName: string, avatar: string) =>
+      callbacksRef.current.onOpenDirectChat(username, displayName, avatar),
+    []
+  );
   
   // Auto-refresh relative times ('منذ ساعة', 'منذ 6 ساعات', etc.) every 30 seconds
   const [, setTimeTick] = useState(0);
@@ -115,7 +531,7 @@ export const SocialFeed: React.FC<SocialFeedProps> = ({
     initialIndex: 0
   });
 
-  const handleOpenLightbox = (
+  const handleOpenLightbox = React.useCallback((
     mediaList: MediaItem[], 
     initialIndex: number, 
     title?: string, 
@@ -128,57 +544,18 @@ export const SocialFeed: React.FC<SocialFeedProps> = ({
       title,
       author
     });
-  };
+  }, []);
 
-  const handleCommentSubmit = (postId: string) => {
-    const text = commentInputs[postId]?.trim();
-    if (!text) return;
-    onAddComment(postId, text);
-    setCommentInputs(prev => ({ ...prev, [postId]: '' }));
-  };
+  const handleSetActiveMediaIndex = React.useCallback((postId: string, idx: number) => {
+    setActiveMediaIndex(prev => ({ ...prev, [postId]: idx }));
+  }, []);
 
-  const handleShare = (post: Post) => {
+  const handleShare = React.useCallback((post: Post) => {
     const shareUrl = `${window.location.origin}/?post=${post.id}`;
     navigator.clipboard.writeText(shareUrl);
     setCopiedPostId(post.id);
     setTimeout(() => setCopiedPostId(null), 2500);
-  };
-
-  // Instant optimistic like cache for 0ms zero-latency user experience
-  const [optimisticLikes, setOptimisticLikes] = useState<Record<string, { isLiked: boolean; count: number }>>({});
-
-  const handleInstantLike = (postId: string) => {
-    const isGuest = !currentUser || !currentUser.id || currentUser.id === 'guest' || !currentUser.email;
-    if (isGuest) {
-      onLikePost(postId);
-      return;
-    }
-
-    const post = posts.find(p => p.id === postId);
-    if (!post) {
-      onLikePost(postId);
-      return;
-    }
-
-    const baseIsLiked = !isGuest && isPostLikedByUser(post, currentUser);
-    const baseCount = typeof post.likesCount === 'number' ? post.likesCount : 0;
-
-    const currentEntry = optimisticLikes[postId];
-    const currentIsLiked = currentEntry !== undefined ? currentEntry.isLiked : baseIsLiked;
-    const currentCount = currentEntry !== undefined ? currentEntry.count : baseCount;
-
-    const nextIsLiked = !currentIsLiked;
-    const nextCount = Math.max(0, currentCount + (nextIsLiked ? 1 : -1));
-
-    // Zero-millisecond instantaneous visual response!
-    setOptimisticLikes(prev => ({
-      ...prev,
-      [postId]: { isLiked: nextIsLiked, count: nextCount }
-    }));
-
-    // Trigger state & server synchronization in background
-    onLikePost(postId);
-  };
+  }, []);
 
   return (
     <div className="w-full max-w-7xl mx-auto pb-12 animate-fadeIn overflow-x-hidden">
@@ -339,359 +716,26 @@ export const SocialFeed: React.FC<SocialFeedProps> = ({
             )}
           </div>
         ) : (
-          filteredPosts.map(post => {
-          const activeIndex = activeMediaIndex[post.id] || 0;
-          const currentMedia = post.media?.[activeIndex];
-          const isGuest = !currentUser || !currentUser.id || currentUser.id === 'guest' || !currentUser.email;
-          const baseIsLiked = !isGuest && isPostLikedByUser(post, currentUser);
-          const baseCount = typeof post.likesCount === 'number' ? post.likesCount : 0;
-
-          const opt = optimisticLikes[post.id];
-          const isLiked = isGuest ? false : (opt !== undefined ? opt.isLiked : baseIsLiked);
-          const displayLikesCount = opt !== undefined ? opt.count : baseCount;
-
-          return (
-            <article 
+          filteredPosts.map(post => (
+            <PostCard
               key={post.id}
-              className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-sm overflow-hidden transition hover:shadow-md"
-            >
-              {/* Header: Author Info */}
-              <div className="p-3 sm:p-4 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
-                  <img
-                    src={post.author?.avatar || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80'}
-                    alt={post.author?.displayName || 'مستخدم'}
-                    className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl object-cover ring-1 ring-slate-200 dark:ring-slate-700 shrink-0"
-                  />
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span className="font-bold text-xs sm:text-sm text-slate-900 dark:text-white truncate">
-                        {post.author?.displayName || 'مستخدم'}
-                      </span>
-                      {post.author?.isVerified && (
-                        <span title="ناشر موثوق" className="inline-flex">
-                          <BadgeCheck className="w-4 h-4 text-emerald-500" />
-                        </span>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-2 text-[11px] text-slate-400">
-                      <span 
-                        onClick={() => onOpenDirectChat(
-                          post.author?.username || 'user',
-                          post.author?.displayName || 'مستخدم',
-                          post.author?.avatar || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80'
-                        )}
-                        className="hover:text-indigo-600 dark:hover:text-indigo-400 cursor-pointer font-medium"
-                      >
-                        @{post.author?.username || 'user'}
-                      </span>
-                      <span>•</span>
-                      <span>{formatRelativeTime(post.createdAt, post.id)}</span>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-1">
-                  <button
-                    onClick={() => onOpenDirectChat(
-                      post.author?.username || 'user',
-                      post.author?.displayName || 'مستخدم',
-                      post.author?.avatar || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80'
-                    )}
-                    className="text-xs text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 font-bold px-2.5 py-1 rounded-lg transition"
-                  >
-                    مراسلة
-                  </button>
-
-                  <button
-                    onClick={() => onOpenReportModal('post', post.id, post.title)}
-                    className="text-slate-400 hover:text-rose-600 p-1.5 rounded-lg transition"
-                    title="إبلاغ عن محتوى أو شبهة احتيال"
-                  >
-                    <ShieldAlert className="w-4 h-4" />
-                  </button>
-                </div>
-              </div>
-
-              {/* Post Content */}
-              <div className="px-4 pb-3 space-y-2">
-                <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                  {post.title}
-                </h3>
-                <p className="text-xs leading-relaxed text-slate-700 dark:text-slate-300 whitespace-pre-line">
-                  {post.description}
-                </p>
-
-                {/* Tags */}
-                {post.tags && post.tags.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5 pt-1">
-                    {post.tags.map((tag, tIdx) => {
-                      const cleanTag = tag.trim().replace(/^#/, '');
-                      const isSelected = selectedTag?.toLowerCase() === cleanTag.toLowerCase();
-                      return (
-                        <button 
-                          key={tIdx} 
-                          type="button"
-                          onClick={() => setSelectedTag(isSelected ? null : cleanTag)}
-                          className={`text-[11px] font-semibold px-2 py-0.5 rounded-md transition cursor-pointer ${
-                            isSelected
-                              ? 'bg-indigo-600 text-white shadow-xs'
-                              : 'bg-slate-100 dark:bg-slate-800 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/60'
-                          }`}
-                          title={`تصفية المنشورات حسب الوسم #${cleanTag}`}
-                        >
-                          #{cleanTag}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
-              {/* Media Carousel / Viewer (Images and Videos) */}
-              {post.media && post.media.length > 0 && (
-                <div className="relative bg-slate-950 dark:bg-black overflow-hidden select-none">
-                  {/* Ambient blurred backdrop for seamless edge aesthetics */}
-                  {currentMedia?.type !== 'video' && currentMedia?.url && (
-                    <div 
-                      className="absolute inset-0 bg-cover bg-center filter blur-2xl opacity-25 scale-110 pointer-events-none"
-                      style={{ backgroundImage: `url(${currentMedia.url})` }}
-                    />
-                  )}
-
-                  {/* Media Content with Natural Responsive Aspect Ratio */}
-                  {currentMedia?.type === 'video' ? (
-                    <div className="relative w-full flex items-center justify-center min-h-[260px] max-h-[520px] bg-black/90">
-                      <video
-                        src={currentMedia.url}
-                        controls
-                        playsInline
-                        className="w-full max-h-[520px] object-contain mx-auto"
-                        poster="https://images.unsplash.com/photo-1555066931-4365d14bab8c?w=800&auto=format&fit=crop&q=80"
-                      />
-                      {/* Fullscreen lightbox button for video */}
-                      <button
-                        onClick={() => handleOpenLightbox(post.media, activeIndex, post.title, post.author)}
-                        className="absolute top-3 left-3 bg-black/70 hover:bg-black/90 text-white p-2 rounded-xl backdrop-blur-md border border-white/20 transition hover:scale-105 z-10 cursor-pointer shadow-lg"
-                        title="عرض الفيديو بشاشة كاملة ومفردة"
-                      >
-                        <Maximize2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  ) : (
-                    <div 
-                      onClick={() => handleOpenLightbox(post.media, activeIndex, post.title, post.author)}
-                      className="relative w-full flex items-center justify-center min-h-[260px] max-h-[520px] cursor-pointer group/media overflow-hidden"
-                      title="انقر لرؤية الصورة لوحدها بالحجم الكامل"
-                    >
-                      <img
-                        src={currentMedia?.url}
-                        alt={post.title || 'صورة المنشور'}
-                        className="relative z-10 w-auto h-auto max-w-full max-h-[520px] object-contain mx-auto transition-transform duration-300 group-hover/media:scale-[1.015]"
-                      />
-
-                      {/* Hover Hint Overlay */}
-                      <div className="absolute inset-0 z-20 bg-black/30 opacity-0 group-hover/media:opacity-100 transition-opacity duration-200 flex items-center justify-center pointer-events-none">
-                        <div className="bg-slate-900/90 backdrop-blur-md text-white text-xs font-bold px-4 py-2 rounded-full flex items-center gap-2 shadow-2xl border border-white/20">
-                          <Maximize2 className="w-4 h-4 text-indigo-400" />
-                          <span>انقر لرؤية الصورة بالحجم الكامل</span>
-                        </div>
-                      </div>
-
-                      {/* Quick Expand Button in corner */}
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleOpenLightbox(post.media, activeIndex, post.title, post.author);
-                        }}
-                        className="absolute top-3 left-3 z-30 bg-black/60 hover:bg-black/90 text-white p-2 rounded-xl backdrop-blur-md border border-white/20 transition hover:scale-105 cursor-pointer shadow-lg"
-                        title="تكبير وعرض بالحجم الكامل"
-                      >
-                        <Maximize2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  )}
-
-                  {/* Multiple Media Counter Badge Only (no filenames or captions) */}
-                  {post.media.length > 1 && (
-                    <div className="absolute bottom-2 left-3 text-[11px] bg-slate-900/80 backdrop-blur-sm text-white px-2.5 py-1 rounded-full font-bold pointer-events-none z-20 shadow-md">
-                      <span>{activeIndex + 1} / {post.media.length}</span>
-                    </div>
-                  )}
-
-                  {/* Thumbnails Navigator if multiple media items */}
-                  {post.media.length > 1 && (
-                    <div className="p-2 bg-slate-950/90 flex items-center justify-center gap-2 overflow-x-auto border-t border-white/10 z-20">
-                      {post.media.map((med, mIdx) => (
-                        <button
-                          key={med.id || mIdx}
-                          onClick={() => setActiveMediaIndex(prev => ({ ...prev, [post.id]: mIdx }))}
-                          className={`relative w-12 h-12 rounded-lg overflow-hidden border-2 transition shrink-0 cursor-pointer ${
-                            activeIndex === mIdx ? 'border-indigo-500 scale-105 ring-2 ring-indigo-500/50' : 'border-transparent opacity-60 hover:opacity-100'
-                          }`}
-                        >
-                          {med.type === 'video' ? (
-                            <div className="w-full h-full bg-slate-800 flex items-center justify-center text-white">
-                              <Play className="w-4 h-4 fill-white" />
-                            </div>
-                          ) : (
-                            <img src={med.url} alt="" className="w-full h-full object-cover" />
-                          )}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* Action Stats Bar */}
-              <div className="px-4 py-2.5 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-                <span className="font-semibold flex items-center gap-1.5">
-                  <span className={`inline-block transition-transform duration-150 ${isLiked ? 'scale-110' : ''}`}>❤️</span>
-                  <span>{displayLikesCount} إعجاب</span>
-                </span>
-                <div className="flex items-center gap-3">
-                  <span>💬 {(post.comments || []).length} تعليق</span>
-                  <span>🔗 {post.sharesCount || 0} مشاركة</span>
-                </div>
-              </div>
-
-              {/* Buttons Bar */}
-              <div className="px-2 sm:px-4 py-2 border-t border-slate-100 dark:border-slate-800 grid grid-cols-3 gap-1 sm:gap-2">
-                <button
-                  type="button"
-                  onClick={() => handleInstantLike(post.id)}
-                  className={`py-2 rounded-xl text-[11px] sm:text-xs font-bold flex items-center justify-center gap-1 sm:gap-1.5 transition cursor-pointer select-none active:scale-95 ${
-                    isLiked
-                      ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400'
-                      : 'hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300'
-                  }`}
-                >
-                  <Heart className={`w-3.5 h-3.5 sm:w-4 sm:h-4 transition-transform duration-150 ${isLiked ? 'fill-rose-500 text-rose-500 scale-110' : ''}`} />
-                  <span>{isLiked ? 'معجب' : 'أعجبني'}</span>
-                </button>
-
-                <button
-                  onClick={() => {
-                    const el = document.getElementById(`comment-input-${post.id}`);
-                    el?.focus();
-                  }}
-                  className="py-2 rounded-xl text-[11px] sm:text-xs font-bold hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center justify-center gap-1 sm:gap-1.5 transition"
-                >
-                  <MessageCircle className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-                  <span>تعليق</span>
-                </button>
-
-                <button
-                  onClick={() => handleShare(post)}
-                  className="py-2 rounded-xl text-[11px] sm:text-xs font-bold hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center justify-center gap-1 sm:gap-1.5 transition"
-                >
-                  {copiedPostId === post.id ? (
-                    <>
-                      <Check className="w-4 h-4 text-emerald-500" />
-                      <span className="text-emerald-600 dark:text-emerald-400">تم النسخ!</span>
-                    </>
-                  ) : (
-                    <>
-                      <Share2 className="w-4 h-4" />
-                      <span>مشاركة</span>
-                    </>
-                  )}
-                </button>
-              </div>
-
-              {/* Comments Section */}
-              <div className="bg-slate-50 dark:bg-slate-800/40 p-4 border-t border-slate-100 dark:border-slate-800 space-y-3">
-                {/* Add comment input */}
-                <div className="flex items-center gap-2">
-                  <img
-                    src={currentUser.avatar}
-                    alt={currentUser.displayName}
-                    className="w-8 h-8 rounded-lg object-cover ring-1 ring-slate-200 dark:ring-slate-700"
-                  />
-                  <input
-                    id={`comment-input-${post.id}`}
-                    type="text"
-                    value={commentInputs[post.id] || ''}
-                    onChange={(e) => setCommentInputs({ ...commentInputs, [post.id]: e.target.value })}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') handleCommentSubmit(post.id);
-                    }}
-                    placeholder="اكتب تعليقاً محترماً باسمك..."
-                    className="flex-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs outline-none focus:ring-2 focus:ring-indigo-500 dark:text-white"
-                  />
-                  <button
-                    onClick={() => handleCommentSubmit(post.id)}
-                    className="bg-indigo-600 hover:bg-indigo-700 text-white p-2 rounded-xl transition"
-                    title="إرسال التعليق"
-                  >
-                    <Send className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-
-                {/* Comments list */}
-                <div className="space-y-2">
-                  {post.comments && post.comments.length > 0 ? (
-                    post.comments.map(comment => {
-                      // Strictly restrict comment deletion to the comment author only
-                      const canDelete = currentUser && currentUser.id !== 'guest' && (
-                        (comment.username && currentUser.username && comment.username.toLowerCase() === currentUser.username.toLowerCase()) ||
-                        (comment.userId && currentUser.id && comment.userId === currentUser.id)
-                      );
-
-                      return (
-                        <div 
-                          key={comment.id}
-                          className="bg-white dark:bg-slate-900 p-2.5 rounded-xl border border-slate-200/80 dark:border-slate-800 flex items-start gap-2.5 group"
-                        >
-                          <img
-                            src={comment.userAvatar}
-                            alt={comment.username}
-                            onClick={() => onOpenDirectChat(comment.username, comment.username, comment.userAvatar)}
-                            className="w-7 h-7 rounded-lg object-cover ring-1 ring-slate-200 dark:ring-slate-700 mt-0.5 cursor-pointer hover:opacity-80 transition shrink-0"
-                            title={`مراسلة @${comment.username}`}
-                          />
-                          <div className="flex-1 min-w-0">
-                            <div className="flex items-center justify-between">
-                              <span 
-                                onClick={() => onOpenDirectChat(comment.username, comment.username, comment.userAvatar)}
-                                className="font-bold text-[11px] text-slate-800 dark:text-slate-200 cursor-pointer hover:text-indigo-600 dark:hover:text-indigo-400 transition"
-                              >
-                                @{comment.username}
-                              </span>
-                              <div className="flex items-center gap-1.5 shrink-0">
-                                <span className="text-[10px] text-slate-400">{formatRelativeTime(comment.createdAt, comment.id)}</span>
-                                {canDelete && onDeleteComment && (
-                                  <button
-                                    type="button"
-                                    onClick={() => onDeleteComment(post.id, comment.id)}
-                                    className="text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 p-1 rounded-md transition"
-                                    title="حذف هذا التعليق"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </button>
-                                )}
-                              </div>
-                            </div>
-                            <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5 whitespace-pre-wrap break-words">
-                              {comment.text}
-                            </p>
-                          </div>
-                        </div>
-                      );
-                    })
-                  ) : (
-                    <p className="text-center text-[11px] text-slate-400 py-1">
-                      كن أول من يترك تعليقاً على هذا المنشور!
-                    </p>
-                  )}
-                </div>
-              </div>
-
-            </article>
-          );
-        })
-      )}
+              post={post}
+              currentUser={currentUser}
+              selectedTag={selectedTag}
+              isCopied={copiedPostId === post.id}
+              activeMediaIdx={activeMediaIndex[post.id] || 0}
+              onSetActiveMediaIndex={handleSetActiveMediaIndex}
+              onSelectTag={setSelectedTag}
+              onLikePost={stableLikePost}
+              onAddComment={stableAddComment}
+              onDeleteComment={onDeleteComment ? stableDeleteComment : undefined}
+              onOpenReportModal={stableOpenReportModal}
+              onOpenDirectChat={stableOpenDirectChat}
+              onOpenLightbox={handleOpenLightbox}
+              onShare={handleShare}
+            />
+          ))
+        )}
           </div>
         </div>
 

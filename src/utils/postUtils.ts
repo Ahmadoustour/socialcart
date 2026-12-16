@@ -50,25 +50,56 @@ export function isFakeComment(c: any): boolean {
   return false;
 }
 
+export interface MergePostOptions {
+  pendingLikePostIds?: Set<string>;
+  pendingCommentPostIds?: Set<string>;
+  deletedPostIds?: Set<string>;
+  deletedCommentIds?: Set<string>;
+}
+
+function sortCommentsList(comments: any[]): any[] {
+  return [...comments].sort((a, b) => {
+    const tA = new Date(a?.createdAt || 0).getTime() || 0;
+    const tB = new Date(b?.createdAt || 0).getTime() || 0;
+    if (tB !== tA) return tB - tA;
+    return String(b?.id || '').localeCompare(String(a?.id || ''));
+  });
+}
+
 /**
  * Intelligently merges existing posts in state with incoming remote posts.
  * - Filters out any fake or dummy posts and comments.
- * - Prevents losing newly added comments or likes during background sync.
+ * - Respects in-flight local likes/comments and local deletions to guarantee zero UI flicker.
  * - STABILITY GUARANTEE: Existing posts retain their exact position in the feed;
  *   they will NEVER jump up or down. New posts are sorted deterministically and prepended.
  * - IMMUTABILITY: A post's createdAt timestamp is strictly preserved.
  */
-export function mergePostLists(currentPosts: Post[], incomingPosts: Post[], activeUser: User): Post[] {
+export function mergePostLists(
+  currentPosts: Post[],
+  incomingPosts: Post[],
+  activeUser: User,
+  options: MergePostOptions = {}
+): Post[] {
+  const {
+    pendingLikePostIds,
+    pendingCommentPostIds,
+    deletedPostIds,
+    deletedCommentIds
+  } = options;
+
+  const isDeletedPost = (id: string) => Boolean(deletedPostIds && deletedPostIds.has(id));
+  const isDeletedComment = (id: string) => Boolean(deletedCommentIds && deletedCommentIds.has(id));
+
   const currentPostMap = new Map<string, Post>();
   currentPosts.forEach(p => {
-    if (p && p.id && !isFakePost(p)) {
+    if (p && p.id && !isFakePost(p) && !isDeletedPost(p.id)) {
       currentPostMap.set(p.id, p);
     }
   });
 
   const incomingMap = new Map<string, Post>();
   incomingPosts.forEach(p => {
-    if (p && p.id && !isFakePost(p)) {
+    if (p && p.id && !isFakePost(p) && !isDeletedPost(p.id)) {
       incomingMap.set(p.id, p);
     }
   });
@@ -76,7 +107,7 @@ export function mergePostLists(currentPosts: Post[], incomingPosts: Post[], acti
   // 1. Update existing posts while strictly PRESERVING their exact position in the feed
   const updatedExistingPosts: Post[] = [];
   currentPosts.forEach(existing => {
-    if (!existing || !existing.id || isFakePost(existing)) return;
+    if (!existing || !existing.id || isFakePost(existing) || isDeletedPost(existing.id)) return;
     const incoming = incomingMap.get(existing.id);
 
     if (!incoming) {
@@ -84,26 +115,47 @@ export function mergePostLists(currentPosts: Post[], incomingPosts: Post[], acti
       return;
     }
 
-    // Merge comments
-    const existingComments = (Array.isArray(existing.comments) ? existing.comments : []).filter(c => !isFakeComment(c));
-    const incomingComments = (Array.isArray(incoming.comments) ? incoming.comments : []).filter(c => !isFakeComment(c));
-    const commentMap = new Map<string, any>();
-    existingComments.forEach(c => { if (c && c.id && !isFakeComment(c)) commentMap.set(c.id, c); });
-    incomingComments.forEach(c => { if (c && c.id && !isFakeComment(c)) commentMap.set(c.id, c); });
-    const mergedComments = Array.from(commentMap.values()).sort((a, b) => {
-      const tA = new Date(a.createdAt || 0).getTime() || 0;
-      const tB = new Date(b.createdAt || 0).getTime() || 0;
-      if (tB !== tA) return tB - tA;
-      return String(b.id).localeCompare(String(a.id));
-    });
+    const existingComments = (Array.isArray(existing.comments) ? existing.comments : []).filter(
+      c => c && c.id && !isFakeComment(c) && !isDeletedComment(c.id)
+    );
+    const incomingComments = (Array.isArray(incoming.comments) ? incoming.comments : []).filter(
+      c => c && c.id && !isFakeComment(c) && !isDeletedComment(c.id)
+    );
 
-    // Likes sync: preserve clean list, exclude guests
-    const incomingLikes = (Array.isArray(incoming.likedUserIds) ? incoming.likedUserIds : []).filter(uid => uid && uid !== 'guest');
-    const existingLikes = (Array.isArray(existing.likedUserIds) ? existing.likedUserIds : []).filter(uid => uid && uid !== 'guest');
-    
-    // Choose latest valid like set
-    const likedUserIds = incomingLikes.length > 0 ? incomingLikes : existingLikes;
-    const isLiked = isPostLikedByUser({ ...incoming, likedUserIds }, activeUser);
+    let mergedComments: any[];
+    if (pendingCommentPostIds?.has(existing.id)) {
+      // Preserve in-flight local comments alongside server comments
+      const commentMap = new Map<string, any>();
+      incomingComments.forEach(c => commentMap.set(c.id, c));
+      existingComments.forEach(c => {
+        if (!commentMap.has(c.id)) commentMap.set(c.id, c);
+      });
+      mergedComments = sortCommentsList(Array.from(commentMap.values()));
+    } else if (Array.isArray(incoming.comments)) {
+      mergedComments = sortCommentsList(incomingComments);
+    } else {
+      mergedComments = sortCommentsList(existingComments);
+    }
+
+    // Likes sync: never overwrite an in-flight local like toggle with stale server state
+    const hasPendingLike = Boolean(pendingLikePostIds?.has(existing.id));
+    let likedUserIds: string[];
+    let likesCount: number;
+    let isLiked: boolean;
+
+    if (hasPendingLike) {
+      likedUserIds = (Array.isArray(existing.likedUserIds) ? existing.likedUserIds : []).filter(uid => uid && uid !== 'guest');
+      likesCount = likedUserIds.length;
+      isLiked = isPostLikedByUser({ ...existing, likedUserIds }, activeUser);
+    } else if (Array.isArray(incoming.likedUserIds)) {
+      likedUserIds = incoming.likedUserIds.filter(uid => uid && uid !== 'guest');
+      likesCount = likedUserIds.length;
+      isLiked = isPostLikedByUser({ ...incoming, likedUserIds }, activeUser);
+    } else {
+      likedUserIds = (Array.isArray(existing.likedUserIds) ? existing.likedUserIds : []).filter(uid => uid && uid !== 'guest');
+      likesCount = typeof incoming.likesCount === 'number' ? incoming.likesCount : likedUserIds.length;
+      isLiked = isPostLikedByUser({ ...existing, likedUserIds }, activeUser);
+    }
 
     updatedExistingPosts.push({
       ...existing,
@@ -117,7 +169,7 @@ export function mergePostLists(currentPosts: Post[], incomingPosts: Post[], acti
       tags: (Array.isArray(incoming.tags) && incoming.tags.length > 0) ? incoming.tags : (existing.tags || []),
       comments: mergedComments,
       likedUserIds,
-      likesCount: typeof incoming.likesCount === 'number' ? incoming.likesCount : (likedUserIds.length || existing.likesCount || 0),
+      likesCount,
       likedByMe: isLiked
     });
   });
@@ -125,16 +177,20 @@ export function mergePostLists(currentPosts: Post[], incomingPosts: Post[], acti
   // 2. Identify brand-new posts that weren't in the feed yet
   const brandNewPosts: Post[] = [];
   incomingPosts.forEach(incoming => {
-    if (!incoming || !incoming.id || isFakePost(incoming)) return;
+    if (!incoming || !incoming.id || isFakePost(incoming) || isDeletedPost(incoming.id)) return;
     if (!currentPostMap.has(incoming.id)) {
-      const cleanComments = (Array.isArray(incoming.comments) ? incoming.comments : []).filter(c => !isFakeComment(c));
+      const cleanComments = sortCommentsList(
+        (Array.isArray(incoming.comments) ? incoming.comments : []).filter(
+          c => c && c.id && !isFakeComment(c) && !isDeletedComment(c.id)
+        )
+      );
       const likedUserIds = (Array.isArray(incoming.likedUserIds) ? incoming.likedUserIds : []).filter(uid => uid && uid !== 'guest');
       const isLiked = isPostLikedByUser({ ...incoming, likedUserIds }, activeUser);
       brandNewPosts.push({
         ...incoming,
         comments: cleanComments,
         likedUserIds,
-        likesCount: typeof incoming.likesCount === 'number' ? incoming.likesCount : likedUserIds.length,
+        likesCount: Array.isArray(incoming.likedUserIds) ? likedUserIds.length : (typeof incoming.likesCount === 'number' ? incoming.likesCount : 0),
         likedByMe: isLiked,
         createdAt: incoming.createdAt || new Date().toISOString()
       });

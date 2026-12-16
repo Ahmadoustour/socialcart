@@ -34,6 +34,32 @@ export const isFirebaseReady = (): boolean => {
 // 1. POSTS PERSISTENCE & REALTIME SYNC
 // ==========================================
 
+let postMutationEpoch = 0;
+export function bumpPostMutationEpoch(): number {
+  postMutationEpoch += 1;
+  return postMutationEpoch;
+}
+
+const deletedPostIds = new Set<string>();
+const deletedCommentIds = new Set<string>();
+
+export function getDeletedPostIds(): Set<string> {
+  return deletedPostIds;
+}
+
+export function getDeletedCommentIds(): Set<string> {
+  return deletedCommentIds;
+}
+
+function sortCommentsDeterministic(comments: any[]): any[] {
+  return [...comments].sort((a, b) => {
+    const timeA = new Date(a?.createdAt || 0).getTime() || 0;
+    const timeB = new Date(b?.createdAt || 0).getTime() || 0;
+    if (timeB !== timeA) return timeB - timeA;
+    return String(b?.id || '').localeCompare(String(a?.id || ''));
+  });
+}
+
 export async function fetchRemotePosts(): Promise<Post[]> {
   let firestorePosts: Post[] = [];
   
@@ -43,7 +69,7 @@ export async function fetchRemotePosts(): Promise<Post[]> {
       if (!snap.empty) {
         snap.forEach(d => {
           const data = d.data() as Post;
-          if (data && data.id) {
+          if (data && data.id && !deletedPostIds.has(data.id)) {
             firestorePosts.push(data);
           }
         });
@@ -59,31 +85,53 @@ export async function fetchRemotePosts(): Promise<Post[]> {
     const res = await fetch('/api/posts');
     if (res.ok) {
       const data = await res.json();
-      serverPosts = Array.isArray(data) ? data : (data?.posts || []);
+      serverPosts = (Array.isArray(data) ? data : (data?.posts || [])).filter(
+        (p: Post) => p && p.id && !deletedPostIds.has(p.id)
+      );
     }
   } catch (err) {
     console.warn('Notice: Server posts fetch:', err);
   }
 
-  // Merge results, safely preserving existing fields and never overwriting complete posts with partials
+  // Merge results, with serverPosts as authoritative base and Firestore augmenting missing items
   const postMap = new Map<string, Post>();
-  serverPosts.forEach(p => { if (p && p.id) postMap.set(p.id, p); });
+  serverPosts.forEach(p => {
+    if (p && p.id && !deletedPostIds.has(p.id)) {
+      const cleanComments = sortCommentsDeterministic(
+        (Array.isArray(p.comments) ? p.comments : []).filter(c => c && c.id && !deletedCommentIds.has(c.id))
+      );
+      const cleanLikes = (Array.isArray(p.likedUserIds) ? p.likedUserIds : []).filter(uid => uid && uid !== 'guest');
+      postMap.set(p.id, {
+        ...p,
+        comments: cleanComments,
+        likedUserIds: cleanLikes,
+        likesCount: cleanLikes.length
+      });
+    }
+  });
   firestorePosts.forEach(p => {
-    if (p && p.id) {
+    if (p && p.id && !deletedPostIds.has(p.id)) {
       const existing = postMap.get(p.id);
       if (existing) {
+        // Server is authoritative for comments & likes when present; only fill missing media/title
         postMap.set(p.id, {
           ...existing,
-          ...p,
-          title: p.title || existing.title,
-          description: p.description !== undefined ? p.description : existing.description,
-          media: (Array.isArray(p.media) && p.media.length > 0) ? p.media : (existing.media || []),
-          createdAt: existing.createdAt || p.createdAt, // Preserve original timestamp
-          likedUserIds: (Array.isArray(p.likedUserIds) && p.likedUserIds.length > 0) ? p.likedUserIds : (existing.likedUserIds || []),
-          likesCount: typeof p.likesCount === 'number' ? p.likesCount : (existing.likesCount || 0)
+          title: existing.title || p.title,
+          description: existing.description !== undefined ? existing.description : p.description,
+          media: (Array.isArray(existing.media) && existing.media.length > 0) ? existing.media : (p.media || []),
+          createdAt: existing.createdAt || p.createdAt
         });
       } else if (p.title || p.description || (Array.isArray(p.media) && p.media.length > 0)) {
-        postMap.set(p.id, p);
+        const cleanComments = sortCommentsDeterministic(
+          (Array.isArray(p.comments) ? p.comments : []).filter(c => c && c.id && !deletedCommentIds.has(c.id))
+        );
+        const cleanLikes = (Array.isArray(p.likedUserIds) ? p.likedUserIds : []).filter(uid => uid && uid !== 'guest');
+        postMap.set(p.id, {
+          ...p,
+          comments: cleanComments,
+          likedUserIds: cleanLikes,
+          likesCount: cleanLikes.length
+        });
       }
     }
   });
@@ -91,7 +139,7 @@ export async function fetchRemotePosts(): Promise<Post[]> {
   // If we got items from Firestore that weren't on server, sync them to server
   if (firestorePosts.length > 0) {
     firestorePosts.forEach(p => {
-      if (!serverPosts.some(sp => sp.id === p.id)) {
+      if (!serverPosts.some(sp => sp.id === p.id) && !deletedPostIds.has(p.id)) {
         fetch('/api/posts', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -111,55 +159,100 @@ export async function fetchRemotePosts(): Promise<Post[]> {
   return combined;
 }
 
-export async function addRemoteComment(postId: string, comment: any, postFallback?: Post): Promise<void> {
+export async function addRemoteComment(
+  postId: string,
+  comment: any,
+  postFallback?: Post
+): Promise<{ comment?: any; comments?: any[]; post?: Post } | null> {
+  bumpPostMutationEpoch();
+
   // 1. Write to Firestore if ready
   if (isFirebaseReady()) {
     try {
       await updateDoc(doc(db, 'posts', postId), {
         comments: arrayUnion(comment)
       });
-    } catch (err) {
+    } catch {
       if (postFallback) {
         setDoc(doc(db, 'posts', postId), postFallback, { merge: true }).catch(() => {});
       }
     }
   }
 
-  // 2. Write to Express Backend
+  // 2. Write to Express Backend (with postFallback so post 404 races never drop comments)
   try {
     const res = await fetch(`/api/posts/${encodeURIComponent(postId)}/comments`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(comment)
+      body: JSON.stringify({ comment, postFallback })
     });
-    if (!res.ok && postFallback) {
-      // Fallback to saving whole post
-      saveRemotePost(postFallback).catch(() => {});
+    bumpPostMutationEpoch();
+    if (res.ok) {
+      const data = await res.json();
+      return {
+        comment: data.comment,
+        comments: Array.isArray(data.comments) ? data.comments : undefined,
+        post: data.post
+      };
+    }
+    if (postFallback) {
+      await saveRemotePost(postFallback);
     }
   } catch (err) {
+    console.warn('Notice: Server add comment:', err);
     if (postFallback) {
-      saveRemotePost(postFallback).catch(() => {});
+      await saveRemotePost(postFallback);
     }
+  } finally {
+    bumpPostMutationEpoch();
   }
+  return null;
 }
 
-export async function deleteRemoteComment(postId: string, commentId: string, postFallback?: Post): Promise<void> {
+export async function deleteRemoteComment(
+  postId: string,
+  commentId: string,
+  requester?: { username?: string; userId?: string }
+): Promise<boolean> {
+  deletedCommentIds.add(commentId);
+  bumpPostMutationEpoch();
+
   // 1. Update on Express Server
   try {
-    await fetch(`/api/posts/${encodeURIComponent(postId)}/comments/${encodeURIComponent(commentId)}`, {
+    const params = new URLSearchParams();
+    if (requester?.username) params.set('requesterUsername', requester.username);
+    if (requester?.userId) params.set('requesterUserId', requester.userId);
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    const res = await fetch(`/api/posts/${encodeURIComponent(postId)}/comments/${encodeURIComponent(commentId)}${qs}`, {
       method: 'DELETE'
     });
+
+    // 2. Also update Firestore cleanly without calling saveRemotePost (which merges & could resurrect comments)
+    if (isFirebaseReady()) {
+      try {
+        const postRef = doc(db, 'posts', postId);
+        const snap = await getDoc(postRef);
+        if (snap.exists()) {
+          const data = snap.data() as Post;
+          const filtered = (Array.isArray(data.comments) ? data.comments : []).filter(c => c.id !== commentId);
+          await updateDoc(postRef, { comments: filtered });
+        }
+      } catch (fbErr) {
+        console.warn('Notice: Firestore delete comment:', fbErr);
+      }
+    }
+
+    bumpPostMutationEpoch();
+    return res.ok;
   } catch (err) {
     console.warn('Notice: Server delete comment:', err);
-  }
-
-  // 2. Also sync post to Firestore / server fallback
-  if (postFallback) {
-    saveRemotePost(postFallback).catch(() => {});
+    return false;
   }
 }
 
-export async function saveRemotePost(post: Post): Promise<void> {
+export async function saveRemotePost(post: Post): Promise<Post | null> {
+  bumpPostMutationEpoch();
+
   // 1. Write to Firebase Firestore
   if (isFirebaseReady()) {
     try {
@@ -171,35 +264,48 @@ export async function saveRemotePost(post: Post): Promise<void> {
 
   // 2. Write to Express Backend
   try {
-    await fetch('/api/posts', {
+    const res = await fetch('/api/posts', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(post)
     });
+    bumpPostMutationEpoch();
+    if (res.ok) {
+      return await res.json();
+    }
+    console.warn('Notice: Server save post returned status:', res.status);
   } catch (err) {
     console.warn('Notice: Server save post:', err);
+  } finally {
+    bumpPostMutationEpoch();
   }
+  return null;
 }
 
 export async function toggleRemotePostLike(
   postId: string,
   userId: string,
   username: string,
-  postFallback?: Partial<Post> | null
+  postFallback?: Partial<Post> | null,
+  desiredLiked?: boolean
 ): Promise<{ likedUserIds: string[]; likesCount: number } | null> {
+  bumpPostMutationEpoch();
   let result: { likedUserIds: string[]; likesCount: number } | null = null;
 
   try {
     const res = await fetch(`/api/posts/${encodeURIComponent(postId)}/like`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userId, username, postFallback })
+      body: JSON.stringify({ userId, username, postFallback, desiredLiked })
     });
     if (res.ok) {
       const data = await res.json();
+      const cleanIds = (Array.isArray(data.likedUserIds) ? data.likedUserIds : []).filter(
+        (uid: any) => uid && uid !== 'guest'
+      );
       result = {
-        likedUserIds: Array.isArray(data.likedUserIds) ? data.likedUserIds : [],
-        likesCount: typeof data.likesCount === 'number' ? data.likesCount : 0
+        likedUserIds: cleanIds,
+        likesCount: cleanIds.length
       };
     }
   } catch (err) {
@@ -220,10 +326,14 @@ export async function toggleRemotePostLike(
     }
   }
 
+  bumpPostMutationEpoch();
   return result;
 }
 
 export async function deleteRemotePost(postId: string): Promise<void> {
+  deletedPostIds.add(postId);
+  bumpPostMutationEpoch();
+
   if (isFirebaseReady()) {
     try {
       await deleteDoc(doc(db, 'posts', postId));
@@ -233,9 +343,11 @@ export async function deleteRemotePost(postId: string): Promise<void> {
   }
 
   try {
-    await fetch(`/api/posts/${postId}`, { method: 'DELETE' });
+    await fetch(`/api/posts/${encodeURIComponent(postId)}`, { method: 'DELETE' });
   } catch (err) {
     console.warn('Notice: Server delete post:', err);
+  } finally {
+    bumpPostMutationEpoch();
   }
 }
 
@@ -249,8 +361,12 @@ export function subscribeToRemotePosts(onUpdate: (posts: Post[]) => void): () =>
           const list: Post[] = [];
           snap.forEach(d => {
             const item = d.data() as Post;
-            // Only push valid complete posts to prevent empty partial updates
-            if (item && item.id && (item.title || item.description || (Array.isArray(item.media) && item.media.length > 0))) {
+            if (
+              item &&
+              item.id &&
+              !deletedPostIds.has(item.id) &&
+              (item.title || item.description || (Array.isArray(item.media) && item.media.length > 0))
+            ) {
               list.push(item);
             }
           });
@@ -273,12 +389,20 @@ export function subscribeToRemotePosts(onUpdate: (posts: Post[]) => void): () =>
   }
 
   // Periodic polling fallback for server API to keep different browsers in sync
+  // Guarded by postMutationEpoch so stale in-flight polls NEVER overwrite local optimistic changes
   const pollInterval = setInterval(() => {
+    const epochAtStart = postMutationEpoch;
     fetch('/api/posts')
-      .then(res => res.ok ? res.json() : [])
-      .then((serverPosts: Post[]) => {
-        if (Array.isArray(serverPosts) && serverPosts.length > 0) {
-          const sorted = [...serverPosts].sort((a, b) => {
+      .then(res => (res.ok ? res.json() : null))
+      .then((serverPosts: Post[] | null) => {
+        if (!Array.isArray(serverPosts)) return;
+        if (postMutationEpoch !== epochAtStart) {
+          // A local post/comment/like mutation happened while this poll was in flight -> skip stale snapshot!
+          return;
+        }
+        const filtered = serverPosts.filter(p => p && p.id && !deletedPostIds.has(p.id));
+        if (filtered.length > 0) {
+          const sorted = [...filtered].sort((a, b) => {
             const timeA = new Date(a.createdAt || 0).getTime() || 0;
             const timeB = new Date(b.createdAt || 0).getTime() || 0;
             if (timeB !== timeA) return timeB - timeA;

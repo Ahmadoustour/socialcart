@@ -195,20 +195,27 @@ function rateLimit(options: { windowMs: number; max: number; message?: string })
   };
 }
 
-// Strict limiter for sensitive APIs (emails, payments, security scan)
+// Strict limiter for sensitive APIs (emails, payments)
 const sensitiveApiLimiter = rateLimit({
   windowMs: 60 * 1000,
-  max: 30,
+  max: 60,
   message: "تم تجاوز عدد الطلبات للعمليات الحساسة. يرجى الانتظار قليلاً."
 });
 app.use("/api/email", sensitiveApiLimiter);
 app.use("/api/payment", sensitiveApiLimiter);
-app.use("/api/security", sensitiveApiLimiter);
 
-// General API rate limiter (180 requests per minute per IP)
+// Security scan limiter (generous to allow high-volume posting without blocking legitimate users)
+const securityScanLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 2000,
+  message: "تم تجاوز معدل فحص الأمان مؤقتاً. يرجى الانتظار قليلاً."
+});
+app.use("/api/security", securityScanLimiter);
+
+// General API rate limiter (5000 requests per minute per IP)
 const generalApiLimiter = rateLimit({
   windowMs: 60 * 1000,
-  max: 180,
+  max: 5000,
   message: "تم تجاوز حد الطلبات العام للمنصة مؤقتاً. يرجى الانتظار دقيقة واحدة."
 });
 app.use("/api", generalApiLimiter);
@@ -248,12 +255,68 @@ function writeJsonFile<T>(filePath: string, data: T): boolean {
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
-    fs.writeFileSync(filePath, JSON.stringify(data, null, 2), "utf8");
+    const serialized = JSON.stringify(data, null, 2);
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, serialized, "utf8");
+    fs.renameSync(tmpPath, filePath);
     return true;
   } catch (err) {
-    console.warn(`Warning writing ${filePath}:`, err);
-    return false;
+    try {
+      fs.writeFileSync(filePath, JSON.stringify(data, null, 2), "utf8");
+      return true;
+    } catch (err2) {
+      console.warn(`Warning writing ${filePath}:`, err2);
+      return false;
+    }
   }
+}
+
+let postsMemoryCache: any[] | null = null;
+function getPostsStore(): any[] {
+  if (postsMemoryCache === null) {
+    const loaded = readJsonFile<any[]>(POSTS_FILE, []);
+    postsMemoryCache = Array.isArray(loaded) ? loaded : [];
+  }
+  return postsMemoryCache;
+}
+
+let diskFlushTimer: ReturnType<typeof setTimeout> | null = null;
+function savePostsStore(posts: any[], immediate = false): boolean {
+  postsMemoryCache = posts;
+  if (immediate) {
+    if (diskFlushTimer) {
+      clearTimeout(diskFlushTimer);
+      diskFlushTimer = null;
+    }
+    return writeJsonFile(POSTS_FILE, posts);
+  }
+  if (!diskFlushTimer) {
+    diskFlushTimer = setTimeout(() => {
+      diskFlushTimer = null;
+      if (postsMemoryCache !== null) {
+        writeJsonFile(POSTS_FILE, postsMemoryCache);
+      }
+    }, 100);
+  }
+  return true;
+}
+
+function sortCommentsDeterministic(comments: any[]): any[] {
+  return [...comments].sort((a, b) => {
+    const timeA = new Date(a?.createdAt || 0).getTime() || 0;
+    const timeB = new Date(b?.createdAt || 0).getTime() || 0;
+    if (timeB !== timeA) return timeB - timeA;
+    return String(b?.id || "").localeCompare(String(a?.id || ""));
+  });
+}
+
+function sortPostsDeterministic(posts: any[]): any[] {
+  return [...posts].sort((a, b) => {
+    const timeA = new Date(a?.createdAt || 0).getTime() || 0;
+    const timeB = new Date(b?.createdAt || 0).getTime() || 0;
+    if (timeB !== timeA) return timeB - timeA;
+    return String(b?.id || "").localeCompare(String(a?.id || ""));
+  });
 }
 
 // Lazy-initialized SDK clients to prevent startup crashes if environment variables are missing
@@ -1073,22 +1136,27 @@ function isServerFakeProduct(prod: any): boolean {
 
 // 6. Posts Persistence APIs
 app.get("/api/posts", (req, res) => {
-  const posts = readJsonFile<any[]>(POSTS_FILE, []);
+  const posts = getPostsStore();
   // Filter out any fake posts and fake comments
-  const cleanPosts = posts
-    .filter(p => !isServerFakePost(p))
-    .map(p => ({
-      ...p,
-      comments: (Array.isArray(p.comments) ? p.comments : []).filter(c => !isServerFakeComment(c))
-    }));
+  const cleanPosts = sortPostsDeterministic(
+    posts
+      .filter(p => !isServerFakePost(p))
+      .map(p => {
+        const cleanComments = sortCommentsDeterministic(
+          (Array.isArray(p.comments) ? p.comments : []).filter(c => !isServerFakeComment(c))
+        );
+        const cleanLikes = (Array.isArray(p.likedUserIds) ? p.likedUserIds : []).filter(
+          (uid: any) => uid && uid !== "guest"
+        );
+        return {
+          ...p,
+          comments: cleanComments,
+          likedUserIds: cleanLikes,
+          likesCount: cleanLikes.length
+        };
+      })
+  );
 
-  // Always sort deterministic newest-first by createdAt with secondary tie-breaker by id
-  cleanPosts.sort((a, b) => {
-    const timeA = new Date(a.createdAt || 0).getTime() || 0;
-    const timeB = new Date(b.createdAt || 0).getTime() || 0;
-    if (timeB !== timeA) return timeB - timeA;
-    return String(b.id).localeCompare(String(a.id));
-  });
   res.json(cleanPosts);
 });
 
@@ -1098,7 +1166,7 @@ app.post("/api/posts", (req, res) => {
     if (!post || !post.id) {
       return res.status(400).json({ error: "Invalid post data provided" });
     }
-    const posts = readJsonFile<any[]>(POSTS_FILE, []);
+    const posts = [...getPostsStore()];
     const existingIndex = posts.findIndex(p => p.id === post.id);
     if (existingIndex >= 0) {
       const existing = posts[existingIndex];
@@ -1106,23 +1174,21 @@ app.post("/api/posts", (req, res) => {
       const incomingComments = Array.isArray(post.comments) ? post.comments : [];
       const existingComments = Array.isArray(existing.comments) ? existing.comments : [];
       const commentsMap = new Map<string, any>();
-      incomingComments.forEach(c => { if (c && c.id) commentsMap.set(c.id, c); });
-      existingComments.forEach(c => { if (c && c.id && !commentsMap.has(c.id)) commentsMap.set(c.id, c); });
-      const mergedComments = Array.from(commentsMap.values()).sort(
-        (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
-      );
+      incomingComments.forEach((c: any) => { if (c && c.id) commentsMap.set(c.id, c); });
+      existingComments.forEach((c: any) => { if (c && c.id && !commentsMap.has(c.id)) commentsMap.set(c.id, c); });
+      const mergedComments = sortCommentsDeterministic(Array.from(commentsMap.values()));
 
       // Safely preserve likedUserIds so periodic post saves never wipe out atomic likes
-      const existingLikes = Array.isArray(existing.likedUserIds) ? existing.likedUserIds : [];
-      const incomingLikes = Array.isArray(post.likedUserIds) ? post.likedUserIds : [];
+      const existingLikes = (Array.isArray(existing.likedUserIds) ? existing.likedUserIds : []).filter((u: any) => u && u !== "guest");
+      const incomingLikes = (Array.isArray(post.likedUserIds) ? post.likedUserIds : []).filter((u: any) => u && u !== "guest");
       const mergedLikes = Array.from(new Set([...existingLikes, ...incomingLikes]));
       posts[existingIndex] = {
         ...existing,
         ...post,
         comments: mergedComments,
         likedUserIds: mergedLikes,
-        likesCount: Math.max(existing.likesCount || 0, post.likesCount || 0, mergedLikes.length),
-        createdAt: existing.createdAt || post.createdAt // STRICT IMMUTABILITY
+        likesCount: mergedLikes.length,
+        createdAt: existing.createdAt || post.createdAt || new Date().toISOString() // STRICT IMMUTABILITY
       };
     } else {
       // Server deduplication: if exact same post from user was submitted within 5 seconds, ignore duplicate
@@ -1136,17 +1202,20 @@ app.post("/api/posts", (req, res) => {
       if (isDuplicate) {
         return res.json(posts.find(p => p.userId === post.userId && p.title === post.title) || post);
       }
-      posts.unshift(post);
+      const cleanLikes = (Array.isArray(post.likedUserIds) ? post.likedUserIds : []).filter((u: any) => u && u !== "guest");
+      const normalizedPost = {
+        ...post,
+        comments: sortCommentsDeterministic(Array.isArray(post.comments) ? post.comments : []),
+        likedUserIds: cleanLikes,
+        likesCount: cleanLikes.length,
+        createdAt: post.createdAt || new Date().toISOString()
+      };
+      posts.unshift(normalizedPost);
     }
-    // Sort deterministically before saving
-    posts.sort((a, b) => {
-      const timeA = new Date(a.createdAt || 0).getTime() || 0;
-      const timeB = new Date(b.createdAt || 0).getTime() || 0;
-      if (timeB !== timeA) return timeB - timeA;
-      return String(b.id).localeCompare(String(a.id));
-    });
-    writeJsonFile(POSTS_FILE, posts);
-    res.json(posts[existingIndex >= 0 ? existingIndex : 0]);
+    const sorted = sortPostsDeterministic(posts);
+    savePostsStore(sorted, true);
+    const savedPost = sorted.find(p => p.id === post.id) || post;
+    res.json(savedPost);
   } catch (error: any) {
     res.status(500).json({ error: error.message || "Failed to save post" });
   }
@@ -1156,63 +1225,99 @@ app.post("/api/posts", (req, res) => {
 app.post("/api/posts/:id/comments", (req, res) => {
   try {
     const { id } = req.params;
-    const comment = req.body;
+    const body = req.body || {};
+    const comment = body.comment ? body.comment : body;
+    const postFallback = body.postFallback;
+
     if (!comment || !comment.text) {
       return res.status(400).json({ error: "Invalid comment data" });
     }
-    const posts = readJsonFile<any[]>(POSTS_FILE, []);
-    const postIndex = posts.findIndex(p => p.id === id);
+    const posts = [...getPostsStore()];
+    let postIndex = posts.findIndex(p => p.id === id);
     if (postIndex < 0) {
-      return res.status(404).json({ error: "Post not found" });
+      if (postFallback && postFallback.id) {
+        posts.unshift({
+          ...postFallback,
+          id,
+          comments: [],
+          likedUserIds: (Array.isArray(postFallback.likedUserIds) ? postFallback.likedUserIds : []).filter((u: any) => u && u !== "guest"),
+          likesCount: Array.isArray(postFallback.likedUserIds) ? postFallback.likedUserIds.filter((u: any) => u && u !== "guest").length : 0,
+          createdAt: postFallback.createdAt || new Date().toISOString()
+        });
+        postIndex = 0;
+      } else {
+        return res.status(404).json({ error: "Post not found" });
+      }
     }
     const post = posts[postIndex];
     const existingComments = Array.isArray(post.comments) ? post.comments : [];
     const newComment = {
-      id: comment.id || `c_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      id: comment.id || `c_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`,
       userId: comment.userId || "anonymous",
       username: comment.username || "user",
       userAvatar: comment.userAvatar || "https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80",
       text: comment.text,
       createdAt: comment.createdAt || new Date().toISOString()
     };
-    const updatedComments = [newComment, ...existingComments.filter(c => c.id !== newComment.id)];
+    const commentMap = new Map<string, any>();
+    existingComments.forEach((c: any) => { if (c && c.id) commentMap.set(c.id, c); });
+    commentMap.set(newComment.id, newComment);
+    const updatedComments = sortCommentsDeterministic(Array.from(commentMap.values()));
+
     posts[postIndex] = {
       ...post,
       comments: updatedComments
     };
-    writeJsonFile(POSTS_FILE, posts);
-    res.json({ success: true, comment: newComment, comments: updatedComments });
+    savePostsStore(posts, true);
+    res.json({ success: true, comment: newComment, comments: updatedComments, post: posts[postIndex] });
   } catch (error: any) {
     res.status(500).json({ error: error.message || "Failed to add comment" });
   }
 });
 
-// Atomic delete comment endpoint
-app.delete("/api/posts/:id/comments/:commentId", (req, res) => {
+// Atomic delete comment endpoint (with optional author authorization check)
+app.delete("/api/posts/:postId/comments/:commentId", (req, res) => {
   try {
-    const { id, commentId } = req.params;
-    const posts = readJsonFile<any[]>(POSTS_FILE, []);
-    const postIndex = posts.findIndex(p => p.id === id);
+    const { postId, commentId } = req.params;
+    const requesterUsername = typeof req.query.requesterUsername === "string" ? req.query.requesterUsername.trim().toLowerCase() : "";
+    const requesterUserId = typeof req.query.requesterUserId === "string" ? req.query.requesterUserId.trim() : "";
+
+    const posts = [...getPostsStore()];
+    const postIndex = posts.findIndex(p => p.id === postId);
     if (postIndex >= 0) {
-      const post = posts[postIndex];
-      const existingComments = Array.isArray(post.comments) ? post.comments : [];
+      const currentComments = Array.isArray(posts[postIndex].comments) ? posts[postIndex].comments : [];
+      const targetComment = currentComments.find((c: any) => c.id === commentId);
+
+      // Verify authorization: only the author of the comment can delete it when requester metadata is supplied
+      if (targetComment && (requesterUsername || requesterUserId)) {
+        const commentAuthorUsername = (targetComment.username || "").trim().toLowerCase();
+        const commentAuthorUserId = (targetComment.userId || "").trim();
+        const isAuthor = (requesterUsername && commentAuthorUsername && requesterUsername === commentAuthorUsername) ||
+                         (requesterUserId && commentAuthorUserId && requesterUserId === commentAuthorUserId);
+        if (!isAuthor) {
+          return res.status(403).json({ error: "Only the author of the comment can delete this comment" });
+        }
+      }
+
+      const updatedComments = sortCommentsDeterministic(currentComments.filter((c: any) => c.id !== commentId));
       posts[postIndex] = {
-        ...post,
-        comments: existingComments.filter(c => c.id !== commentId)
+        ...posts[postIndex],
+        comments: updatedComments
       };
-      writeJsonFile(POSTS_FILE, posts);
+      savePostsStore(posts, true);
+      return res.json({ success: true, postId, commentId, comments: updatedComments, post: posts[postIndex] });
     }
-    res.json({ success: true, commentId });
+    res.status(404).json({ error: "Post not found" });
   } catch (error: any) {
     res.status(500).json({ error: error.message || "Failed to delete comment" });
   }
 });
 
-// Atomic like/unlike endpoint to prevent race conditions and cross-account like overwrites
+// Atomic like/unlike endpoint (supports idempotent desiredLiked or toggle) to prevent race conditions and cross-account like overwrites
 app.post("/api/posts/:id/like", (req, res) => {
   try {
     const { id } = req.params;
-    const { userId, username, postFallback } = req.body || {};
+    const { userId, username, postFallback, desiredLiked } = req.body || {};
     const cleanU = (username || "").replace(/^@/, "").toLowerCase().trim();
     const rawId = (userId || "").trim();
     const lowerId = rawId.toLowerCase();
@@ -1221,17 +1326,18 @@ app.post("/api/posts/:id/like", (req, res) => {
       return res.status(401).json({ error: "Guest users cannot like posts. Please log in." });
     }
 
-    const posts = readJsonFile<any[]>(POSTS_FILE, []);
+    const posts = [...getPostsStore()];
     let postIndex = posts.findIndex(p => p.id === id);
     if (postIndex < 0) {
       // If post does not exist yet on server, initialize it gracefully so like is never lost
       const newPost = {
         id,
+        userId: postFallback?.userId || "",
         title: postFallback?.title || "منشور",
         description: postFallback?.description || "",
         author: postFallback?.author || { username: username || "member", displayName: "عضو المنصة" },
         media: postFallback?.media || [],
-        comments: postFallback?.comments || [],
+        comments: sortCommentsDeterministic(Array.isArray(postFallback?.comments) ? postFallback.comments : []),
         likesCount: 0,
         likedUserIds: [],
         sharesCount: 0,
@@ -1246,37 +1352,26 @@ app.post("/api/posts/:id/like", (req, res) => {
       uid => uid && uid !== "guest"
     );
 
-    // Check if user already liked using both ID and username (case-insensitively & exact)
-    const isAlreadyLiked = likedUserIds.some(uid => {
-      if (!uid) return false;
+    const matchesCurrentUser = (uid: any): boolean => {
+      if (!uid || uid === "guest") return false;
       const uStr = String(uid).trim();
       const uLower = uStr.replace(/^@/, "").toLowerCase();
       const matchesId = rawId ? (uStr === rawId || uLower === lowerId) : false;
       const matchesUser = cleanU ? (uLower === cleanU) : false;
       return matchesId || matchesUser;
-    });
+    };
 
-    if (isAlreadyLiked) {
+    const isAlreadyLiked = likedUserIds.some(matchesCurrentUser);
+    const shouldLike = typeof desiredLiked === "boolean" ? desiredLiked : !isAlreadyLiked;
+
+    if (!shouldLike) {
       // Remove like for this user (both ID and username variants)
-      likedUserIds = likedUserIds.filter(uid => {
-        if (!uid || uid === "guest") return false;
-        const uStr = String(uid).trim();
-        const uLower = uStr.replace(/^@/, "").toLowerCase();
-        const matchesId = rawId ? (uStr === rawId || uLower === lowerId) : false;
-        const matchesUser = cleanU ? (uLower === cleanU) : false;
-        return !matchesId && !matchesUser;
-      });
+      likedUserIds = likedUserIds.filter(uid => !matchesCurrentUser(uid));
     } else {
       // Add like: preserve rawId (case sensitive) if valid and not guest, fallback to cleanU
       const targetIdentifier = (rawId && rawId !== "guest") ? rawId : cleanU;
-      if (targetIdentifier && targetIdentifier !== "guest") {
-        const alreadyInList = likedUserIds.some(uid => {
-          const uStr = String(uid).trim();
-          return uStr === targetIdentifier || uStr.toLowerCase() === targetIdentifier.toLowerCase();
-        });
-        if (!alreadyInList) {
-          likedUserIds.push(targetIdentifier);
-        }
+      if (targetIdentifier && targetIdentifier !== "guest" && !isAlreadyLiked) {
+        likedUserIds.push(targetIdentifier);
       }
     }
 
@@ -1288,7 +1383,7 @@ app.post("/api/posts/:id/like", (req, res) => {
       likesCount: likedUserIds.length
     };
     posts[postIndex] = updatedPost;
-    writeJsonFile(POSTS_FILE, posts);
+    savePostsStore(posts, true);
     res.json({
       success: true,
       id: updatedPost.id,
@@ -1303,45 +1398,11 @@ app.post("/api/posts/:id/like", (req, res) => {
 app.delete("/api/posts/:id", (req, res) => {
   try {
     const { id } = req.params;
-    let posts = readJsonFile<any[]>(POSTS_FILE, []);
-    posts = posts.filter(p => p.id !== id);
-    writeJsonFile(POSTS_FILE, posts);
+    const posts = getPostsStore().filter(p => p.id !== id);
+    savePostsStore(posts, true);
     res.json({ success: true, id });
   } catch (error: any) {
     res.status(500).json({ error: error.message || "Failed to delete post" });
-  }
-});
-
-app.delete("/api/posts/:postId/comments/:commentId", (req, res) => {
-  try {
-    const { postId, commentId } = req.params;
-    const requesterUsername = typeof req.query.requesterUsername === "string" ? req.query.requesterUsername.trim().toLowerCase() : "";
-    const requesterUserId = typeof req.query.requesterUserId === "string" ? req.query.requesterUserId.trim() : "";
-
-    let posts = readJsonFile<any[]>(POSTS_FILE, []);
-    const postIndex = posts.findIndex(p => p.id === postId);
-    if (postIndex >= 0) {
-      const currentComments = Array.isArray(posts[postIndex].comments) ? posts[postIndex].comments : [];
-      const targetComment = currentComments.find((c: any) => c.id === commentId);
-
-      // Verify authorization: only the author of the comment can delete it
-      if (targetComment && (requesterUsername || requesterUserId)) {
-        const commentAuthorUsername = (targetComment.username || "").trim().toLowerCase();
-        const commentAuthorUserId = (targetComment.userId || "").trim();
-        const isAuthor = (requesterUsername && commentAuthorUsername && requesterUsername === commentAuthorUsername) ||
-                         (requesterUserId && commentAuthorUserId && requesterUserId === commentAuthorUserId);
-        if (!isAuthor) {
-          return res.status(403).json({ error: "Only the author of the comment can delete this comment" });
-        }
-      }
-
-      posts[postIndex].comments = currentComments.filter((c: any) => c.id !== commentId);
-      writeJsonFile(POSTS_FILE, posts);
-      return res.json({ success: true, postId, commentId, post: posts[postIndex] });
-    }
-    res.status(404).json({ error: "Post not found" });
-  } catch (error: any) {
-    res.status(500).json({ error: error.message || "Failed to delete comment" });
   }
 });
 

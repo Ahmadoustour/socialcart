@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { 
   X, 
   Image as ImageIcon, 
@@ -16,7 +16,7 @@ import { scanUrlOrFile, scanUrlLive, scanContentLive } from '../utils/security';
 interface CreatePostModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onSubmit: (title: string, description: string, media: MediaItem[], tags: string[]) => void;
+  onSubmit: (title: string, description: string, media: MediaItem[], tags: string[]) => Promise<void> | void;
 }
 
 export const CreatePostModal: React.FC<CreatePostModalProps> = ({ isOpen, onClose, onSubmit }) => {
@@ -31,6 +31,20 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({ isOpen, onClos
   const [securityError, setSecurityError] = useState<string | null>(null);
   const [isScanning, setIsScanning] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (isOpen) {
+      setTitle('');
+      setDescription('');
+      setTagsInput('');
+      setMediaList([]);
+      setMediaUrlInput('');
+      setMediaCaptionInput('');
+      setSecurityError(null);
+      setIsScanning(false);
+      setIsSubmitting(false);
+    }
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
@@ -135,7 +149,13 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({ isOpen, onClos
         .map(t => t.trim())
         .filter(Boolean);
 
-      onSubmit(title.trim(), description.trim(), mediaList, tags);
+      await onSubmit(title.trim(), description.trim(), mediaList, tags);
+      setTitle('');
+      setDescription('');
+      setTagsInput('');
+      setMediaList([]);
+      setMediaUrlInput('');
+      setMediaCaptionInput('');
       onClose();
     } catch (err: any) {
       console.warn('Notice: Submit post error:', err);
