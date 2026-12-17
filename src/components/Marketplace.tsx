@@ -118,6 +118,7 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
           <div className="pt-1 sm:pt-2 flex flex-wrap items-center gap-3 text-xs font-bold">
             <button
               onClick={onOpenSellModal}
+              data-testid="market-sell-btn"
               className="bg-amber-400 hover:bg-amber-500 text-slate-900 px-4 sm:px-5 py-2 sm:py-2.5 rounded-xl shadow-md transition flex items-center gap-2 text-xs font-bold"
             >
               <Sparkles className="w-4 h-4" />
@@ -139,6 +140,7 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
             <Search className="w-4 h-4 absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
             <input
               type="text"
+              data-testid="market-search-input"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="ابحث عن قوالب، أكواد برمجية، تصاميم، أو اسم البائع..."
@@ -178,6 +180,7 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
           {CATEGORIES.map(cat => (
             <button
               key={cat}
+              data-testid={`market-category-${cat}`}
               onClick={() => setSelectedCategory(cat)}
               className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition ${
                 selectedCategory === cat
@@ -224,6 +227,8 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
           return (
             <div 
               key={product.id}
+              data-product-id={product.id}
+              data-testid={`product-card-${product.id}`}
               className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden shadow-sm hover:shadow-md transition flex flex-col justify-between group"
             >
               <div>
@@ -342,6 +347,7 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
                     {/* Seller Rating Badge (Clickable to view reviews) */}
                     <button
                       onClick={() => onViewProductReviews(product)}
+                      data-testid={`product-reviews-btn-${product.id}`}
                       className={`flex items-center gap-1 px-2 py-1 rounded-lg text-xs transition ${
                         (product.reviews && product.reviews.length > 0) || ((product.seller?.reviewsCount || 0) > 0 && (product.seller?.rating || 0) > 0)
                           ? 'bg-amber-50 dark:bg-amber-950/40 border border-amber-200/80 dark:border-amber-800/80 text-amber-700 dark:text-amber-300 hover:bg-amber-100'
@@ -382,7 +388,7 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
                   {/* Digital Specs (Size & Sales) */}
                   <div className="flex items-center justify-between text-[11px] text-slate-400 pt-1 border-t border-slate-100 dark:border-slate-800">
                     <span>📦 حجم الملف: {product.downloadSize || '50 MB'}</span>
-                    <span>🔥 تم بيع {product.salesCount} مرة</span>
+                    <span data-testid={`product-sales-${product.id}`}>🔥 تم بيع {product.salesCount} مرة</span>
                   </div>
 
                 </div>
@@ -396,7 +402,7 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
                   <div>
                     <span className="text-[11px] text-slate-400 block">السعر النهائي:</span>
                     <div className="flex items-baseline gap-1.5">
-                      <span className="text-xl font-black text-emerald-600 dark:text-emerald-400">
+                      <span data-testid={`product-price-${product.id}`} className="text-xl font-black text-emerald-600 dark:text-emerald-400">
                         ${product.price}
                       </span>
                       {product.originalPrice && (
@@ -410,6 +416,7 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
                   {/* Report Scammer / Refund guarantee button */}
                   <button
                     onClick={() => onOpenReportModal('product', product.id, product.title)}
+                    data-testid={`report-product-${product.id}`}
                     className="text-[10px] text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 flex items-center gap-1 font-semibold transition"
                     title="إبلاغ عن شبهة احتيال أو طلب استرجاع"
                   >
@@ -431,7 +438,7 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
 
                   if (isOwnProduct) {
                     return (
-                      <div className="space-y-2">
+                      <div data-testid={`own-product-badge-${product.id}`} className="space-y-2">
                         <div className="w-full py-2.5 px-3 rounded-xl bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800/60 text-indigo-700 dark:text-indigo-300 text-xs font-bold flex items-center justify-center gap-1.5 select-none shadow-xs">
                           <Store className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
                           <span>هذا منتجك المعروض (أنت البائع)</span>
@@ -450,6 +457,7 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
                         {/* Button 1: Add to Cart */}
                         <button
                           onClick={() => onAddToCart(product)}
+                          data-testid={`add-to-cart-${product.id}`}
                           className="w-full bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 font-bold py-2.5 px-3 rounded-xl text-xs flex items-center justify-center gap-1.5 transition cursor-pointer"
                         >
                           <ShoppingCart className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
@@ -459,6 +467,7 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
                         {/* Button 2: Direct Buy Now */}
                         <button
                           onClick={() => onDirectBuy(product)}
+                          data-testid={`direct-buy-${product.id}`}
                           className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-2.5 px-3 rounded-xl text-xs flex items-center justify-center gap-1.5 shadow-sm shadow-emerald-600/20 transition cursor-pointer"
                         >
                           <Zap className="w-4 h-4 fill-white" />
@@ -469,6 +478,7 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
                       {/* Contact Seller Inquiry */}
                       <button
                         onClick={() => onOpenDirectChat(product.seller.username, product.seller.displayName, product.seller.avatar, product.title)}
+                        data-testid={`contact-seller-${product.id}`}
                         className="w-full py-2 px-3 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/60 hover:bg-slate-100 dark:bg-slate-800/50 dark:hover:bg-slate-800 text-[11px] font-bold text-slate-700 dark:text-slate-300 flex items-center justify-center gap-1.5 transition cursor-pointer"
                       >
                         <MessageSquare className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />

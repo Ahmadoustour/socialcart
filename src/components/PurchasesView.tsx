@@ -66,7 +66,7 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
       </div>
 
       {orders.length === 0 ? (
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-12 text-center space-y-4 shadow-sm">
+        <div data-testid="purchases-empty" className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-12 text-center space-y-4 shadow-sm">
           <div className="w-16 h-16 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-400 flex items-center justify-center mx-auto">
             <PackageCheck className="w-8 h-8" />
           </div>
@@ -88,6 +88,8 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
           {orders.map((order) => (
             <div
               key={order.id}
+              data-order-id={order.id}
+              data-testid={`order-card-${order.id}`}
               className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-sm space-y-4 transition hover:shadow-md"
             >
               {/* Top Row: Product + Seller + Status */}
@@ -127,7 +129,7 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
                 </div>
 
                 {/* Status badge */}
-                <div className="text-left shrink-0">
+                <div data-testid={`order-status-${order.id}`} className="text-left shrink-0">
                   {order.status === 'refunded' ? (
                     <span className="inline-flex items-center gap-1 bg-rose-50 dark:bg-rose-950 text-rose-700 dark:text-rose-300 px-2.5 py-1 rounded-lg text-xs font-bold">
                       تم استرجاع الأموال
@@ -149,14 +151,14 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
                   <span className="text-[11px] text-slate-400 font-bold block">تفاصيل الحسبة والمبلغ الإجمالي المدفوع:</span>
                   <div className="flex items-center gap-2 font-bold text-slate-700 dark:text-slate-200">
                     <span className="bg-white dark:bg-slate-700 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-600">
-                      الكمية المشتراة: <span className="text-indigo-600 dark:text-indigo-400 text-sm font-black">{order.quantity}</span>
+                      الكمية المشتراة: <span data-testid={`order-qty-${order.id}`} className="text-indigo-600 dark:text-indigo-400 text-sm font-black">{order.quantity}</span>
                     </span>
                     <span>×</span>
                     <span className="bg-white dark:bg-slate-700 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-600">
-                      سعر النسخة الواحدة: <span className="text-slate-900 dark:text-white font-black">${order.unitPrice}</span>
+                      سعر النسخة الواحدة: <span data-testid={`order-unit-price-${order.id}`} className="text-slate-900 dark:text-white font-black">${order.unitPrice}</span>
                     </span>
                     <span>=</span>
-                    <span className="bg-emerald-50 dark:bg-emerald-950/80 text-emerald-700 dark:text-emerald-300 px-3 py-1 rounded-lg border border-emerald-300 dark:border-emerald-800 font-black text-sm">
+                    <span data-testid={`order-total-${order.id}`} className="bg-emerald-50 dark:bg-emerald-950/80 text-emerald-700 dark:text-emerald-300 px-3 py-1 rounded-lg border border-emerald-300 dark:border-emerald-800 font-black text-sm">
                       إجمالي ما دفعته: ${order.totalPaid}
                     </span>
                   </div>
@@ -177,6 +179,7 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
                   {/* Download Button */}
                   <button
                     onClick={() => onDownloadFile(order)}
+                    data-testid={`order-download-${order.id}`}
                     className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-4 py-2 rounded-xl text-xs flex items-center gap-1.5 shadow-sm transition"
                   >
                     <Download className="w-4 h-4" />
@@ -192,6 +195,7 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
                         'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&q=80&w=200',
                         order.productTitle
                       )}
+                      data-testid={`order-chat-${order.id}`}
                       className="bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold px-3 py-2 rounded-xl text-xs flex items-center gap-1.5 transition"
                     >
                       <MessageSquare className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
@@ -203,6 +207,7 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
                   <button
                     onClick={() => onRateSeller(order)}
                     disabled={order.hasRatedSeller}
+                    data-testid={`order-rate-${order.id}`}
                     className={`font-bold px-3 py-2 rounded-xl text-xs flex items-center gap-1.5 border transition ${
                       order.hasRatedSeller
                         ? 'bg-slate-100 dark:bg-slate-800 text-slate-400 border-transparent cursor-not-allowed'
@@ -217,6 +222,7 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
                 {/* Report Scammer / Request Refund button (Fixes requirement) */}
                 <button
                   onClick={() => onRequestRefund(order)}
+                  data-testid={`order-refund-${order.id}`}
                   className="text-xs text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 px-3 py-1.5 rounded-xl font-bold flex items-center gap-1 transition"
                   title="إبلاغ عن بائع محتال أو طلب استرجاع الأموال من محفظة الضمان"
                 >

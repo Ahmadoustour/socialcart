@@ -13,7 +13,7 @@ import {
   arrayUnion,
   Unsubscribe
 } from 'firebase/firestore';
-import { Post, Product, Conversation, Message, Order, User } from '../types';
+import { Post, Product, Conversation, Message, Order, User, CartItem } from '../types';
 
 /**
  * Checks if real Firebase credentials are configured in the environment
@@ -490,17 +490,57 @@ export function subscribeToRemotePosts(
 // 2. PRODUCTS PERSISTENCE & REALTIME SYNC
 // ==========================================
 
-export async function fetchRemoteProducts(): Promise<Product[]> {
+let productMutationEpoch = 0;
+export function bumpProductMutationEpoch(): number {
+  productMutationEpoch += 1;
+  return productMutationEpoch;
+}
+
+const deletedProductIds = new Set<string>();
+const deletedReviewIds = new Set<string>();
+
+export function getDeletedProductIds(): Set<string> {
+  return deletedProductIds;
+}
+
+export function getDeletedReviewIds(): Set<string> {
+  return deletedReviewIds;
+}
+
+function sanitizeProductReviews(p: Product): Product {
+  const reviews = (Array.isArray(p.reviews) ? p.reviews : []).filter(
+    r => r && r.id && !deletedReviewIds.has(r.id)
+  );
+  const count = reviews.length;
+  const avg = count > 0
+    ? Number((reviews.reduce((s, r) => s + Number(r.rating || 0), 0) / count).toFixed(1))
+    : 0;
+  return {
+    ...p,
+    reviews,
+    seller: p.seller
+      ? {
+          ...p.seller,
+          rating: avg,
+          reviewsCount: count
+        }
+      : p.seller
+  };
+}
+
+export async function fetchRemoteProductsWithStatus(): Promise<{ products: Product[]; authoritative: boolean }> {
   let firestoreProducts: Product[] = [];
-  
+  let firestoreOk = false;
+
   if (isFirebaseReady()) {
     try {
       const snap = await getDocs(collection(db, 'products'));
+      firestoreOk = true;
       if (!snap.empty) {
         snap.forEach(d => {
           const data = d.data() as Product;
-          if (data && data.id) {
-            firestoreProducts.push(data);
+          if (data && data.id && !deletedProductIds.has(data.id)) {
+            firestoreProducts.push(sanitizeProductReviews(data));
           }
         });
       }
@@ -511,11 +551,18 @@ export async function fetchRemoteProducts(): Promise<Product[]> {
 
   // Fetch server products
   let serverProducts: Product[] = [];
+  let serverOk = false;
   try {
     const res = await fetch('/api/products');
     if (res.ok) {
       const data = await res.json();
-      serverProducts = Array.isArray(data) ? data : (data?.products || []);
+      const rawArr = Array.isArray(data) ? data : (Array.isArray(data?.products) ? data.products : null);
+      if (rawArr) {
+        serverOk = true;
+        serverProducts = rawArr
+          .filter((p: Product) => p && p.id && !deletedProductIds.has(p.id))
+          .map((p: Product) => sanitizeProductReviews(p));
+      }
     }
   } catch (err) {
     console.warn('Notice: Server products fetch:', err);
@@ -538,7 +585,15 @@ export async function fetchRemoteProducts(): Promise<Product[]> {
     });
   }
 
-  return Array.from(prodMap.values());
+  return {
+    products: Array.from(prodMap.values()),
+    authoritative: serverOk || firestoreOk
+  };
+}
+
+export async function fetchRemoteProducts(): Promise<Product[]> {
+  const { products } = await fetchRemoteProductsWithStatus();
+  return products;
 }
 
 export async function saveRemoteProduct(product: Product): Promise<void> {
@@ -562,6 +617,9 @@ export async function saveRemoteProduct(product: Product): Promise<void> {
 }
 
 export async function deleteRemoteProduct(productId: string): Promise<void> {
+  deletedProductIds.add(productId);
+  bumpProductMutationEpoch();
+
   if (isFirebaseReady()) {
     try {
       await deleteDoc(doc(db, 'products', productId));
@@ -577,20 +635,31 @@ export async function deleteRemoteProduct(productId: string): Promise<void> {
   }
 }
 
-export function subscribeToRemoteProducts(onUpdate: (products: Product[]) => void): () => void {
+export async function deleteRemoteReview(productId: string, reviewId: string): Promise<void> {
+  deletedReviewIds.add(reviewId);
+  bumpProductMutationEpoch();
+
+  try {
+    await fetch(`/api/products/${productId}/reviews/${reviewId}`, { method: 'DELETE' });
+  } catch (err) {
+    console.warn('Notice: Server delete review:', err);
+  }
+}
+
+export function subscribeToRemoteProducts(onUpdate: (products: Product[], isAuthoritative?: boolean) => void): () => void {
   let unsubFirestore: Unsubscribe | null = null;
 
   if (isFirebaseReady()) {
     try {
       unsubFirestore = onSnapshot(collection(db, 'products'), (snap) => {
-        if (!snap.empty) {
-          const list: Product[] = [];
-          snap.forEach(d => {
-            const item = d.data() as Product;
-            if (item && item.id) list.push(item);
-          });
-          onUpdate(list);
-        }
+        const list: Product[] = [];
+        snap.forEach(d => {
+          const item = d.data() as Product;
+          if (item && item.id && !deletedProductIds.has(item.id)) {
+            list.push(sanitizeProductReviews(item));
+          }
+        });
+        onUpdate(list, true);
       }, (err) => {
         console.warn('Firestore products realtime subscription:', err);
       });
@@ -600,12 +669,16 @@ export function subscribeToRemoteProducts(onUpdate: (products: Product[]) => voi
   }
 
   const pollInterval = setInterval(() => {
+    const epochAtStart = productMutationEpoch;
     fetch('/api/products')
-      .then(res => res.ok ? res.json() : [])
-      .then((serverProds: Product[]) => {
-        if (Array.isArray(serverProds) && serverProds.length > 0) {
-          onUpdate(serverProds);
-        }
+      .then(res => (res.ok ? res.json() : null))
+      .then((serverProds: Product[] | null) => {
+        if (!Array.isArray(serverProds)) return;
+        if (productMutationEpoch !== epochAtStart) return;
+        const clean = serverProds
+          .filter(p => p && p.id && !deletedProductIds.has(p.id))
+          .map(p => sanitizeProductReviews(p));
+        onUpdate(clean, true);
       })
       .catch(() => {});
   }, 7000);
@@ -818,6 +891,41 @@ export async function markRemoteConversationRead(convId: string, username: strin
   } catch (err) {}
 }
 
+export async function markRemoteConversationUnread(
+  convId: string,
+  username: string,
+  unreadCount: number
+): Promise<void> {
+  const cleanU = (username || '').toLowerCase().trim().replace(/^@+/, '');
+  if (!cleanU) return;
+
+  if (isFirebaseReady()) {
+    try {
+      const convRef = doc(db, 'conversations', convId);
+      const snap = await getDoc(convRef);
+      if (snap.exists()) {
+        const data = snap.data() as Conversation;
+        const unreadBy = { ...(data.unreadCountBy || {}), [cleanU]: unreadCount };
+        await updateDoc(convRef, {
+          unreadCount,
+          unreadCountBy: unreadBy
+        });
+      }
+    } catch {}
+  }
+
+  try {
+    await fetch(`/api/conversations/${convId}/unread`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: cleanU, unreadCount })
+    });
+    try {
+      window.dispatchEvent(new CustomEvent('socialcart_conversation_updated', { detail: { convId } }));
+    } catch {}
+  } catch {}
+}
+
 export async function deleteRemoteConversation(convId: string): Promise<void> {
   if (isFirebaseReady()) {
     try {
@@ -997,4 +1105,45 @@ export async function saveRemoteUser(user: User): Promise<void> {
       body: JSON.stringify(user)
     });
   } catch (err) {}
+}
+
+// ==========================================
+// 6. CART PERSISTENCE (PER-USER)
+// ==========================================
+
+export async function fetchRemoteCart(userId: string): Promise<{ items: CartItem[]; authoritative: boolean }> {
+  if (!userId || userId === 'guest') {
+    return { items: [], authoritative: false };
+  }
+
+  try {
+    const res = await fetch(`/api/cart?userId=${encodeURIComponent(userId)}`);
+    if (res.ok) {
+      const data = await res.json();
+      if (Array.isArray(data)) {
+        return {
+          items: data.filter(c => c && c.product && c.product.id && Number(c.quantity) > 0),
+          authoritative: true
+        };
+      }
+    }
+  } catch (err) {
+    console.warn('Notice: Server cart fetch:', err);
+  }
+
+  return { items: [], authoritative: false };
+}
+
+export async function saveRemoteCart(userId: string, items: CartItem[]): Promise<void> {
+  if (!userId || userId === 'guest') return;
+
+  try {
+    await fetch('/api/cart', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId, items })
+    });
+  } catch (err) {
+    console.warn('Notice: Server cart save:', err);
+  }
 }

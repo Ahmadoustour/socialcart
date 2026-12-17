@@ -150,6 +150,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       onClick={onClose}
     >
       <div 
+        data-testid="checkout-modal"
         className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl shadow-2xl max-w-lg w-full p-6 text-slate-900 dark:text-slate-100 max-h-[90vh] overflow-y-auto my-auto mx-auto"
         onClick={(e) => e.stopPropagation()}
       >
@@ -211,10 +212,11 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
 
             <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between font-bold text-sm">
               <span>المجموع المطلوب دفعه:</span>
-              <span className="text-xl font-black text-emerald-600 dark:text-emerald-400">${totalAmount}</span>
+              <span data-testid="checkout-step1-total" className="text-xl font-black text-emerald-600 dark:text-emerald-400">${totalAmount}</span>
             </div>
 
             <button
+              data-testid="checkout-step1-next"
               onClick={handleProceedToPayment}
               className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-3 rounded-xl shadow-md transition flex items-center justify-center gap-2"
             >
@@ -286,6 +288,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                     <label className="block font-bold mb-1">رقم البطاقة (16 رقماً):</label>
                     <input
                       type="text"
+                      data-testid="checkout-card-number"
                       maxLength={19}
                       value={newCardNumber}
                       onChange={(e) => setNewCardNumber(formatCardNumber(e.target.value.replace(/\D/g, '')))}
@@ -299,6 +302,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                       <label className="block font-bold mb-1">الصلاحية (MM/YY):</label>
                       <input
                         type="text"
+                        data-testid="checkout-card-expiry"
                         maxLength={5}
                         value={newExpiry}
                         onChange={(e) => {
@@ -314,6 +318,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                       <label className="block font-bold mb-1">رمز الأمان (CVV):</label>
                       <input
                         type="password"
+                        data-testid="checkout-card-cvv"
                         maxLength={4}
                         value={newCvv}
                         onChange={(e) => setNewCvv(e.target.value.replace(/\D/g, ''))}
@@ -337,7 +342,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
             </div>
 
             {cardError && (
-              <div className="p-2.5 bg-rose-50 dark:bg-rose-950 text-rose-700 dark:text-rose-300 rounded-xl font-bold">
+              <div data-testid="checkout-card-error" className="p-2.5 bg-rose-50 dark:bg-rose-950 text-rose-700 dark:text-rose-300 rounded-xl font-bold">
                 ⚠️ {cardError}
               </div>
             )}
@@ -352,6 +357,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
               </button>
               <button
                 type="button"
+                data-testid="checkout-step2-next"
                 onClick={handleProceedTo3DSecure}
                 className="flex-1 bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2.5 rounded-xl shadow transition flex items-center justify-center gap-1.5"
               >
@@ -383,6 +389,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
               </label>
               <input
                 type="text"
+                data-testid="checkout-otp-input"
                 maxLength={6}
                 value={otpCode}
                 onChange={(e) => setOtpCode(e.target.value)}
@@ -404,6 +411,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
               </button>
               <button
                 type="button"
+                data-testid="checkout-confirm-btn"
                 onClick={handleConfirm3DSecure}
                 disabled={isProcessing}
                 className="flex-1 bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-3 rounded-xl shadow-md transition flex items-center justify-center gap-2"
@@ -423,7 +431,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
 
         {/* STEP 4: Success Screen */}
         {step === 4 && (
-          <div className="text-center py-6 space-y-4 text-xs animate-fadeIn">
+          <div data-testid="checkout-success" className="text-center py-6 space-y-4 text-xs animate-fadeIn">
             <div className="w-16 h-16 rounded-full bg-emerald-100 dark:bg-emerald-950 text-emerald-600 dark:text-emerald-400 flex items-center justify-center mx-auto">
               <CheckCircle2 className="w-10 h-10" />
             </div>
@@ -438,6 +446,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
             </div>
 
             <button
+              data-testid="checkout-done-btn"
               onClick={onClose}
               className="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-3 rounded-xl shadow-md transition"
             >

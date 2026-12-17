@@ -6,7 +6,13 @@ import path from 'node:path';
 const PORT = Number(process.env.PORT) || 3000;
 const BASE_URL = process.env.BASE_URL || `http://localhost:${PORT}`;
 const START_SERVER = process.env.START_SERVER === '1';
-const USERS_FILE = path.join(process.cwd(), 'data', 'users.json');
+const DATA_DIR = path.join(process.cwd(), 'data');
+const POSTS_FILE = path.join(DATA_DIR, 'posts.json');
+const PRODUCTS_FILE = path.join(DATA_DIR, 'products.json');
+const ORDERS_FILE = path.join(DATA_DIR, 'orders.json');
+const CONVERSATIONS_FILE = path.join(DATA_DIR, 'conversations.json');
+const CARTS_FILE = path.join(DATA_DIR, 'carts.json');
+const USERS_FILE = path.join(DATA_DIR, 'users.json');
 
 const FALLBACK_CHROMIUM_PATHS = [
   '/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell',
@@ -80,8 +86,11 @@ async function registerUser(page, user, trackers) {
   trackers.createdUsernames.add(user.username.toLowerCase());
   trackers.createdEmails.add(user.email.toLowerCase());
 
-  await page.getByRole('button', { name: /تسجيل الدخول/ }).first().click();
-  await page.getByRole('button', { name: 'إنشاء حساب' }).first().click();
+  const signupTab = page.getByRole('button', { name: 'إنشاء حساب' }).first();
+  if (!(await signupTab.isVisible().catch(() => false))) {
+    await page.getByRole('button', { name: /تسجيل الدخول/ }).first().click();
+  }
+  await signupTab.click();
 
   await page.locator('input[placeholder*="عبد الله السعيد"]').fill(user.displayName);
   await page.locator('input[placeholder="abdullah_dev"]').fill(user.username);
@@ -94,7 +103,62 @@ async function registerUser(page, user, trackers) {
   await page.getByText('تم التحقق بنجاح (أنت بشري)').waitFor({ timeout: 5000 });
 
   await page.getByRole('button', { name: /إنشاء الحساب وبدء التجربة/ }).click();
-  await page.locator('button:has-text("منشور جديد")').first().waitFor({ timeout: 10000 });
+  await page.locator('[data-testid="nav-tab-profile"], [data-testid="nav-tab-purchases"]').first().waitFor({ timeout: 10000 });
+}
+
+async function loginUser(page, user) {
+  await page.getByRole('button', { name: /تسجيل الدخول/ }).first().click();
+  await page.locator('input[placeholder*="name@example.com"]').fill(user.username);
+  await page.locator('input[placeholder="••••••••"]').first().fill(user.password);
+  await page.getByText('أنا لست برنامج روبوت').click();
+  await page.getByText('تم التحقق بنجاح (أنت بشري)').waitFor({ timeout: 5000 });
+  await page.locator('form button[type="submit"]').click();
+  await page.locator('[data-testid="nav-tab-profile"], [data-testid="nav-tab-purchases"]').first().waitFor({ timeout: 10000 });
+}
+
+async function verifyAcrossSixReloads(page, verifyFn, label = 'ReloadCheck') {
+  const TOTAL_RELOADS = 6;
+  const MIN_SPAN_MS = 15000;
+  const startTime = Date.now();
+
+  for (let reloadIdx = 1; reloadIdx <= TOTAL_RELOADS; reloadIdx++) {
+    await page.reload({ waitUntil: 'networkidle' });
+
+    // Every reload must preserve logged-in session without falling back to guest state
+    await page.locator('[data-testid="nav-section-social"]').first().waitFor({ timeout: 10000 });
+    const loginBtns = await page.getByRole('button', { name: /تسجيل الدخول/ }).count();
+    assert(loginBtns === 0, `[${label}] Session lost on reload ${reloadIdx}/${TOTAL_RELOADS}`);
+
+    await verifyFn(reloadIdx);
+
+    const targetElapsedMs = Math.round((reloadIdx / TOTAL_RELOADS) * MIN_SPAN_MS);
+    const remainingMs = targetElapsedMs - (Date.now() - startTime);
+    if (remainingMs > 0) {
+      await page.waitForTimeout(remainingMs);
+      // Re-run verification at end of interval to catch background poll flicker
+      await verifyFn(reloadIdx);
+    }
+  }
+
+  const totalElapsed = Date.now() - startTime;
+  assert(totalElapsed >= MIN_SPAN_MS - 100, `[${label}] 6-reload window finished too fast (${totalElapsed}ms)`);
+  console.log(`[${label}] Verified 6 reloads across ${(totalElapsed / 1000).toFixed(1)}s with zero flicker!`);
+}
+
+async function verifyInCleanContext(browser, user, verifyFn, errors, label = 'CleanContext') {
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const page = await ctx.newPage();
+  attachErrorListeners(page, label, errors);
+  try {
+    await page.goto(BASE_URL, { waitUntil: 'networkidle' });
+    const hasPriorStorage = await page.evaluate(() => Boolean(localStorage.getItem('socialcart_user')));
+    assert(!hasPriorStorage, `[${label}] Expected empty localStorage in fresh BrowserContext`);
+    await loginUser(page, user);
+    await verifyFn(page);
+    console.log(`[${label}] Verified 100% server persistence in fresh BrowserContext!`);
+  } finally {
+    await ctx.close();
+  }
 }
 
 async function createPost(page, { title, description, tags }, trackers) {
@@ -111,6 +175,27 @@ async function createPost(page, { title, description, tags }, trackers) {
   assert(postId, `Post "${title}" missing data-post-id`);
   trackers.createdPostIds.add(postId);
   return postId;
+}
+
+async function createProduct(page, { title, description, price, category, fileUrl }, trackers) {
+  await page.locator('[data-testid="nav-section-market"]').first().click();
+  await page.locator('[data-testid="nav-sell-product-btn"]').first().click();
+
+  await page.locator('input[placeholder*="حزمة أيقونات 3D"]').fill(title);
+  await page.locator('textarea[placeholder*="اشرح للمشتري"]').fill(description);
+  if (category) {
+    await page.locator('form select').first().selectOption(category);
+  }
+  await page.locator('input[type="number"][placeholder="25"]').fill(String(price));
+  await page.locator('input[placeholder*="drive.google.com"]').fill(fileUrl || 'https://files.socialcart.org/assets/digital-pack.zip');
+
+  await page.getByRole('button', { name: /إدراج المنتج في الماركت الآن/ }).click();
+  const card = page.locator(`[data-testid^="product-card-"]:has-text("${title}")`).first();
+  await card.waitFor({ timeout: 10000 });
+  const prodId = await card.getAttribute('data-product-id');
+  assert(prodId, `Product "${title}" missing data-product-id`);
+  trackers.createdProductIds.add(prodId);
+  return prodId;
 }
 
 async function getPostCountsFromDOM(page, postId) {
@@ -233,20 +318,33 @@ async function runEdgeCaseSuite(browser, trackers, errors, runId) {
     assert(srvPost1.likesCount === 1, `Profile sync resurrected likes (${srvPost1.likesCount})`);
     assert(srvPost1.comments.length === 4, `Profile sync resurrected deleted comments (${srvPost1.comments.length})`);
 
-    // Observe Context B across 8.5s poll window for zero flicker + updated author name
-    const startSample = Date.now();
-    while (Date.now() - startSample < 8500) {
+    // Verify across 6 consecutive reloads over 15s (zero flicker + updated author name + no resurrected deleted comment)
+    await verifyAcrossSixReloads(pageB, async (reloadIdx) => {
+      await pageB.locator(`[data-post-id="${post1Id}"]`).waitFor({ timeout: 10000 });
       const counts = await getPostCountsFromDOM(pageB, post1Id);
-      assert(counts.likes === 1 && counts.comments === 4, `Flicker detected: ${JSON.stringify(counts)}`);
-      await pageB.waitForTimeout(300);
-    }
-    assert((await pageB.locator(`[data-post-id="${post1Id}"]`).innerText()).includes(updatedName), 'Updated author name did not sync to Context B');
+      assert(counts.likes === 1 && counts.comments === 4, `Flicker on reload #${reloadIdx}: ${JSON.stringify(counts)}`);
+      const postText = await pageB.locator(`[data-post-id="${post1Id}"]`).innerText();
+      assert(postText.includes(updatedName), `Updated author name missing on reload #${reloadIdx}`);
+      assert(!postText.includes(`تعليق_3_${runId}`), `Deleted comment resurrected on reload #${reloadIdx}`);
+    }, 'SuiteA-ContextB');
 
-    // Delete post2 on Account A -> verify Account B auto-removes it via poll
+    // Verify same state in a brand-new clean BrowserContext (no localStorage)
+    await verifyInCleanContext(browser, userB, async (cleanPage) => {
+      await cleanPage.locator(`[data-post-id="${post1Id}"]`).waitFor({ timeout: 10000 });
+      const counts = await getPostCountsFromDOM(cleanPage, post1Id);
+      assert(counts.likes === 1 && counts.comments === 4, `CleanContext mismatch: ${JSON.stringify(counts)}`);
+      const postText = await cleanPage.locator(`[data-post-id="${post1Id}"]`).innerText();
+      assert(postText.includes(updatedName), 'Updated author name missing in clean BrowserContext');
+      assert(!postText.includes(`تعليق_3_${runId}`), 'Deleted comment resurrected in clean BrowserContext');
+    }, errors, 'SuiteA-CleanCtxB');
+
+    // Delete post2 on Account A -> verify Account B auto-removes it via poll and stays deleted after reload
     await pageA.getByRole('button', { name: /منشوراتي/ }).first().click();
     await pageA.locator(`div.rounded-2xl:has-text("تحقق حذف ثاني ${runId}") button[title="حذف هذا المنشور"]`).first().click();
     await pageA.getByRole('button', { name: 'نعم، احذف نهائياً' }).click();
     await pageB.locator(`[data-post-id="${post2Id}"]`).waitFor({ state: 'detached', timeout: 11000 });
+    await pageB.reload({ waitUntil: 'networkidle' });
+    assert((await pageB.locator(`[data-post-id="${post2Id}"]`).count()) === 0, 'Deleted post2 resurrected after reload!');
 
     // Delete post1 as well so Suite B starts cleanly without edge-case posts
     await pageA.locator(`div.rounded-2xl:has-text("تحقق تزامن أول ${runId}") button[title="حذف هذا المنشور"]`).first().click();
@@ -321,14 +419,7 @@ async function runScale10x10x10Suite(browser, trackers, errors, runId) {
 
     try {
       await page.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
-      // Login existing account
-      await page.getByRole('button', { name: /تسجيل الدخول/ }).first().click();
-      await page.locator('input[placeholder*="name@example.com"]').fill(accounts[a].username);
-      await page.locator('input[placeholder="••••••••"]').first().fill(accounts[a].password);
-      await page.getByText('أنا لست برنامج روبوت').click();
-      await page.getByText('تم التحقق بنجاح (أنت بشري)').waitFor({ timeout: 5000 });
-      await page.locator('form button[type="submit"]').click();
-      await page.locator('button:has-text("منشور جديد")').first().waitFor({ timeout: 10000 });
+      await loginUser(page, accounts[a]);
       await page.locator(`[data-post-id="${postIds[0]}"]`).waitFor({ timeout: 10000 });
 
       for (let i = 0; i < postIds.length; i++) {
@@ -371,16 +462,16 @@ async function runScale10x10x10Suite(browser, trackers, errors, runId) {
       assert(counts.comments === 10, `Post ${pid} expected 10 comments in DOM, got ${counts.comments}`);
     }
 
-    // Anti-flicker 8.5s poll check across sample of posts
+    // Anti-flicker check across 6 reloads over 15 seconds on sampled posts (and all 100 on final reload)
     const sampleIds = [postIds[0], postIds[Math.floor(postIds.length / 2)], postIds[postIds.length - 1]];
-    const startPoll = Date.now();
-    while (Date.now() - startPoll < 8500) {
-      for (const pid of sampleIds) {
+    await verifyAcrossSixReloads(pageV, async (reloadIdx) => {
+      const checkIds = reloadIdx === 6 ? postIds : sampleIds;
+      await pageV.locator(`[data-post-id="${checkIds[0]}"]`).waitFor({ timeout: 10000 });
+      for (const pid of checkIds) {
         const counts = await getPostCountsFromDOM(pageV, pid);
-        assert(counts.likes === 10 && counts.comments === 10, `Flicker on ${pid}: ${JSON.stringify(counts)}`);
+        assert(counts.likes === 10 && counts.comments === 10, `Flicker on reload #${reloadIdx} for ${pid}: ${JSON.stringify(counts)}`);
       }
-      await pageV.waitForTimeout(400);
-    }
+    }, 'SuiteB-Verifier');
 
     // Verify server JSON counts match 100%
     const srvPosts = await (await fetch(`${BASE_URL}/api/posts`)).json();
@@ -396,8 +487,670 @@ async function runScale10x10x10Suite(browser, trackers, errors, runId) {
   }
 }
 
+async function runMessagesE2ESuite(browser, trackers, errors, runId) {
+  console.log('=== Suite C: Social + Market Messages (Dual Channel, Unread Toggle, 6 Reloads / 15s, Clean Context) ===');
+  const sellerUser = {
+    displayName: `بائع_الرسائل_${runId}`,
+    username: `e2e_msg_seller_${runId}`,
+    email: `e2e_msg_seller_${runId}@example.com`,
+    password: 'StrongPassword#123'
+  };
+  const buyerUser = {
+    displayName: `مشتري_الرسائل_${runId}`,
+    username: `e2e_msg_buyer_${runId}`,
+    email: `e2e_msg_buyer_${runId}@example.com`,
+    password: 'StrongPassword#123'
+  };
+
+  const ctxSeller = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const ctxBuyer = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const pageSeller = await ctxSeller.newPage();
+  const pageBuyer = await ctxBuyer.newPage();
+
+  attachErrorListeners(pageSeller, 'Messages-Seller', errors);
+  attachErrorListeners(pageBuyer, 'Messages-Buyer', errors);
+
+  const postTitle = `منشور_مراسلة_اجتماعية_${runId}`;
+  const productTitle = `حزمة_استفسار_متجر_${runId}`;
+  const buyerSocialMsg = `رسالة_اجتماعية_اولى_${runId}`;
+  const sellerSocialReply = `رد_اجتماعي_من_البائع_${runId}`;
+  const buyerMarketMsg = `استفسار_منتج_رقمي_${runId}`;
+  const sellerMarketReply = `رد_المتجر_من_البائع_${runId}`;
+
+  try {
+    // 1. Seller creates 1 Social post + 1 Marketplace product
+    await pageSeller.goto(BASE_URL, { waitUntil: 'networkidle' });
+    await registerUser(pageSeller, sellerUser, trackers);
+    const postId = await createPost(pageSeller, {
+      title: postTitle,
+      description: 'منشور للتأكد من أن المراسلة الاجتماعية لا تختلط بمراسلات المتجر.',
+      tags: 'تواصل'
+    }, trackers);
+
+    const prodId = await createProduct(pageSeller, {
+      title: productTitle,
+      description: 'منتج لاختبار استفسارات المتجر وشارة عدم القراءة.',
+      price: 35,
+      category: 'برمجة وتطوير',
+      fileUrl: `https://files.socialcart.org/assets/msg_item_${runId}.zip`
+    }, trackers);
+    await pageSeller.waitForTimeout(500);
+
+    // Return seller to Social Feed home so unread badges for both sections are observable cleanly
+    await pageSeller.locator('[data-testid="nav-section-social"]').first().click();
+
+    // 2. Buyer registers, opens Social chat directly from Seller's post
+    await pageBuyer.goto(BASE_URL, { waitUntil: 'networkidle' });
+    await registerUser(pageBuyer, buyerUser, trackers);
+    const postCardBuyer = pageBuyer.locator(`[data-post-id="${postId}"]`).first();
+    await postCardBuyer.waitFor({ timeout: 10000 });
+    await postCardBuyer.getByRole('button', { name: 'مراسلة' }).click();
+
+    await pageBuyer.locator('[data-testid="messages-hub-social"]').waitFor({ timeout: 8000 });
+    assert((await pageBuyer.locator('[data-testid="chat-active-product-banner"]').count()) === 0, 'Social chat unexpectedly showed product banner!');
+
+    const socialCardBuyer = pageBuyer.locator(`[data-testid^="conv-card-"]:has-text("${sellerUser.displayName}")`).first();
+    await socialCardBuyer.waitFor({ timeout: 8000 });
+    const socialConvId = await socialCardBuyer.getAttribute('data-conv-id');
+    assert(socialConvId, 'Missing socialConvId');
+    trackers.createdConvIds.add(socialConvId);
+
+    await pageBuyer.locator('[data-testid="chat-message-input"]').fill(buyerSocialMsg);
+    await pageBuyer.locator('[data-testid="chat-send-btn"]').click();
+    await pageBuyer.locator(`[data-testid^="chat-msg-"]:has-text("${buyerSocialMsg}")`).waitFor({ timeout: 8000 });
+
+    // 3. Same Buyer navigates to Marketplace & opens Market inquiry chat on Seller's product
+    await pageBuyer.locator('[data-testid="nav-section-market"]').first().click();
+    await pageBuyer.locator(`[data-testid="product-card-${prodId}"]`).waitFor({ timeout: 10000 });
+    await pageBuyer.locator(`[data-testid="contact-seller-${prodId}"]`).click();
+
+    await pageBuyer.locator('[data-testid="messages-hub-market"]').waitFor({ timeout: 8000 });
+    const bannerText = await pageBuyer.locator('[data-testid="chat-active-product-banner"]').innerText();
+    assert(bannerText.includes(productTitle), `Market inquiry banner missing product title (${bannerText})`);
+
+    const marketCardBuyer = pageBuyer.locator(`[data-testid^="conv-card-"]:has-text("${productTitle}")`).first();
+    await marketCardBuyer.waitFor({ timeout: 8000 });
+    const marketConvId = await marketCardBuyer.getAttribute('data-conv-id');
+    assert(marketConvId && marketConvId !== socialConvId, 'Market chat collided with Social chat ID!');
+    trackers.createdConvIds.add(marketConvId);
+
+    await pageBuyer.locator('[data-testid="chat-message-input"]').fill(buyerMarketMsg);
+    await pageBuyer.locator('[data-testid="chat-send-btn"]').click();
+    await pageBuyer.locator(`[data-testid^="chat-msg-"]:has-text("${buyerMarketMsg}")`).waitFor({ timeout: 8000 });
+
+    // 4. Seller verifies unread badges in BOTH sections, channel isolation, reads & replies in both
+    await pageSeller.locator('[data-testid="nav-unread-social-badge"]').waitFor({ timeout: 8000 });
+    await pageSeller.locator('[data-testid="nav-tab-social-messages"]').click();
+    await pageSeller.locator('[data-testid="messages-hub-social"]').waitFor({ timeout: 8000 });
+
+    // Strictly isolated: Social hub must contain socialConvId and NOT marketConvId
+    await pageSeller.locator(`[data-testid="conv-card-${socialConvId}"]`).waitFor({ timeout: 8000 });
+    assert((await pageSeller.locator(`[data-testid="conv-card-${marketConvId}"]`).count()) === 0, 'Market conversation leaked into Social MessagesHub!');
+    await pageSeller.locator(`[data-testid="conv-unread-${socialConvId}"]`).waitFor({ timeout: 5000 });
+
+    // Open Social chat -> unread badge clears -> reply back
+    await pageSeller.locator(`[data-testid="conv-card-${socialConvId}"]`).click();
+    await pageSeller.locator(`[data-testid="conv-unread-${socialConvId}"]`).waitFor({ state: 'detached', timeout: 5000 });
+    await pageSeller.locator(`[data-testid^="chat-msg-"]:has-text("${buyerSocialMsg}")`).waitFor({ timeout: 8000 });
+    await pageSeller.locator('[data-testid="chat-message-input"]').fill(sellerSocialReply);
+    await pageSeller.locator('[data-testid="chat-send-btn"]').click();
+    await pageSeller.locator(`[data-testid^="chat-msg-"]:has-text("${sellerSocialReply}")`).waitFor({ timeout: 8000 });
+
+    // Switch Seller to Market -> verify Market unread badge & product pill -> read & reply
+    await pageSeller.locator('[data-testid="nav-section-market"]').first().click();
+    await pageSeller.locator('[data-testid="nav-unread-market-badge"]').waitFor({ timeout: 8000 });
+    await pageSeller.locator('[data-testid="nav-tab-market-messages"]').click();
+    await pageSeller.locator('[data-testid="messages-hub-market"]').waitFor({ timeout: 8000 });
+
+    await pageSeller.locator(`[data-testid="conv-card-${marketConvId}"]`).waitFor({ timeout: 8000 });
+    assert((await pageSeller.locator(`[data-testid="conv-card-${socialConvId}"]`).count()) === 0, 'Social conversation leaked into Market MessagesHub!');
+    const pillText = await pageSeller.locator(`[data-testid="conv-product-pill-${marketConvId}"]`).innerText();
+    assert(pillText.includes(productTitle), `Product pill mismatch: ${pillText}`);
+    await pageSeller.locator(`[data-testid="conv-unread-${marketConvId}"]`).waitFor({ timeout: 5000 });
+
+    await pageSeller.locator(`[data-testid="conv-card-${marketConvId}"]`).click();
+    await pageSeller.locator(`[data-testid="conv-unread-${marketConvId}"]`).waitFor({ state: 'detached', timeout: 5000 });
+    await pageSeller.locator(`[data-testid^="chat-msg-"]:has-text("${buyerMarketMsg}")`).waitFor({ timeout: 8000 });
+    await pageSeller.locator('[data-testid="chat-message-input"]').fill(sellerMarketReply);
+    await pageSeller.locator('[data-testid="chat-send-btn"]').click();
+    await pageSeller.locator(`[data-testid^="chat-msg-"]:has-text("${sellerMarketReply}")`).waitFor({ timeout: 8000 });
+
+    // 5. Buyer receives both replies live via poll
+    await pageBuyer.locator(`[data-testid^="chat-msg-"]:has-text("${sellerMarketReply}")`).waitFor({ timeout: 8000 });
+    await pageBuyer.locator('[data-testid="nav-section-social"]').first().click();
+    await pageBuyer.locator('[data-testid="nav-tab-social-messages"]').click();
+    await pageBuyer.locator(`[data-testid="conv-card-${socialConvId}"]`).click();
+    await pageBuyer.locator(`[data-testid^="chat-msg-"]:has-text("${sellerSocialReply}")`).waitFor({ timeout: 8000 });
+
+    // 6. Seller toggles Market conversation UNREAD -> verify unread server persistence across 6 reloads / 15s + clean context!
+    await pageSeller.locator(`[data-testid="conv-toggle-unread-${marketConvId}"]`).click();
+    await pageSeller.locator(`[data-testid="conv-unread-${marketConvId}"]`).waitFor({ timeout: 5000 });
+    await pageSeller.locator('[data-testid="nav-unread-market-badge"]').waitFor({ timeout: 5000 });
+    await pageSeller.waitForTimeout(500);
+
+    await verifyAcrossSixReloads(pageSeller, async (reloadIdx) => {
+      // Check Social isolation + full two-way social messages
+      await pageSeller.locator('[data-testid="nav-tab-social-messages"]').click();
+      await pageSeller.locator('[data-testid="messages-hub-social"]').waitFor({ timeout: 8000 });
+      await pageSeller.locator(`[data-testid="conv-card-${socialConvId}"]`).waitFor({ timeout: 8000 });
+      assert((await pageSeller.locator(`[data-testid="conv-card-${marketConvId}"]`).count()) === 0, `[Reload #${reloadIdx}] Market chat leaked into Social!`);
+      await pageSeller.locator(`[data-testid="conv-card-${socialConvId}"]`).click();
+      await pageSeller.locator(`[data-testid^="chat-msg-"]:has-text("${buyerSocialMsg}")`).waitFor({ timeout: 8000 });
+      await pageSeller.locator(`[data-testid^="chat-msg-"]:has-text("${sellerSocialReply}")`).waitFor({ timeout: 8000 });
+
+      // Check Market unread state persisted (do NOT click card so unread badge stays observable across all 6 reloads)
+      await pageSeller.locator('[data-testid="nav-section-market"]').first().click();
+      await pageSeller.locator('[data-testid="nav-unread-market-badge"]').waitFor({ timeout: 8000 });
+      await pageSeller.locator('[data-testid="nav-tab-market-messages"]').click();
+      await pageSeller.locator(`[data-testid="conv-card-${marketConvId}"]`).waitFor({ timeout: 8000 });
+      await pageSeller.locator(`[data-testid="conv-unread-${marketConvId}"]`).waitFor({ timeout: 5000 });
+      assert((await pageSeller.locator(`[data-testid="conv-card-${socialConvId}"]`).count()) === 0, `[Reload #${reloadIdx}] Social chat leaked into Market!`);
+
+      // Return to social header for next reload baseline
+      await pageSeller.locator('[data-testid="nav-section-social"]').first().click();
+    }, 'SuiteC-Seller6Reloads');
+
+    // Verify Seller unread toggle + full thread messages in a clean BrowserContext (no localStorage)
+    await verifyInCleanContext(browser, sellerUser, async (cleanSeller) => {
+      await cleanSeller.locator('[data-testid="nav-section-market"]').first().click();
+      await cleanSeller.locator('[data-testid="nav-unread-market-badge"]').waitFor({ timeout: 8000 });
+      await cleanSeller.locator('[data-testid="nav-tab-market-messages"]').click();
+      await cleanSeller.locator(`[data-testid="conv-unread-${marketConvId}"]`).waitFor({ timeout: 5000 });
+      // Click card in clean context -> clears unread and renders both Market messages from server
+      await cleanSeller.locator(`[data-testid="conv-card-${marketConvId}"]`).click();
+      await cleanSeller.locator(`[data-testid="conv-unread-${marketConvId}"]`).waitFor({ state: 'detached', timeout: 5000 });
+      await cleanSeller.locator(`[data-testid^="chat-msg-"]:has-text("${buyerMarketMsg}")`).waitFor({ timeout: 8000 });
+      await cleanSeller.locator(`[data-testid^="chat-msg-"]:has-text("${sellerMarketReply}")`).waitFor({ timeout: 8000 });
+      assert((await cleanSeller.locator('[data-testid="chat-active-product-banner"]').innerText()).includes(productTitle), 'CleanContext Market banner mismatch');
+    }, errors, 'SuiteC-CleanSeller');
+
+    // Also verify Buyer's both conversations & full message threads across 6 reloads / 15s
+    await verifyAcrossSixReloads(pageBuyer, async () => {
+      await pageBuyer.locator('[data-testid="nav-tab-social-messages"]').click();
+      await pageBuyer.locator(`[data-testid="conv-card-${socialConvId}"]`).click();
+      await pageBuyer.locator(`[data-testid^="chat-msg-"]:has-text("${buyerSocialMsg}")`).waitFor({ timeout: 8000 });
+      await pageBuyer.locator(`[data-testid^="chat-msg-"]:has-text("${sellerSocialReply}")`).waitFor({ timeout: 8000 });
+
+      await pageBuyer.locator('[data-testid="nav-section-market"]').first().click();
+      await pageBuyer.locator('[data-testid="nav-tab-market-messages"]').click();
+      await pageBuyer.locator(`[data-testid="conv-card-${marketConvId}"]`).click();
+      await pageBuyer.locator(`[data-testid^="chat-msg-"]:has-text("${buyerMarketMsg}")`).waitFor({ timeout: 8000 });
+      await pageBuyer.locator(`[data-testid^="chat-msg-"]:has-text("${sellerMarketReply}")`).waitFor({ timeout: 8000 });
+
+      await pageBuyer.locator('[data-testid="nav-section-social"]').first().click();
+    }, 'SuiteC-Buyer6Reloads');
+
+    // 7. Seller deletes Social conversation -> verify permanent deletion across reload & server
+    await pageSeller.locator('[data-testid="nav-section-social"]').first().click();
+    await pageSeller.locator('[data-testid="nav-tab-social-messages"]').click();
+    await pageSeller.locator(`[data-testid="conv-delete-${socialConvId}"]`).click();
+    await pageSeller.locator('[data-testid="confirm-delete-chat-btn"]').click();
+    await pageSeller.locator(`[data-testid="conv-card-${socialConvId}"]`).waitFor({ state: 'detached', timeout: 8000 });
+    await pageSeller.waitForTimeout(500);
+
+    await pageSeller.reload({ waitUntil: 'networkidle' });
+    await pageSeller.locator('[data-testid="nav-tab-social-messages"]').click();
+    await pageSeller.locator('[data-testid="messages-hub-social"]').waitFor({ timeout: 8000 });
+    assert((await pageSeller.locator(`[data-testid="conv-card-${socialConvId}"]`).count()) === 0, 'Deleted social conversation resurrected after reload!');
+
+    console.log('Suite C passed: Social & Market messages verified across 6 reloads / 15s + clean BrowserContext!');
+  } finally {
+    await ctxSeller.close();
+    await ctxBuyer.close();
+  }
+}
+
+async function runMarketplaceAndCartE2ESuite(browser, trackers, errors, runId) {
+  console.log('=== Suite D: Marketplace Products, Self-Purchase Guard & Cart Sync (6 Reloads / 15s, Clean Context) ===');
+  const sellerUser = {
+    displayName: `بائع_المتجر_${runId}`,
+    username: `e2e_mkt_seller_${runId}`,
+    email: `e2e_mkt_seller_${runId}@example.com`,
+    password: 'StrongPassword#123'
+  };
+  const buyerUser = {
+    displayName: `مشتري_السلة_${runId}`,
+    username: `e2e_mkt_buyer_${runId}`,
+    email: `e2e_mkt_buyer_${runId}@example.com`,
+    password: 'StrongPassword#123'
+  };
+
+  const ctxSeller = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const ctxBuyer = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const pageSeller = await ctxSeller.newPage();
+  const pageBuyer = await ctxBuyer.newPage();
+
+  attachErrorListeners(pageSeller, 'MarketCart-Seller', errors);
+  attachErrorListeners(pageBuyer, 'MarketCart-Buyer', errors);
+
+  const prod1Title = `قالب_تجاري_${runId}`;
+  const prod2Title = `حزمة_برمجية_${runId}`;
+
+  try {
+    // 1. Seller registers and creates 2 products + verifies double-submit guard & self-purchase prevention
+    await pageSeller.goto(BASE_URL, { waitUntil: 'networkidle' });
+    await registerUser(pageSeller, sellerUser, trackers);
+
+    const prod1Id = await createProduct(pageSeller, {
+      title: prod1Title,
+      description: 'قالب واجهات احترافي جاهز للتشغيل مع ملفات التصميم.',
+      price: 25,
+      category: 'تصاميم وجرافيك',
+      fileUrl: `https://files.socialcart.org/assets/template_${runId}.zip`
+    }, trackers);
+
+    // Wait past 1500ms submit guard before creating second product
+    await pageSeller.waitForTimeout(1600);
+
+    const prod2Id = await createProduct(pageSeller, {
+      title: prod2Title,
+      description: 'حزمة أدوات برمجية متكاملة للمطورين.',
+      price: 40,
+      category: 'برمجة وتطوير',
+      fileUrl: `https://files.socialcart.org/assets/devpack_${runId}.zip`
+    }, trackers);
+    await pageSeller.waitForTimeout(600);
+
+    // Verify no duplicate products on server
+    const initialSrvProds = await (await fetch(`${BASE_URL}/api/products`)).json();
+    assert(initialSrvProds.filter(p => p.title === prod1Title).length === 1, 'Expected exact count 1 for prod1');
+    assert(initialSrvProds.filter(p => p.title === prod2Title).length === 1, 'Expected exact count 1 for prod2');
+
+    // Self-purchase prevention: Seller must see own-product badge and NO Add to Cart / Direct Buy buttons
+    await pageSeller.locator(`[data-testid="own-product-badge-${prod1Id}"]`).waitFor({ timeout: 5000 });
+    await pageSeller.locator(`[data-testid="own-product-badge-${prod2Id}"]`).waitFor({ timeout: 5000 });
+    assert((await pageSeller.locator(`[data-testid="add-to-cart-${prod1Id}"]`).count()) === 0, 'Seller saw Add to Cart on own product!');
+    assert((await pageSeller.locator(`[data-testid="direct-buy-${prod1Id}"]`).count()) === 0, 'Seller saw Direct Buy on own product!');
+
+    // 2. Guest Buyer verifies Auth Guard on Add-to-Cart, seeds guest cart, then registers -> verifies Guest-to-User Cart Merge
+    await pageBuyer.goto(BASE_URL, { waitUntil: 'networkidle' });
+    await pageBuyer.locator('[data-testid="nav-section-market"]').first().click();
+    await pageBuyer.locator(`[data-testid="product-card-${prod1Id}"]`).waitFor({ timeout: 10000 });
+    await pageBuyer.locator(`[data-testid="add-to-cart-${prod1Id}"]`).click();
+    await pageBuyer.getByRole('button', { name: 'إنشاء حساب' }).first().waitFor({ timeout: 5000 });
+
+    const prod1Obj = initialSrvProds.find(p => p.id === prod1Id);
+    assert(prod1Obj, 'Missing prod1Obj from server products');
+    await pageBuyer.evaluate((p) => {
+      localStorage.setItem('socialcart_cart_guest', JSON.stringify([{ product: p, quantity: 1 }]));
+    }, prod1Obj);
+
+    // Register Buyer -> merged guest cart must remain and sync to server
+    await registerUser(pageBuyer, buyerUser, trackers);
+    const buyerUserId = await pageBuyer.evaluate(() => {
+      try {
+        return JSON.parse(localStorage.getItem('socialcart_user') || '{}').id || '';
+      } catch {
+        return '';
+      }
+    });
+    assert(buyerUserId, 'Missing buyerUserId after registration');
+    trackers.createdCartUserIds.add(buyerUserId);
+
+    await pageBuyer.locator('[data-testid="nav-section-market"]').first().click();
+    await pageBuyer.locator(`[data-testid="product-card-${prod2Id}"]`).waitFor({ timeout: 10000 });
+    await pageBuyer.locator('[data-testid="nav-cart-badge"]').waitFor({ timeout: 5000 });
+    assert((await pageBuyer.locator('[data-testid="nav-cart-badge"]').innerText()).trim() === '1', 'Guest cart item did not merge on login');
+
+    // Add prod2 to cart as authenticated buyer
+    await pageBuyer.locator(`[data-testid="add-to-cart-${prod2Id}"]`).click();
+    await pageBuyer.locator('[data-testid="nav-tab-cart"]').click();
+
+    await pageBuyer.locator(`[data-testid="cart-item-${prod1Id}"]`).waitFor({ timeout: 5000 });
+    await pageBuyer.locator(`[data-testid="cart-item-${prod2Id}"]`).waitFor({ timeout: 5000 });
+    assert((await pageBuyer.locator('[data-testid="cart-total"]').innerText()).includes('$65'), 'Expected initial cart total $65');
+
+    // 3. Cart +/-/Remove math operations
+    // Increment prod1 twice -> qty = 3, subtotal = $75
+    await pageBuyer.locator(`[data-testid="cart-inc-${prod1Id}"]`).click();
+    await pageBuyer.locator(`[data-testid="cart-inc-${prod1Id}"]`).click();
+    assert((await pageBuyer.locator(`[data-testid="cart-qty-${prod1Id}"]`).innerText()).trim() === '3', 'Expected prod1 qty 3');
+    assert((await pageBuyer.locator(`[data-testid="cart-item-subtotal-${prod1Id}"]`).innerText()).includes('$75'), 'Expected prod1 subtotal $75');
+
+    // Increment prod2 once (qty=2, $80), then decrement once (qty=1, $40)
+    await pageBuyer.locator(`[data-testid="cart-inc-${prod2Id}"]`).click();
+    assert((await pageBuyer.locator(`[data-testid="cart-qty-${prod2Id}"]`).innerText()).trim() === '2', 'Expected prod2 qty 2');
+    assert((await pageBuyer.locator(`[data-testid="cart-item-subtotal-${prod2Id}"]`).innerText()).includes('$80'), 'Expected prod2 subtotal $80');
+
+    await pageBuyer.locator(`[data-testid="cart-dec-${prod2Id}"]`).click();
+    assert((await pageBuyer.locator(`[data-testid="cart-qty-${prod2Id}"]`).innerText()).trim() === '1', 'Expected prod2 qty 1 after decrement');
+    assert((await pageBuyer.locator('[data-testid="cart-total"]').innerText()).includes('$115'), 'Expected combined cart total $115');
+    assert((await pageBuyer.locator('[data-testid="cart-summary-count"]').innerText()).includes('4'), 'Expected summary count 4');
+
+    // Remove prod2 -> total becomes $75 (prod1 x 3)
+    await pageBuyer.locator(`[data-testid="cart-remove-${prod2Id}"]`).click();
+    await pageBuyer.locator(`[data-testid="cart-item-${prod2Id}"]`).waitFor({ state: 'detached', timeout: 5000 });
+    assert((await pageBuyer.locator('[data-testid="cart-total"]').innerText()).includes('$75'), 'Expected cart total $75 after removing prod2');
+    assert((await pageBuyer.locator('[data-testid="cart-summary-count"]').innerText()).includes('3'), 'Expected summary count 3 after removing prod2');
+    await pageBuyer.waitForTimeout(600);
+
+    // 4. Verify across 6 reloads over 15s (Products + Cart persist on server without flicker or resurrection of removed item)
+    await verifyAcrossSixReloads(pageBuyer, async (reloadIdx) => {
+      await pageBuyer.locator('[data-testid="nav-section-market"]').first().click();
+      await pageBuyer.locator(`[data-testid="product-card-${prod1Id}"]`).waitFor({ timeout: 10000 });
+      await pageBuyer.locator(`[data-testid="product-card-${prod2Id}"]`).waitFor({ timeout: 10000 });
+      assert((await pageBuyer.locator(`[data-testid="product-price-${prod1Id}"]`).innerText()).includes('$25'), `[Reload #${reloadIdx}] prod1 price mismatch`);
+      assert((await pageBuyer.locator(`[data-testid="product-price-${prod2Id}"]`).innerText()).includes('$40'), `[Reload #${reloadIdx}] prod2 price mismatch`);
+
+      await pageBuyer.locator('[data-testid="nav-tab-cart"]').click();
+      await pageBuyer.locator(`[data-testid="cart-item-${prod1Id}"]`).waitFor({ timeout: 8000 });
+      assert((await pageBuyer.locator(`[data-testid="cart-item-${prod2Id}"]`).count()) === 0, `[Reload #${reloadIdx}] Removed cart item prod2 resurrected!`);
+      assert((await pageBuyer.locator(`[data-testid="cart-qty-${prod1Id}"]`).innerText()).trim() === '3', `[Reload #${reloadIdx}] Cart qty mismatch`);
+      assert((await pageBuyer.locator(`[data-testid="cart-item-subtotal-${prod1Id}"]`).innerText()).includes('$75'), `[Reload #${reloadIdx}] Cart subtotal mismatch`);
+      assert((await pageBuyer.locator('[data-testid="cart-total"]').innerText()).includes('$75'), `[Reload #${reloadIdx}] Cart total mismatch`);
+
+      await pageBuyer.locator('[data-testid="nav-section-social"]').first().click();
+    }, 'SuiteD-Buyer6Reloads');
+
+    // Verify server JSON directly (/api/cart + /api/products)
+    const srvCart = await (await fetch(`${BASE_URL}/api/cart?userId=${encodeURIComponent(buyerUserId)}`)).json();
+    assert(Array.isArray(srvCart) && srvCart.length === 1, `Expected 1 server cart item, got ${JSON.stringify(srvCart)}`);
+    assert(srvCart[0].product?.id === prod1Id && srvCart[0].quantity === 3, `Server cart mismatch: ${JSON.stringify(srvCart)}`);
+
+    // Verify in Clean BrowserContext (zero localStorage)
+    await verifyInCleanContext(browser, buyerUser, async (cleanBuyer) => {
+      await cleanBuyer.locator('[data-testid="nav-section-market"]').first().click();
+      await cleanBuyer.locator(`[data-testid="product-card-${prod1Id}"]`).waitFor({ timeout: 10000 });
+      await cleanBuyer.locator('[data-testid="nav-tab-cart"]').click();
+      await cleanBuyer.locator(`[data-testid="cart-item-${prod1Id}"]`).waitFor({ timeout: 8000 });
+      assert((await cleanBuyer.locator(`[data-testid="cart-item-${prod2Id}"]`).count()) === 0, 'CleanContext showed removed prod2 in cart!');
+      assert((await cleanBuyer.locator(`[data-testid="cart-qty-${prod1Id}"]`).innerText()).trim() === '3', 'CleanContext cart qty mismatch');
+      assert((await cleanBuyer.locator('[data-testid="cart-total"]').innerText()).includes('$75'), 'CleanContext cart total mismatch');
+    }, errors, 'SuiteD-CleanBuyer');
+
+    // 5. Seller deletes prod2 -> Buyer's Marketplace auto-removes it & stays deleted after reload and on /api/products
+    await pageBuyer.locator('[data-testid="nav-section-market"]').first().click();
+    await pageBuyer.locator(`[data-testid="product-card-${prod2Id}"]`).waitFor({ timeout: 10000 });
+
+    await pageSeller.locator('[data-testid="nav-section-social"]').first().click();
+    await pageSeller.locator('[data-testid="nav-tab-profile"]').click();
+    await pageSeller.getByRole('button', { name: /منتجاتي المعروضة/ }).first().click();
+    await pageSeller.locator(`div.rounded-2xl:has-text("${prod2Title}") button[title="حذف هذا المنتج من المتجر"]`).first().click();
+    await pageSeller.getByRole('button', { name: 'نعم، احذف نهائياً' }).click();
+
+    await pageBuyer.locator(`[data-testid="product-card-${prod2Id}"]`).waitFor({ state: 'detached', timeout: 11000 });
+    await pageBuyer.reload({ waitUntil: 'networkidle' });
+    await pageBuyer.locator('[data-testid="nav-section-market"]').first().click();
+    await pageBuyer.locator(`[data-testid="product-card-${prod1Id}"]`).waitFor({ timeout: 10000 });
+    assert((await pageBuyer.locator(`[data-testid="product-card-${prod2Id}"]`).count()) === 0, 'Deleted prod2 resurrected after reload!');
+
+    const afterDeleteProds = await (await fetch(`${BASE_URL}/api/products`)).json();
+    assert(!afterDeleteProds.some(p => p.id === prod2Id), 'Deleted prod2 still present in /api/products');
+    trackers.createdProductIds.delete(prod2Id);
+
+    console.log('Suite D passed: Marketplace, self-purchase guard, cart merge/math, 6 reloads / 15s, clean context & deletion verified!');
+  } finally {
+    await ctxSeller.close();
+    await ctxBuyer.close();
+  }
+}
+
+async function runCheckoutPurchasesReviewsSuite(browser, trackers, errors, runId) {
+  console.log('=== Suite E: Checkout (Decline 0002 & 3DS Success), Purchases, Reviews & Refund Sync (6 Reloads / 15s, Clean Context) ===');
+  const sellerUser = {
+    displayName: `بائع_الشراء_${runId}`,
+    username: `e2e_chk_seller_${runId}`,
+    email: `e2e_chk_seller_${runId}@example.com`,
+    password: 'StrongPassword#123'
+  };
+  const buyerUser = {
+    displayName: `مشتري_التقييم_${runId}`,
+    username: `e2e_chk_buyer_${runId}`,
+    email: `e2e_chk_buyer_${runId}@example.com`,
+    password: 'StrongPassword#123'
+  };
+
+  const ctxSeller = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const ctxBuyer = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const pageSeller = await ctxSeller.newPage();
+  const pageBuyer = await ctxBuyer.newPage();
+
+  attachErrorListeners(pageSeller, 'Checkout-Seller', errors);
+  attachErrorListeners(pageBuyer, 'Checkout-Buyer', errors);
+
+  const prodTitle = `باقة_دفع_ومراجعة_${runId}`;
+  const reviewComment = `مراجعة_شراء_ممتازة_${runId}`;
+
+  try {
+    // 1. Seller creates digital product ($30)
+    await pageSeller.goto(BASE_URL, { waitUntil: 'networkidle' });
+    await registerUser(pageSeller, sellerUser, trackers);
+    const prodId = await createProduct(pageSeller, {
+      title: prodTitle,
+      description: 'باقة رقمية متكاملة لاختبار الدفع، الفواتير، التنزيل، والتقييمات.',
+      price: 30,
+      category: 'قوالب وأدوات',
+      fileUrl: `https://files.socialcart.org/assets/checkout_bundle_${runId}.zip`
+    }, trackers);
+    await pageSeller.waitForTimeout(500);
+
+    // 2. Buyer registers + intercepts /api/payment/verify-and-charge for deterministic decline & success testing
+    await pageBuyer.route('**/api/payment/verify-and-charge', async (route) => {
+      let body = {};
+      try {
+        body = route.request().postDataJSON() || {};
+      } catch {}
+      const digits = String(body.cardNumber || '').replace(/\D/g, '');
+      if (digits.endsWith('0002')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ success: false, message: 'رفض البنك المعاملة (بطاقة اختبار مرفوضة 0002)' })
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ success: true, chargeId: `ch_e2e_${runId}` })
+      });
+    });
+
+    await pageBuyer.goto(BASE_URL, { waitUntil: 'networkidle' });
+    await registerUser(pageBuyer, buyerUser, trackers);
+    const buyerUserId = await pageBuyer.evaluate(() => {
+      try {
+        return JSON.parse(localStorage.getItem('socialcart_user') || '{}').id || '';
+      } catch {
+        return '';
+      }
+    });
+    assert(buyerUserId, 'Missing buyerUserId in Suite E');
+    trackers.createdCartUserIds.add(buyerUserId);
+
+    // 3. Buyer adds product to cart, increments quantity to 3 ($90), starts checkout
+    await pageBuyer.locator('[data-testid="nav-section-market"]').first().click();
+    await pageBuyer.locator(`[data-testid="product-card-${prodId}"]`).waitFor({ timeout: 10000 });
+    await pageBuyer.locator(`[data-testid="add-to-cart-${prodId}"]`).click();
+    await pageBuyer.locator('[data-testid="nav-tab-cart"]').click();
+
+    await pageBuyer.locator(`[data-testid="cart-inc-${prodId}"]`).click();
+    await pageBuyer.locator(`[data-testid="cart-inc-${prodId}"]`).click();
+    assert((await pageBuyer.locator(`[data-testid="cart-qty-${prodId}"]`).innerText()).trim() === '3', 'Expected cart qty 3');
+    assert((await pageBuyer.locator('[data-testid="cart-total"]').innerText()).includes('$90'), 'Expected cart total $90');
+    await pageBuyer.waitForTimeout(400);
+
+    await pageBuyer.locator('[data-testid="cart-checkout-btn"]').click();
+    await pageBuyer.locator('[data-testid="checkout-modal"]').waitFor({ timeout: 5000 });
+    assert((await pageBuyer.locator('[data-testid="checkout-step1-total"]').innerText()).includes('$90'), 'Checkout Step 1 total mismatch');
+    await pageBuyer.locator('[data-testid="checkout-step1-next"]').click();
+
+    // 4. Test bank decline (0002) -> returns to Step 2 with error and zero orders created
+    await pageBuyer.locator('[data-testid="checkout-card-number"]').fill('4532891034580002');
+    await pageBuyer.locator('[data-testid="checkout-card-expiry"]').fill('12/28');
+    await pageBuyer.locator('[data-testid="checkout-card-cvv"]').fill('123');
+    await pageBuyer.locator('[data-testid="checkout-step2-next"]').click();
+
+    await pageBuyer.locator('[data-testid="checkout-otp-input"]').fill('1234');
+    await pageBuyer.locator('[data-testid="checkout-confirm-btn"]').click();
+    await pageBuyer.locator('[data-testid="checkout-card-error"]').waitFor({ timeout: 8000 });
+    const declineErrText = await pageBuyer.locator('[data-testid="checkout-card-error"]').innerText();
+    assert(declineErrText.includes('0002'), `Expected 0002 decline error message, got: ${declineErrText}`);
+
+    const ordersAfterDecline = await (await fetch(`${BASE_URL}/api/orders?userId=${encodeURIComponent(buyerUserId)}`)).json();
+    assert(Array.isArray(ordersAfterDecline) && ordersAfterDecline.length === 0, 'Declined card unexpectedly created an order!');
+
+    // 5. Complete checkout with valid Visa + 3DS 1234 -> Step 4 Success -> Cart clears & salesCount = 3
+    await pageBuyer.locator('[data-testid="checkout-card-number"]').fill('4532891034567892');
+    await pageBuyer.locator('[data-testid="checkout-card-expiry"]').fill('12/28');
+    await pageBuyer.locator('[data-testid="checkout-card-cvv"]').fill('123');
+    await pageBuyer.locator('[data-testid="checkout-step2-next"]').click();
+
+    await pageBuyer.locator('[data-testid="checkout-otp-input"]').fill('1234');
+    await pageBuyer.locator('[data-testid="checkout-confirm-btn"]').click();
+    await pageBuyer.locator('[data-testid="checkout-success"]').waitFor({ timeout: 8000 });
+    await pageBuyer.locator('[data-testid="checkout-done-btn"]').click();
+
+    // Cart must be auto-cleared (checkout redirects to purchases, so open cart tab to assert empty)
+    await pageBuyer.locator('[data-testid="nav-tab-cart"]').click();
+    await pageBuyer.locator('[data-testid="cart-empty"]').waitFor({ timeout: 8000 });
+
+    // Product salesCount must increment by 3
+    await pageBuyer.locator('[data-testid="nav-tab-marketplace"]').click();
+    const salesTxt = await pageBuyer.locator(`[data-testid="product-sales-${prodId}"]`).innerText();
+    assert(salesTxt.includes('3'), `Expected salesCount 3 on marketplace card, got: ${salesTxt}`);
+
+    // 6. PurchasesView math (3 x $30 = $90), download alert, direct chat, and Seller Review
+    await pageBuyer.locator('[data-testid="nav-tab-purchases"]').click();
+    const orderCard = pageBuyer.locator(`[data-testid^="order-card-"]:has-text("${prodTitle}")`).first();
+    await orderCard.waitFor({ timeout: 8000 });
+    const orderId = await orderCard.getAttribute('data-order-id');
+    assert(orderId, 'Missing orderId on PurchasesView card');
+    trackers.createdOrderIds.add(orderId);
+
+    assert((await pageBuyer.locator(`[data-testid="order-qty-${orderId}"]`).innerText()).trim() === '3', 'Order qty mismatch');
+    assert((await pageBuyer.locator(`[data-testid="order-unit-price-${orderId}"]`).innerText()).includes('$30'), 'Order unit price mismatch');
+    assert((await pageBuyer.locator(`[data-testid="order-total-${orderId}"]`).innerText()).includes('$90'), 'Order total paid mismatch');
+    assert((await pageBuyer.locator(`[data-testid="order-status-${orderId}"]`).innerText()).includes('مكتمل'), 'Order initial status mismatch');
+
+    // Download alert check
+    let downloadDialogMsg = '';
+    const onDialog = async (dialog) => {
+      downloadDialogMsg = dialog.message();
+      await dialog.accept();
+    };
+    pageBuyer.once('dialog', onDialog);
+    await pageBuyer.locator(`[data-testid="order-download-${orderId}"]`).click();
+    await pageBuyer.waitForTimeout(300);
+    assert(downloadDialogMsg.includes(orderId), `Download alert did not include order ID (${downloadDialogMsg})`);
+
+    // Direct chat shortcut from PurchasesView
+    await pageBuyer.locator(`[data-testid="order-chat-${orderId}"]`).click();
+    await pageBuyer.locator('[data-testid="messages-hub-market"]').waitFor({ timeout: 8000 });
+    assert((await pageBuyer.locator('[data-testid="chat-active-product-banner"]').innerText()).includes(prodTitle), 'Purchases direct chat missing product banner');
+    const purchaseConvCard = pageBuyer.locator(`[data-testid^="conv-card-"]:has-text("${prodTitle}")`).first();
+    if (await purchaseConvCard.count()) {
+      const cid = await purchaseConvCard.getAttribute('data-conv-id');
+      if (cid) trackers.createdConvIds.add(cid);
+    }
+
+    // Back to Purchases -> Rate seller 4 stars
+    await pageBuyer.locator('[data-testid="nav-tab-purchases"]').click();
+    await pageBuyer.locator(`[data-testid="order-rate-${orderId}"]`).click();
+    await pageBuyer.locator('[data-testid="review-modal"]').waitFor({ timeout: 5000 });
+    await pageBuyer.locator('[data-testid="review-star-4"]').click();
+    await pageBuyer.locator('[data-testid="review-comment-input"]').fill(reviewComment);
+    await pageBuyer.locator('[data-testid="review-submit-btn"]').click();
+    await pageBuyer.locator('[data-testid="review-submitted-success"]').waitFor({ timeout: 5000 });
+    await pageBuyer.locator('[data-testid="review-modal"]').waitFor({ state: 'detached', timeout: 5000 });
+
+    const rateBtnDisabled = await pageBuyer.locator(`[data-testid="order-rate-${orderId}"]`).isDisabled();
+    assert(rateBtnDisabled, 'Rate seller button should be disabled after submitting review');
+
+    // Open ProductReviewsModal and check avgRating = 4
+    await pageBuyer.locator('[data-testid="nav-tab-marketplace"]').click();
+    await pageBuyer.locator(`[data-testid="product-reviews-btn-${prodId}"]`).click();
+    await pageBuyer.locator('[data-testid="product-reviews-modal"]').waitFor({ timeout: 5000 });
+    assert((await pageBuyer.locator('[data-testid="reviews-avg-rating"]').innerText()).trim() === '4', 'Expected avgRating 4');
+    assert((await pageBuyer.locator('[data-testid="product-reviews-modal"]').innerText()).includes(reviewComment), 'Review comment missing in ProductReviewsModal');
+    await pageBuyer.locator('[data-testid="reviews-modal-close"]').click();
+    await pageBuyer.waitForTimeout(600);
+
+    // 7. Verify across 6 reloads over 15s + Clean BrowserContext
+    await verifyAcrossSixReloads(pageBuyer, async (reloadIdx) => {
+      await pageBuyer.locator('[data-testid="nav-section-market"]').first().click();
+      await pageBuyer.locator(`[data-testid="product-card-${prodId}"]`).waitFor({ timeout: 10000 });
+      assert((await pageBuyer.locator(`[data-testid="product-sales-${prodId}"]`).innerText()).includes('3'), `[Reload #${reloadIdx}] salesCount flickered`);
+      await pageBuyer.locator(`[data-testid="product-reviews-btn-${prodId}"]`).click();
+      await pageBuyer.locator('[data-testid="product-reviews-modal"]').waitFor({ timeout: 5000 });
+      assert((await pageBuyer.locator('[data-testid="reviews-avg-rating"]').innerText()).trim() === '4', `[Reload #${reloadIdx}] avgRating mismatch`);
+      assert((await pageBuyer.locator('[data-testid="product-reviews-modal"]').innerText()).includes(reviewComment), `[Reload #${reloadIdx}] review missing`);
+      await pageBuyer.locator('[data-testid="reviews-modal-close"]').click();
+
+      await pageBuyer.locator('[data-testid="nav-tab-cart"]').click();
+      await pageBuyer.locator('[data-testid="cart-empty"]').waitFor({ timeout: 5000 });
+
+      await pageBuyer.locator('[data-testid="nav-tab-purchases"]').click();
+      await pageBuyer.locator(`[data-testid="order-card-${orderId}"]`).waitFor({ timeout: 8000 });
+      assert((await pageBuyer.locator(`[data-testid="order-qty-${orderId}"]`).innerText()).trim() === '3', `[Reload #${reloadIdx}] Order qty mismatch`);
+      assert((await pageBuyer.locator(`[data-testid="order-total-${orderId}"]`).innerText()).includes('$90'), `[Reload #${reloadIdx}] Order total mismatch`);
+      assert(await pageBuyer.locator(`[data-testid="order-rate-${orderId}"]`).isDisabled(), `[Reload #${reloadIdx}] hasRatedSeller reverted!`);
+
+      await pageBuyer.locator('[data-testid="nav-section-social"]').first().click();
+    }, 'SuiteE-Buyer6Reloads');
+
+    await verifyInCleanContext(browser, buyerUser, async (cleanBuyer) => {
+      await cleanBuyer.locator('[data-testid="nav-section-market"]').first().click();
+      await cleanBuyer.locator(`[data-testid="product-card-${prodId}"]`).waitFor({ timeout: 10000 });
+      assert((await cleanBuyer.locator(`[data-testid="product-sales-${prodId}"]`).innerText()).includes('3'), 'CleanContext salesCount mismatch');
+      await cleanBuyer.locator(`[data-testid="product-reviews-btn-${prodId}"]`).click();
+      assert((await cleanBuyer.locator('[data-testid="reviews-avg-rating"]').innerText()).trim() === '4', 'CleanContext avgRating mismatch');
+      assert((await cleanBuyer.locator('[data-testid="product-reviews-modal"]').innerText()).includes(reviewComment), 'CleanContext review missing');
+      await cleanBuyer.locator('[data-testid="reviews-modal-close"]').click();
+
+      await cleanBuyer.locator('[data-testid="nav-tab-cart"]').click();
+      await cleanBuyer.locator('[data-testid="cart-empty"]').waitFor({ timeout: 5000 });
+
+      await cleanBuyer.locator('[data-testid="nav-tab-purchases"]').click();
+      await cleanBuyer.locator(`[data-testid="order-card-${orderId}"]`).waitFor({ timeout: 8000 });
+      assert((await cleanBuyer.locator(`[data-testid="order-total-${orderId}"]`).innerText()).includes('$90'), 'CleanContext order total mismatch');
+      assert(await cleanBuyer.locator(`[data-testid="order-rate-${orderId}"]`).isDisabled(), 'CleanContext hasRatedSeller not persisted');
+    }, errors, 'SuiteE-CleanBuyer');
+
+    // 8. Delete review & test Escrow Refund persistence across reload & server
+    await pageBuyer.locator('[data-testid="nav-section-market"]').first().click();
+    await pageBuyer.locator(`[data-testid="product-reviews-btn-${prodId}"]`).click();
+    await pageBuyer.locator('[data-testid^="delete-review-"]').first().click();
+    await pageBuyer.locator('[data-testid="reviews-empty"]').waitFor({ timeout: 5000 });
+    await pageBuyer.locator('[data-testid="reviews-modal-close"]').click();
+    await pageBuyer.waitForTimeout(600);
+
+    await pageBuyer.reload({ waitUntil: 'networkidle' });
+    await pageBuyer.locator('[data-testid="nav-section-market"]').first().click();
+    await pageBuyer.locator(`[data-testid="product-reviews-btn-${prodId}"]`).click();
+    await pageBuyer.locator('[data-testid="reviews-empty"]').waitFor({ timeout: 5000 });
+    await pageBuyer.locator('[data-testid="reviews-modal-close"]').click();
+
+    const srvProdsAfterDelRev = await (await fetch(`${BASE_URL}/api/products`)).json();
+    const srvProd = srvProdsAfterDelRev.find(p => p.id === prodId);
+    assert(srvProd && (!srvProd.reviews || srvProd.reviews.length === 0), 'Deleted review still persisted on server!');
+
+    // Refund request on PurchasesView -> status changes to refunded & persists across reload and /api/orders
+    await pageBuyer.locator('[data-testid="nav-tab-purchases"]').click();
+    await pageBuyer.locator(`[data-testid="order-refund-${orderId}"]`).click();
+    await pageBuyer.locator('textarea[placeholder*="اذكر ما حدث بالتفصيل"]').fill(`طلب استرجاع تجريبي ${runId}`);
+    await pageBuyer.getByRole('button', { name: /إرسال البلاغ وتفعيل حماية الضمان/ }).click();
+    await pageBuyer.locator(`[data-testid="order-status-${orderId}"]:has-text("تم استرجاع الأموال")`).waitFor({ timeout: 8000 });
+    await pageBuyer.waitForTimeout(600);
+
+    await pageBuyer.reload({ waitUntil: 'networkidle' });
+    await pageBuyer.locator('[data-testid="nav-section-market"]').first().click();
+    await pageBuyer.locator('[data-testid="nav-tab-purchases"]').click();
+    await pageBuyer.locator(`[data-testid="order-status-${orderId}"]:has-text("تم استرجاع الأموال")`).waitFor({ timeout: 8000 });
+
+    const finalSrvOrders = await (await fetch(`${BASE_URL}/api/orders?userId=${encodeURIComponent(buyerUserId)}`)).json();
+    const finalOrder = finalSrvOrders.find(o => o.id === orderId);
+    assert(finalOrder && finalOrder.status === 'refunded' && finalOrder.hasRatedSeller === true, `Server order refund/rated mismatch: ${JSON.stringify(finalOrder)}`);
+
+    console.log('Suite E passed: Checkout, 0002 decline, 3DS, PurchasesView, Review avg/delete & Refund verified across 6 reloads / 15s + clean context!');
+  } finally {
+    await ctxSeller.close();
+    await ctxBuyer.close();
+  }
+}
+
 async function cleanupTestData(trackers) {
-  console.log(`[Cleanup] Removing ${trackers.createdPostIds.size} test posts and ${trackers.createdUsernames.size} test accounts ONLY...`);
+  console.log(`[Cleanup] Removing ${trackers.createdPostIds.size} posts, ${trackers.createdProductIds.size} products, ${trackers.createdOrderIds.size} orders, ${trackers.createdConvIds.size} conversations, ${trackers.createdCartUserIds.size} carts, ${trackers.createdUsernames.size} accounts...`);
   for (const postId of trackers.createdPostIds) {
     try {
       await fetch(`${BASE_URL}/api/posts/${encodeURIComponent(postId)}`, { method: 'DELETE' });
@@ -405,24 +1158,94 @@ async function cleanupTestData(trackers) {
       // ignore
     }
   }
+  for (const prodId of trackers.createdProductIds) {
+    try {
+      await fetch(`${BASE_URL}/api/products/${encodeURIComponent(prodId)}`, { method: 'DELETE' });
+    } catch {
+      // ignore
+    }
+  }
+  for (const convId of trackers.createdConvIds) {
+    try {
+      await fetch(`${BASE_URL}/api/conversations/${encodeURIComponent(convId)}`, { method: 'DELETE' });
+    } catch {
+      // ignore
+    }
+  }
+
+  // Fallback surgical cleanup across all 6 data/*.json files
+  const cleanJsonArrayFile = (filePath, keepPredicate, label) => {
+    try {
+      if (!fs.existsSync(filePath)) return;
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (!Array.isArray(parsed)) return;
+      const filtered = parsed.filter(keepPredicate);
+      if (filtered.length !== parsed.length) {
+        fs.writeFileSync(filePath, JSON.stringify(filtered, null, 2));
+      }
+    } catch (err) {
+      console.warn(`[Cleanup] ${label} cleanup warning:`, err.message);
+    }
+  };
+
+  cleanJsonArrayFile(POSTS_FILE, p => {
+    if (!p) return true;
+    const au = (p.author?.username || '').toLowerCase().trim();
+    return !trackers.createdPostIds.has(p.id) && !trackers.createdUsernames.has(au);
+  }, 'posts.json');
+
+  cleanJsonArrayFile(PRODUCTS_FILE, p => {
+    if (!p) return true;
+    const su = (p.seller?.username || '').toLowerCase().trim();
+    return !trackers.createdProductIds.has(p.id) && !trackers.createdUsernames.has(su);
+  }, 'products.json');
+
+  cleanJsonArrayFile(ORDERS_FILE, o => {
+    if (!o) return true;
+    const bu = (o.buyerUsername || '').toLowerCase().trim();
+    const su = (o.sellerUsername || '').toLowerCase().trim();
+    const be = (o.buyerEmail || '').toLowerCase().trim();
+    return !trackers.createdOrderIds.has(o.id) && !trackers.createdUsernames.has(bu) && !trackers.createdUsernames.has(su) && !trackers.createdEmails.has(be);
+  }, 'orders.json');
+
+  cleanJsonArrayFile(CONVERSATIONS_FILE, c => {
+    if (!c) return true;
+    const cu = (c.creatorUsername || '').toLowerCase().trim();
+    const pu = (c.participantUsername || '').toLowerCase().trim();
+    const parts = Array.isArray(c.participants) ? c.participants.map(x => String(x || '').toLowerCase().trim()) : [];
+    const touchesTestUser = trackers.createdUsernames.has(cu) || trackers.createdUsernames.has(pu) || parts.some(x => trackers.createdUsernames.has(x));
+    return !trackers.createdConvIds.has(c.id) && !touchesTestUser;
+  }, 'conversations.json');
+
+  cleanJsonArrayFile(USERS_FILE, u => {
+    if (!u) return true;
+    const uname = (u.username || '').toLowerCase().trim();
+    const email = (u.email || '').toLowerCase().trim();
+    return !trackers.createdUsernames.has(uname) && !trackers.createdEmails.has(email);
+  }, 'users.json');
 
   try {
-    if (fs.existsSync(USERS_FILE)) {
-      const raw = fs.readFileSync(USERS_FILE, 'utf8');
-      const users = JSON.parse(raw);
-      if (Array.isArray(users)) {
-        const filtered = users.filter(u => {
-          const uname = (u?.username || '').toLowerCase().trim();
-          const email = (u?.email || '').toLowerCase().trim();
-          return !trackers.createdUsernames.has(uname) && !trackers.createdEmails.has(email);
-        });
-        fs.writeFileSync(USERS_FILE, JSON.stringify(filtered, null, 2));
+    if (fs.existsSync(CARTS_FILE)) {
+      const cartsObj = JSON.parse(fs.readFileSync(CARTS_FILE, 'utf8'));
+      if (cartsObj && typeof cartsObj === 'object' && !Array.isArray(cartsObj)) {
+        let changed = false;
+        for (const uid of trackers.createdCartUserIds) {
+          const cleanUid = String(uid || '').trim().toLowerCase();
+          if (cleanUid && cleanUid in cartsObj) {
+            delete cartsObj[cleanUid];
+            changed = true;
+          }
+        }
+        if (changed) {
+          fs.writeFileSync(CARTS_FILE, JSON.stringify(cartsObj, null, 2));
+        }
       }
     }
   } catch (err) {
-    console.warn('[Cleanup] Users file cleanup warning:', err.message);
+    console.warn('[Cleanup] carts.json cleanup warning:', err.message);
   }
-  console.log('[Cleanup] Surgical test cleanup completed.');
+
+  console.log('[Cleanup] Surgical test cleanup across all 6 data/*.json files completed.');
 }
 
 async function main() {
@@ -430,6 +1253,10 @@ async function main() {
   const errors = [];
   const trackers = {
     createdPostIds: new Set(),
+    createdProductIds: new Set(),
+    createdOrderIds: new Set(),
+    createdConvIds: new Set(),
+    createdCartUserIds: new Set(),
     createdUsernames: new Set(),
     createdEmails: new Set()
   };
@@ -457,8 +1284,12 @@ async function main() {
   });
 
   try {
-    await runEdgeCaseSuite(browser, trackers, errors, runId);
-    await runScale10x10x10Suite(browser, trackers, errors, runId);
+    const only = (process.env.E2E_SUITES || 'A,B,C,D,E').split(',').map(s => s.trim().toUpperCase());
+    if (only.includes('A')) await runEdgeCaseSuite(browser, trackers, errors, runId);
+    if (only.includes('B')) await runScale10x10x10Suite(browser, trackers, errors, runId);
+    if (only.includes('C')) await runMessagesE2ESuite(browser, trackers, errors, runId);
+    if (only.includes('D')) await runMarketplaceAndCartE2ESuite(browser, trackers, errors, runId);
+    if (only.includes('E')) await runCheckoutPurchasesReviewsSuite(browser, trackers, errors, runId);
     assert(errors.length === 0, `Browser/API errors captured:\n${errors.join('\n')}`);
     console.log('ALL_E2E_SUITES_PASSED');
   } finally {

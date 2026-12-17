@@ -356,7 +356,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
   }, [modeConversations, currentUser?.username, activeConvId]);
 
   return (
-    <div className="max-w-6xl mx-auto pb-16 animate-fadeIn">
+    <div data-testid={`messages-hub-${mode}`} className="max-w-6xl mx-auto pb-16 animate-fadeIn">
       
       {/* Header: Purely contextual for Market or Social with no annoying tab switchers */}
       <div className="mb-5 bg-white dark:bg-slate-900 p-4 sm:p-5 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs">
@@ -379,7 +379,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                   {isMarket ? 'استفسارات المتجر والمنتجات' : 'المحادثات الاجتماعية'}
                 </h2>
                 {unreadSectionSendersCount > 0 ? (
-                  <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-rose-500 text-white shadow-xs flex items-center gap-1">
+                  <span data-testid={`messages-unread-senders-${mode}`} className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-rose-500 text-white shadow-xs flex items-center gap-1">
                     <span>{unreadSectionSendersCount}</span>
                     <span>{unreadSectionSendersCount === 1 ? 'شخص راسلك' : 'أشخاص راسلوك'}</span>
                   </span>
@@ -405,6 +405,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
           <div className="flex items-center gap-2 self-end sm:self-center">
             {unreadSectionCount > 0 && onMarkAllConversationsRead && (
               <button
+                data-testid={`messages-mark-all-read-${mode}`}
                 onClick={() => onMarkAllConversationsRead(mode)}
                 className="bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold px-3 py-2 rounded-xl text-xs flex items-center gap-1.5 transition"
                 title="تحديد كل رسائل هذا القسم كمقروءة"
@@ -415,6 +416,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
             )}
 
             <button
+              data-testid={`messages-new-chat-btn-${mode}`}
               onClick={() => setShowNewChatModal(true)}
               className={`font-bold px-4 py-2 rounded-xl text-xs flex items-center gap-1.5 shadow-sm text-white transition ${
                 isMarket 
@@ -443,6 +445,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
               <Search className="w-4 h-4 absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
               <input
                 type="text"
+                data-testid={`messages-search-${mode}`}
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder={isMarket ? "ابحث في البائعين أو اسم المنتج..." : "ابحث في الأصدقاء والمحادثات..."}
@@ -538,6 +541,8 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                 return (
                   <div
                     key={conv.id}
+                    data-conv-id={conv.id}
+                    data-testid={`conv-card-${conv.id}`}
                     onClick={() => handleSelectConversation(conv.id)}
                     className={`p-3 rounded-2xl cursor-pointer transition border flex items-start gap-3 select-none ${
                       isActive 
@@ -592,6 +597,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                           {/* Unread counter on the chat card - disappears immediately on read/open */}
                           {hasUnread && (
                             <span 
+                              data-testid={`conv-unread-${conv.id}`}
                               className={`text-white text-[9px] min-w-[16px] h-4 px-1.5 rounded-full flex items-center justify-center font-bold shadow-xs leading-none select-none ${
                                 isMarket ? 'bg-emerald-500' : 'bg-indigo-600'
                               }`}
@@ -609,7 +615,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                       {/* Related product pill if market inquiry */}
                       {isMarket && conv.relatedProductTitle && (
                         <div className="mt-0.5">
-                          <span className="inline-flex items-center gap-1 text-[10px] bg-emerald-100/70 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300 font-semibold px-1.5 py-0.5 rounded truncate max-w-full">
+                          <span data-testid={`conv-product-pill-${conv.id}`} className="inline-flex items-center gap-1 text-[10px] bg-emerald-100/70 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300 font-semibold px-1.5 py-0.5 rounded truncate max-w-full">
                             <PackageCheck className="w-3 h-3 text-emerald-600 dark:text-emerald-400 shrink-0" />
                             <span className="truncate">{conv.relatedProductTitle}</span>
                           </span>
@@ -634,6 +640,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                           {onToggleUnread && (
                             <button
                               type="button"
+                              data-testid={`conv-toggle-unread-${conv.id}`}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 if (activeConvId === conv.id) {
@@ -657,6 +664,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                           {/* Delete conversation button */}
                           <button
                             type="button"
+                            data-testid={`conv-delete-${conv.id}`}
                             onClick={(e) => {
                               e.stopPropagation();
                               setChatToDelete({
@@ -694,6 +702,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                   {/* Back Button to return to list */}
                   <button
                     type="button"
+                    data-testid="chat-back-btn"
                     onClick={handleBackToList}
                     className="p-2 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-800 transition flex items-center gap-1.5 text-xs font-bold shrink-0"
                     title="الرجوع إلى قائمة المحادثات"
@@ -743,6 +752,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                   {onToggleUnread && (
                     <button
                       type="button"
+                      data-testid="chat-header-toggle-unread"
                       onClick={() => {
                         onToggleUnread(activeConversation.id);
                         handleBackToList();
@@ -755,6 +765,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                   )}
                   <button
                     type="button"
+                    data-testid="chat-header-delete"
                     onClick={() => {
                       setChatToDelete({
                         id: activeConversation.id,
@@ -771,7 +782,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
 
               {/* Contextual Product Inquiry Banner if in Market mode with product title */}
               {isMarket && activeConversation.relatedProductTitle && (
-                <div className="mx-3 sm:mx-4 mt-3 p-3 bg-gradient-to-r from-emerald-50 to-teal-50 dark:from-emerald-950/40 dark:to-teal-950/40 rounded-2xl border border-emerald-200/80 dark:border-emerald-800/80 flex items-center justify-between gap-3 text-xs shadow-xs">
+                <div data-testid="chat-active-product-banner" className="mx-3 sm:mx-4 mt-3 p-3 bg-gradient-to-r from-emerald-50 to-teal-50 dark:from-emerald-950/40 dark:to-teal-950/40 rounded-2xl border border-emerald-200/80 dark:border-emerald-800/80 flex items-center justify-between gap-3 text-xs shadow-xs">
                   <div className="flex items-center gap-2.5 min-w-0">
                     <div className="w-8 h-8 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0 shadow-xs">
                       <PackageCheck className="w-4 h-4" />
@@ -849,6 +860,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                     return (
                       <div
                         key={msg.id}
+                        data-testid={`chat-msg-${msg.id}`}
                         className={`flex items-start gap-2.5 max-w-[80%] ${
                           isMsgMe ? 'mr-auto flex-row-reverse' : 'ml-auto'
                         }`}
@@ -1000,6 +1012,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
 
                 <input
                   type="text"
+                  data-testid="chat-message-input"
                   value={messageInput}
                   onChange={(e) => setMessageInput(e.target.value)}
                   onKeyDown={(e) => {
@@ -1012,6 +1025,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                 />
 
                 <button
+                  data-testid="chat-send-btn"
                   onClick={handleSend}
                   disabled={!messageInput.trim() && attachedMedia.length === 0}
                   className={`text-white font-bold p-2.5 rounded-xl transition shadow-xs disabled:opacity-50 ${
@@ -1072,6 +1086,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                 </label>
                 <input
                   type="text"
+                  data-testid="new-chat-username-input"
                   value={newChatUsername}
                   onChange={(e) => setNewChatUsername(e.target.value)}
                   placeholder={isMarket ? "اسم مستخدم البائع أو المشتري..." : "اسم المستخدم المستلم..."}
@@ -1086,6 +1101,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                   <label className="block font-bold mb-1">عنوان المنتج الرقمي (اختياري):</label>
                   <input
                     type="text"
+                    data-testid="new-chat-product-input"
                     value={newChatProductTitle}
                     onChange={(e) => setNewChatProductTitle(e.target.value)}
                     placeholder="مثال: حزمة قوالب Figma، كورس البرمجة..."
@@ -1097,6 +1113,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
               <div>
                 <label className="block font-bold mb-1">نص الرسالة الأولى:</label>
                 <textarea
+                  data-testid="new-chat-message-input"
                   value={newChatInitialText}
                   onChange={(e) => setNewChatInitialText(e.target.value)}
                   rows={3}
@@ -1108,6 +1125,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
               </div>
 
               <button
+                data-testid="new-chat-submit-btn"
                 onClick={handleCreateNewChat}
                 className={`w-full text-white font-bold py-3 rounded-xl transition shadow-md flex items-center justify-center gap-2 ${
                   isMarket 
@@ -1151,6 +1169,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
               </button>
               <button
                 type="button"
+                data-testid="confirm-delete-chat-btn"
                 onClick={handleConfirmDeleteChat}
                 className="px-4 py-2 rounded-xl text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 shadow-sm shadow-rose-600/30 transition flex items-center gap-1.5"
               >

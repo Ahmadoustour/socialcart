@@ -43,6 +43,7 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
       onClick={onClose}
     >
       <div 
+        data-testid="review-modal"
         className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl shadow-2xl max-w-md w-full p-6 text-slate-900 dark:text-slate-100 my-auto mx-auto"
         onClick={(e) => e.stopPropagation()}
       >
@@ -57,7 +58,7 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
         </div>
 
         {isSubmitted ? (
-          <div className="text-center py-8 space-y-2 text-xs">
+          <div data-testid="review-submitted-success" className="text-center py-8 space-y-2 text-xs">
             <div className="w-12 h-12 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center mx-auto">
               <Check className="w-6 h-6" />
             </div>
@@ -80,6 +81,7 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
                   <button
                     key={star}
                     type="button"
+                    data-testid={`review-star-${star}`}
                     onClick={() => setRating(star)}
                     onMouseEnter={() => setHoverRating(star)}
                     onMouseLeave={() => setHoverRating(0)}
@@ -106,6 +108,7 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
             <div>
               <label className="block font-bold mb-1">اكتب رأيك بالتفصيل:</label>
               <textarea
+                data-testid="review-comment-input"
                 value={comment}
                 onChange={(e) => setComment(e.target.value)}
                 rows={3}
@@ -117,6 +120,7 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
 
             <button
               type="submit"
+              data-testid="review-submit-btn"
               className="w-full bg-amber-500 hover:bg-amber-600 text-slate-900 font-bold py-2.5 rounded-xl shadow-md transition flex items-center justify-center gap-1.5"
             >
               <Sparkles className="w-4 h-4" />

@@ -1,0 +1,621 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>السيرة الذاتية - أحمد نذير المرعبي</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800;900&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --brown: #8f5d3d;
+      --brown-dark: #6e452e;
+      --text-main: #1f1f1f;
+      --text-muted: #2d2d2d;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      font-family: 'Cairo', Tahoma, Arial, sans-serif;
+      background: #e5e7eb;
+      color: var(--text-main);
+      padding: 18px 0 36px;
+      -webkit-print-color-adjust: exact !important;
+      print-color-adjust: exact !important;
+    }
+
+    .toolbar {
+      width: 210mm;
+      max-width: 96vw;
+      margin: 0 auto 14px;
+      background: #ffffff;
+      border-radius: 10px;
+      padding: 10px 16px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.08);
+      font-size: 13px;
+    }
+
+    .toolbar-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .btn {
+      border: none;
+      border-radius: 7px;
+      padding: 8px 14px;
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .btn-primary {
+      background: var(--brown);
+      color: #ffffff;
+    }
+
+    .btn-secondary {
+      background: #f3f4f6;
+      color: #1f2937;
+      border: 1px solid #d1d5db;
+    }
+
+    .hint {
+      color: #4b5563;
+      font-size: 12px;
+    }
+
+    /* صفحة A4 مطابقة لتصميم السيرة الذاتية */
+    .page {
+      width: 210mm;
+      height: 297mm;
+      margin: 0 auto;
+      background: #ffffff;
+      box-shadow: 0 8px 30px rgba(0, 0, 0, 0.14);
+      display: grid;
+      grid-template-columns: 78mm 1fr;
+      overflow: hidden;
+      position: relative;
+    }
+
+    /* الشريط الجانبي البني (على اليمين في النسخة العربية) */
+    .sidebar {
+      background: var(--brown);
+      color: #ffffff;
+      padding: 14px 30px 14px 14px;
+      display: flex;
+      flex-direction: column;
+      position: relative;
+      z-index: 1;
+    }
+
+    /* الزخرفة الجانبية العلوية المطابقة للأصل داخل الهامش الأيمن فقط دون تداخل مع النص */
+    .sidebar::before {
+      content: "";
+      position: absolute;
+      top: 0;
+      right: 0;
+      width: 22px;
+      height: 145px;
+      background: var(--brown-dark);
+      z-index: 0;
+    }
+
+    .sidebar::after {
+      content: "";
+      position: absolute;
+      top: 145px;
+      right: 0;
+      width: 22px;
+      height: 120px;
+      background: #ffffff;
+      border-top-left-radius: 22px;
+      z-index: 0;
+    }
+
+    .photo-wrap {
+      width: 112px;
+      height: 112px;
+      margin: 8px auto 8px;
+      border-radius: 50%;
+      overflow: hidden;
+      position: relative;
+      z-index: 2;
+      cursor: pointer;
+      background: var(--brown-dark);
+    }
+
+    .photo-wrap img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+
+    .name {
+      text-align: center;
+      font-size: 17.5px;
+      font-weight: 900;
+      line-height: 1.28;
+      margin-bottom: 8px;
+      position: relative;
+      z-index: 2;
+    }
+
+    .side-pill {
+      background: var(--brown-dark);
+      color: #ffffff;
+      text-align: center;
+      font-size: 12.5px;
+      font-weight: 800;
+      padding: 4px 10px;
+      border-radius: 8px;
+      margin: 5px 0 7px;
+      position: relative;
+      z-index: 2;
+      letter-spacing: 0.3px;
+    }
+
+    .contact-list {
+      list-style: none;
+      font-size: 10px;
+      line-height: 1.5;
+      margin-bottom: 4px;
+      position: relative;
+      z-index: 2;
+    }
+
+    .contact-list li {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      margin-bottom: 4.5px;
+    }
+
+    .contact-icon {
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      background: #ffffff;
+      color: var(--brown-dark);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .contact-icon svg {
+      width: 11px;
+      height: 11px;
+      fill: currentColor;
+    }
+
+    .skills-list {
+      font-size: 8.65px;
+      line-height: 1.44;
+      color: rgba(255, 255, 255, 0.96);
+      position: relative;
+      z-index: 2;
+    }
+
+    .skill-group {
+      margin-bottom: 4.5px;
+    }
+
+    .skill-group strong {
+      color: #ffffff;
+      font-weight: 800;
+    }
+
+    .languages {
+      margin-top: 8px;
+      padding-top: 2px;
+      position: relative;
+      z-index: 2;
+    }
+
+    .lang-row {
+      display: grid;
+      grid-template-columns: 62px 1fr;
+      align-items: center;
+      gap: 8px;
+      font-size: 10.5px;
+      font-weight: 700;
+      margin-bottom: 6px;
+    }
+
+    .lang-bar {
+      height: 11px;
+      background: rgba(255, 255, 255, 0.28);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+
+    .lang-fill {
+      height: 100%;
+      background: #ffffff;
+      border-radius: 999px;
+    }
+
+    /* المحتوى الرئيسي (على اليسار في النسخة العربية) */
+    .main {
+      display: flex;
+      flex-direction: column;
+      background: #ffffff;
+    }
+
+    .top-banner {
+      background: var(--brown);
+      color: #ffffff;
+      padding: 18px 22px 20px;
+      border-bottom-right-radius: 28px;
+      text-align: center;
+      margin-bottom: 8px;
+    }
+
+    .top-banner h1 {
+      font-size: 19.5px;
+      font-weight: 900;
+      line-height: 1.35;
+    }
+
+    .content {
+      padding: 2px 20px 12px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      flex: 1;
+    }
+
+    .section-title {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 13.5px;
+      font-weight: 900;
+      color: var(--text-main);
+      border-bottom: 2px solid var(--brown);
+      padding-bottom: 2px;
+      margin-bottom: 5px;
+    }
+
+    .section-icon {
+      width: 19px;
+      height: 19px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--brown-dark);
+      flex-shrink: 0;
+    }
+
+    .section-icon svg {
+      width: 16px;
+      height: 16px;
+      fill: currentColor;
+    }
+
+    .about-text {
+      font-size: 9.2px;
+      line-height: 1.48;
+      color: var(--text-muted);
+      text-align: justify;
+    }
+
+    .project {
+      margin-bottom: 6px;
+    }
+
+    .project-header {
+      font-size: 9.8px;
+      font-weight: 800;
+      color: #111111;
+      margin-bottom: 2px;
+    }
+
+    .project-links {
+      color: var(--brown-dark);
+      font-weight: 800;
+    }
+
+    .project-links a {
+      color: var(--brown-dark);
+      font-weight: 800;
+      text-decoration: underline;
+    }
+
+    .project-links a:hover {
+      color: var(--brown);
+    }
+
+    .project ul {
+      padding-right: 15px;
+      font-size: 8.75px;
+      line-height: 1.4;
+      color: var(--text-muted);
+    }
+
+    .project li {
+      margin-bottom: 2px;
+    }
+
+    .edu-list {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: 9.3px;
+    }
+
+    .edu-item {
+      display: grid;
+      grid-template-columns: 76px 1fr;
+      gap: 10px;
+      align-items: baseline;
+    }
+
+    .edu-year {
+      font-weight: 800;
+      color: var(--text-main);
+      direction: ltr;
+      text-align: right;
+    }
+
+    .edu-desc {
+      font-weight: 700;
+      color: var(--text-muted);
+      line-height: 1.38;
+    }
+
+    .ltr {
+      direction: ltr;
+      unicode-bidi: isolate;
+      display: inline-block;
+    }
+
+    [contenteditable="true"]:focus {
+      outline: 1px dashed #9ca3af;
+    }
+
+    @media print {
+      @page {
+        size: A4 portrait;
+        margin: 0;
+      }
+      body {
+        background: #ffffff;
+        padding: 0;
+        margin: 0;
+      }
+      .no-print {
+        display: none !important;
+      }
+      .page {
+        box-shadow: none;
+        width: 210mm;
+        height: 297mm;
+        margin: 0;
+      }
+      [contenteditable="true"]:focus {
+        outline: none;
+      }
+    }
+  </style>
+</head>
+<body>
+
+  <div class="toolbar no-print">
+    <div class="toolbar-actions">
+      <button class="btn btn-primary" onclick="window.print()">🖨️ حفظ / تنزيل كـ PDF</button>
+      <label class="btn btn-secondary" for="photoInput">📷 تغيير الصورة الشخصية</label>
+      <button id="editToggleBtn" class="btn btn-secondary" onclick="toggleEditMode()">✏️ تعديل النصوص</button>
+      <input id="photoInput" type="file" accept="image/*" style="display:none" />
+    </div>
+    <span class="hint">اضغط على «حفظ / تنزيل كـ PDF» ثم اختر Save as PDF (وفعّل Background graphics / رسومات الخلفية).</span>
+  </div>
+
+  <div id="cvPage" class="page">
+    <!-- العمود الأيمن -->
+    <aside class="sidebar">
+      <div class="photo-wrap" contenteditable="false" onclick="document.getElementById('photoInput').click()" title="اضغط لتغيير الصورة">
+        <img id="profileImg" src="/cv-photo.png" alt="أحمد نذير المرعبي" />
+      </div>
+
+      <div class="name">أحمد نذير<br />المرعبي</div>
+
+      <div class="side-pill">التواصل</div>
+      <ul class="contact-list">
+        <li>
+          <span class="contact-icon">
+            <svg viewBox="0 0 24 24"><path d="M6.62 10.79a15.05 15.05 0 0 0 6.59 6.59l2.2-2.2a1 1 0 0 1 1.01-.24c1.12.37 2.33.57 3.58.57a1 1 0 0 1 1 1V20a1 1 0 0 1-1 1C10.61 21 3 13.39 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.46.57 3.58a1 1 0 0 1-.25 1.01l-2.2 2.2z"/></svg>
+          </span>
+          <span class="ltr">+961 76534718</span>
+        </li>
+        <li>
+          <span class="contact-icon">
+            <svg viewBox="0 0 24 24"><path d="M20 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 4-8 5-8-5V6l8 5 8-5v2z"/></svg>
+          </span>
+          <span class="ltr">ahmadalmeraabi@gmail.com</span>
+        </li>
+        <li>
+          <span class="contact-icon">
+            <svg viewBox="0 0 24 24"><path d="M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5A2.5 2.5 0 1 1 12 6.5a2.5 2.5 0 0 1 0 5z"/></svg>
+          </span>
+          <span>طرابلس - شمال لبنان</span>
+        </li>
+      </ul>
+
+      <div class="side-pill">المهارات</div>
+      <div class="skills-list">
+        <div class="skill-group">
+          <strong>- تطوير الويب وواجهات البرمجة (APIs):</strong> <span class="ltr">Full-Stack, Python, TypeScript, RESTful APIs, Node.js, Express, React, MongoDB, Firebase, Stripe API, Postman, Vercel, Tailwind CSS, PWA, Cloudflare (KV/D1)</span>
+        </div>
+        <div class="skill-group">
+          <strong>- الأتمتة وDevOps:</strong> إضافات Chrome (<span class="ltr">Chrome Extension</span>)، <span class="ltr">Google OAuth 2.0, YouTube API, Telegram Bot API, Docker, Akash SDL</span>، هندسة الأوامر (<span class="ltr">Prompt Engineering</span>)، <span class="ltr">GitHub Actions (CI/CD), Jest, Playwright</span>
+        </div>
+        <div class="skill-group">
+          <strong>- الأنظمة والتحكم بالإصدارات:</strong> <span class="ltr">Linux (Ubuntu / UserLAnd)</span>، وسير عمل <span class="ltr">Git &amp; GitHub</span>.
+        </div>
+        <div class="skill-group">
+          <strong>- الويب 3 والعملات الرقمية:</strong> بوتات التداول الخوارزمي، <span class="ltr">Binance API</span>، التحليل الفني، أساسيات البلوكتشين.
+        </div>
+        <div class="skill-group">
+          <strong>- التصميم والوسائط المتعددة:</strong> تصميم الشعارات والهوية البصرية (<span class="ltr">Adobe Illustrator</span>)، مونتاج وتحرير الفيديو وما بعد الإنتاج.
+        </div>
+        <div class="skill-group">
+          <strong>- تحليل البيانات وذكاء الأعمال (BI):</strong> <span class="ltr">Power BI, KoboToolbox</span>، و<span class="ltr">Excel</span> المتقدم (<span class="ltr">Power Query, DAX</span>).
+        </div>
+        <div class="skill-group">
+          <strong>- البرامج المكتبية والأرشفة:</strong> حزمة <span class="ltr">Microsoft Office (Word, PowerPoint)</span>، والأرشفة الرقمية للبيانات.
+        </div>
+      </div>
+
+      <div class="languages">
+        <div class="side-pill">اللغات</div>
+        <div class="lang-row">
+          <span>العربية</span>
+          <div class="lang-bar"><div class="lang-fill" style="width: 90%;"></div></div>
+        </div>
+        <div class="lang-row">
+          <span>الإنجليزية</span>
+          <div class="lang-bar"><div class="lang-fill" style="width: 62%;"></div></div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- العمود الأيسر -->
+    <main class="main">
+      <header class="top-banner">
+        <h1>مطور ويب متكامل وأخصائي حلول تقنية</h1>
+      </header>
+
+      <div class="content">
+        <section>
+          <h2 class="section-title">
+            <span class="section-icon">
+              <svg viewBox="0 0 24 24"><path d="M12 12c2.7 0 4.8-2.1 4.8-4.8S14.7 2.4 12 2.4 7.2 4.5 7.2 7.2 9.3 12 12 12zm0 2.4c-3.2 0-9.6 1.6-9.6 4.8v2.4h19.2v-2.4c0-3.2-6.4-4.8-9.6-4.8z"/></svg>
+            </span>
+            <span>نبذة عني</span>
+          </h2>
+          <p class="about-text">
+            أخصائي نظم معلومات إدارية (MIS) ومطور ويب متكامل (Full-Stack) شغوف ببناء منصات ويب قابلة للتوسع، وربط واجهات برمجة التطبيقات الآمنة (APIs)، وأتمتة مسارات العمل الخوارزمية. أمتلك خبرة مثبتة في تطوير إضافات المتصفح المخصصة، وبوتات التداول الخوارزمي، والحاويات عبر Docker، والنشر السحابي؛ حيث أجمع بين هندسة البرمجيات المتكاملة وحل المشكلات التقنية.
+          </p>
+        </section>
+
+        <section>
+          <h2 class="section-title">
+            <span class="section-icon">
+              <svg viewBox="0 0 24 24"><path d="M12 2c3.5 2.5 5 6.5 5 10.5 0 1.4-.3 2.8-.8 4.1l2.3 2.3-1.4 1.4-2.1-2.1c-.9.5-1.9.8-3 .8s-2.1-.3-3-.8l-2.1 2.1-1.4-1.4 2.3-2.3c-.5-1.3-.8-2.7-.8-4.1C7 8.5 8.5 4.5 12 2zm0 5.5a2 2 0 1 0 0 4 2 2 0 0 0 0-4z"/></svg>
+            </span>
+            <span>المشاريع</span>
+          </h2>
+
+          <div class="project">
+            <div class="project-header">
+              - FairShare — تطبيق ذكي لإدارة المصاريف والدخل والديون | <span class="project-links">[<a href="https://fairshare-coral-delta.vercel.app/" target="_blank" rel="noopener noreferrer">معاينة حية</a> / <a href="https://github.com/Ahmadoustour/fairshare" target="_blank" rel="noopener noreferrer">GitHub</a>]</span> :
+            </div>
+            <ul>
+              <li>يتيح للمستخدمين تسجيل حسابات موثقة وحسابات فرعية، وتتبع المصاريف المباشرة والإيرادات والديون دون اتصال بالإنترنت، وإدارة التعاملات مع الأصدقاء عبر الإنترنت والمفاوضات والمقاصة بنظام FIFO عبر 17 عملة.</li>
+              <li>طُوّر باستخدام React وTypeScript وNode.js/Express وCloudflare KV/D1 ورسائل التحقق OTP عبر البريد الإلكتروني (SMTP)، مع تأمينه بالقفل الذري (409)، وتشفير التخزين المحلي، والتحقق برمز PIN.</li>
+              <li>تم التحقق منه عبر GitHub Actions CI بأكثر من 3,000 اختبار تلقائي لتدقيق منطق التطبيق والثغرات الأمنية عبر حزم اختبارات Jest وبوتات API المباشرة واختبارات Playwright E2E.</li>
+            </ul>
+          </div>
+
+          <div class="project">
+            <div class="project-header">
+              - YT Cleaner — إضافة متصفح Chrome مخصصة | <span class="project-links">[<a href="https://chromewebstore.google.com/detail/pkjoleejkogdlgpaplhbmlnegpjhbmmj?utm_source=item-share-cb" target="_blank" rel="noopener noreferrer">متجر Chrome الإلكتروني</a>]</span> :
+            </div>
+            <ul>
+              <li>تطوير إضافة لمتصفح Chrome باستخدام Google OAuth2 وYouTube API لأتمتة التنظيف الجماعي للاشتراكات والإعجابات وسجل الحساب...</li>
+              <li>تطوير سكربتات تلقائية على جانب العميل لحذف النشاطات بالجملة دون أي تسجيل للبيانات على الخادم.</li>
+            </ul>
+          </div>
+
+          <div class="project">
+            <div class="project-header">
+              - بوت تداول خوارزمي (Telegram &amp; Binance API) :
+            </div>
+            <ul>
+              <li>هندسة محرك تداول فوري (Spot) مستقل باستخدام Python وBinance REST APIs، مع دمج تقييم الإشارات الخوارزمية (RSI, ATR, ADX) وتحليل مشاعر سوق العملات الرقمية من مصادر متعددة.</li>
+              <li>دمج أوامر وقف الخسارة المتحرك (Trailing Stops) ونشره عبر Docker/Akash SDL للتشغيل السحابي على مدار الساعة (24/7).</li>
+            </ul>
+          </div>
+
+          <div class="project">
+            <div class="project-header">
+              - تطبيق ويب متكامل (SocialCart) | <span class="project-links">[<a href="https://socialcart-five.vercel.app/" target="_blank" rel="noopener noreferrer">معاينة حية</a> / <a href="https://github.com/Ahmadoustour/socialcart" target="_blank" rel="noopener noreferrer">GitHub</a>]</span> :
+            </div>
+            <ul>
+              <li>منصة تتيح تسجيل الحسابات وتوثيقها، ونشر المنشورات والوسائط، والتفاعل عبر التعليقات والإعجابات والمراسلة الفورية، كما تدعم عرض المنتجات وإدارة سلة التسوق وإتمام الطلبات وتقييم البائعين والإبلاغ عن المخالفات.</li>
+              <li>طُوّر بـ TypeScript وReact وTailwind CSS وNode.js (Express) وFirebase، مع تكامل Stripe للمدفوعات وGmail SMTP/Resend لرسائل OTP وفحص VirusTotal وحماية XSS/Rate Limiting.</li>
+              <li>أتمتة اختبارات E2E عبر Playwright وفحص TypeScript من خلال GitHub Actions CI.</li>
+            </ul>
+          </div>
+        </section>
+
+        <section>
+          <h2 class="section-title">
+            <span class="section-icon">
+              <svg viewBox="0 0 24 24"><path d="M12 3 1 9l11 6 9-4.91V17h2V9L12 3zm-7 9.18V16l7 3.82L19 16v-3.82l-7 3.82-7-3.82z"/></svg>
+            </span>
+            <span>التعليم</span>
+          </h2>
+          <div class="edu-list">
+            <div class="edu-item">
+              <span class="edu-year">2022 - 2023</span>
+              <span class="edu-desc">البكالوريا اللبنانية – فرع الاجتماع والاقتصاد – ثانوية الحدادين</span>
+            </div>
+            <div class="edu-item">
+              <span class="edu-year">2025 - 2026</span>
+              <span class="edu-desc">شهادة الامتياز الفني (TS2) في نظم المعلومات الإدارية – المعهد الفني – طرابلس</span>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script>
+    const photoInput = document.getElementById('photoInput');
+    const profileImg = document.getElementById('profileImg');
+    const cvPage = document.getElementById('cvPage');
+    const editToggleBtn = document.getElementById('editToggleBtn');
+
+    photoInput.addEventListener('change', (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = (ev) => {
+        profileImg.src = ev.target.result;
+      };
+      reader.readAsDataURL(file);
+    });
+
+    function toggleEditMode() {
+      const isEditable = cvPage.getAttribute('contenteditable') === 'true';
+      if (isEditable) {
+        cvPage.removeAttribute('contenteditable');
+        editToggleBtn.textContent = '✏️ تعديل النصوص';
+      } else {
+        cvPage.setAttribute('contenteditable', 'true');
+        editToggleBtn.textContent = '✅ إنهاء التعديل';
+      }
+    }
+  </script>
+</body>
+</html>

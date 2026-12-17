@@ -236,6 +236,7 @@ const PRODUCTS_FILE = path.join(DATA_DIR, "products.json");
 const USERS_FILE = path.join(DATA_DIR, "users.json");
 const ORDERS_FILE = path.join(DATA_DIR, "orders.json");
 const CONVERSATIONS_FILE = path.join(DATA_DIR, "conversations.json");
+const CARTS_FILE = path.join(DATA_DIR, "carts.json");
 
 function readJsonFile<T>(filePath: string, defaultValue: T): T {
   try {
@@ -1743,6 +1744,38 @@ app.post(["/api/orders", "/orders"], (req, res) => {
   }
 });
 
+// 9.1. Cart Persistence APIs (Per-User)
+app.get(["/api/cart", "/cart"], (req, res) => {
+  try {
+    const userId = typeof req.query.userId === "string" ? req.query.userId.trim().toLowerCase() : "";
+    if (!userId || userId === "guest") {
+      return res.json([]);
+    }
+    const carts = readJsonFile<Record<string, any[]>>(CARTS_FILE, {});
+    const items = Array.isArray(carts[userId]) ? carts[userId].filter(c => c && c.product && c.product.id) : [];
+    res.json(items);
+  } catch (error: any) {
+    res.status(500).json({ error: error.message || "Failed to read cart" });
+  }
+});
+
+app.post(["/api/cart", "/cart"], (req, res) => {
+  try {
+    const { userId, items } = req.body || {};
+    const cleanUserId = typeof userId === "string" ? userId.trim().toLowerCase() : "";
+    if (!cleanUserId || cleanUserId === "guest" || !Array.isArray(items)) {
+      return res.status(400).json({ error: "Invalid cart payload" });
+    }
+    const carts = readJsonFile<Record<string, any[]>>(CARTS_FILE, {});
+    const validItems = items.filter(c => c && c.product && c.product.id && Number(c.quantity) > 0);
+    carts[cleanUserId] = validItems;
+    writeJsonFile(CARTS_FILE, carts);
+    res.json({ success: true, items: validItems });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message || "Failed to persist cart" });
+  }
+});
+
 // 10. Conversations & Messages Persistence APIs
 app.get(["/api/conversations", "/conversations"], (req, res) => {
   try {
@@ -1988,6 +2021,44 @@ app.put(["/api/conversations/:id/read", "/conversations/:id/read"], (req, res) =
   }
 });
 
+app.put(["/api/conversations/:id/unread", "/conversations/:id/unread"], (req, res) => {
+  try {
+    const { id } = req.params;
+    const { username, unreadCount } = req.body || {};
+    const convs = readJsonFile<any[]>(CONVERSATIONS_FILE, []);
+    const existingIndex = convs.findIndex(c => c.id === id);
+    if (existingIndex >= 0) {
+      const conv = convs[existingIndex];
+      const cleanU = (username || "").toLowerCase().trim().replace(/^@+/, "");
+      const targetCount = Math.max(0, Number(unreadCount ?? 1));
+      const nowIso = new Date().toISOString();
+      if (cleanU) {
+        conv.unreadCountBy = { ...(conv.unreadCountBy || {}), [cleanU]: targetCount };
+        if (targetCount === 0) {
+          conv.lastReadAtBy = { ...(conv.lastReadAtBy || {}), [cleanU]: nowIso };
+          if (Array.isArray(conv.messages)) {
+            conv.messages = conv.messages.map((m: any) => {
+              const currentRead = Array.isArray(m.readBy) ? m.readBy : [];
+              return currentRead.includes(cleanU) ? m : { ...m, readBy: [...currentRead, cleanU] };
+            });
+          }
+        } else {
+          if (conv.lastReadAtBy && cleanU in conv.lastReadAtBy) {
+            delete conv.lastReadAtBy[cleanU];
+          }
+        }
+      }
+      conv.unreadCount = targetCount;
+      convs[existingIndex] = conv;
+      writeJsonFile(CONVERSATIONS_FILE, convs);
+      return res.json(conv);
+    }
+    res.status(404).json({ error: "Conversation not found" });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message || "Failed to toggle conversation unread" });
+  }
+});
+
 app.delete(["/api/conversations/:id", "/conversations/:id"], (req, res) => {
   try {
     const { id } = req.params;
@@ -2011,6 +2082,27 @@ app.use((err: any, req: express.Request, res: express.Response, next: express.Ne
     error: err.message || "Internal server error",
     message: `خطأ أثناء المعالجة: ${err.message || "يرجى التحقق من إعدادات Vercel"}`
   });
+});
+
+// Serve standalone Arabic CV page & portrait asset in both dev and production
+app.get(["/cv", "/cv-ar", "/cv.html"], (req, res) => {
+  const publicCv = path.join(process.cwd(), "public", "cv.html");
+  const distCv = path.join(process.cwd(), "dist", "cv.html");
+  const target = fs.existsSync(publicCv) ? publicCv : distCv;
+  if (fs.existsSync(target)) {
+    return res.sendFile(target);
+  }
+  res.status(404).send("CV page not found");
+});
+
+app.get("/cv-photo.png", (req, res) => {
+  const publicPhoto = path.join(process.cwd(), "public", "cv-photo.png");
+  const distPhoto = path.join(process.cwd(), "dist", "cv-photo.png");
+  const target = fs.existsSync(publicPhoto) ? publicPhoto : distPhoto;
+  if (fs.existsSync(target)) {
+    return res.sendFile(target);
+  }
+  res.status(404).send("CV photo not found");
 });
 
 // Start Server with Vite middleware for dev / static for prod

@@ -1,1 +1,103 @@
-[]
+[
+  {
+    "id": "prod_1797464008210",
+    "sellerId": "usr_1797464006287_sdgx",
+    "seller": {
+      "username": "e2e_chk_seller_323555",
+      "displayName": "بائع_الشراء_323555",
+      "avatar": "https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80",
+      "isVerified": true,
+      "rating": 0,
+      "reviewsCount": 0,
+      "trustScore": 100,
+      "totalSales": 3
+    },
+    "title": "باقة_دفع_ومراجعة_323555",
+    "description": "باقة رقمية متكاملة لاختبار الدفع، الفواتير، التنزيل، والتقييمات.",
+    "category": "قوالب وأدوات",
+    "price": 30,
+    "media": [
+      {
+        "id": "default_img",
+        "type": "image",
+        "url": "https://images.unsplash.com/photo-1551288049-bebda4e38f71?w=800&auto=format&fit=crop&q=80",
+        "caption": "غلاف المنتج الافتراضي"
+      }
+    ],
+    "fileUrl": "https://files.socialcart.org/assets/checkout_bundle_323555.zip",
+    "downloadSize": "45 MB",
+    "salesCount": 3,
+    "likesCount": 0,
+    "likedByMe": false,
+    "createdAt": "2026-12-16T23:33:28.210Z",
+    "escrowProtected": true,
+    "reviews": [],
+    "rating": 0
+  },
+  {
+    "id": "prod_1797463958938",
+    "sellerId": "usr_1797463957353_t6h2",
+    "seller": {
+      "username": "e2e_mkt_seller_323555",
+      "displayName": "بائع_المتجر_323555",
+      "avatar": "https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80",
+      "isVerified": true,
+      "rating": 0,
+      "reviewsCount": 0,
+      "trustScore": 100
+    },
+    "title": "قالب_تجاري_323555",
+    "description": "قالب واجهات احترافي جاهز للتشغيل مع ملفات التصميم.",
+    "category": "تصاميم وجرافيك",
+    "price": 25,
+    "media": [
+      {
+        "id": "default_img",
+        "type": "image",
+        "url": "https://images.unsplash.com/photo-1551288049-bebda4e38f71?w=800&auto=format&fit=crop&q=80",
+        "caption": "غلاف المنتج الافتراضي"
+      }
+    ],
+    "fileUrl": "https://files.socialcart.org/assets/template_323555.zip",
+    "downloadSize": "45 MB",
+    "salesCount": 0,
+    "likesCount": 0,
+    "likedByMe": false,
+    "createdAt": "2026-12-16T23:32:38.938Z",
+    "escrowProtected": true,
+    "reviews": []
+  },
+  {
+    "id": "prod_1797463888756",
+    "sellerId": "usr_1797463885854_4jb5",
+    "seller": {
+      "username": "e2e_msg_seller_323555",
+      "displayName": "بائع_الرسائل_323555",
+      "avatar": "https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80",
+      "isVerified": true,
+      "rating": 0,
+      "reviewsCount": 0,
+      "trustScore": 100
+    },
+    "title": "حزمة_استفسار_متجر_323555",
+    "description": "منتج لاختبار استفسارات المتجر وشارة عدم القراءة.",
+    "category": "برمجة وتطوير",
+    "price": 35,
+    "media": [
+      {
+        "id": "default_img",
+        "type": "image",
+        "url": "https://images.unsplash.com/photo-1551288049-bebda4e38f71?w=800&auto=format&fit=crop&q=80",
+        "caption": "غلاف المنتج الافتراضي"
+      }
+    ],
+    "fileUrl": "https://files.socialcart.org/assets/msg_item_323555.zip",
+    "downloadSize": "45 MB",
+    "salesCount": 0,
+    "likesCount": 0,
+    "likedByMe": false,
+    "createdAt": "2026-12-16T23:31:28.756Z",
+    "escrowProtected": true,
+    "reviews": []
+  }
+]

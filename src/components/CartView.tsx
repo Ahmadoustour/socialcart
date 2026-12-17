@@ -56,7 +56,7 @@ export const CartView: React.FC<CartViewProps> = ({
       </div>
 
       {cartItems.length === 0 ? (
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-12 text-center space-y-4 shadow-sm">
+        <div data-testid="cart-empty" className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-12 text-center space-y-4 shadow-sm">
           <div className="w-16 h-16 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-400 flex items-center justify-center mx-auto">
             <ShoppingCart className="w-8 h-8" />
           </div>
@@ -86,7 +86,7 @@ export const CartView: React.FC<CartViewProps> = ({
                   const isVideo = item.product.media?.[0]?.type === 'video' || /\.(mp4|webm|ogg|mov)(\?.*)?$/i.test(coverImg);
 
                   return (
-                    <div key={item.product.id} className="py-4 first:pt-0 last:pb-0 flex items-start gap-4">
+                    <div key={item.product.id} data-testid={`cart-item-${item.product.id}`} className="py-4 first:pt-0 last:pb-0 flex items-start gap-4">
                       {/* Product Thumbnail */}
                       {isVideo ? (
                         <div className="w-20 h-20 rounded-xl overflow-hidden ring-1 ring-slate-200 dark:ring-slate-700 shrink-0 bg-slate-950 relative">
@@ -123,6 +123,7 @@ export const CartView: React.FC<CartViewProps> = ({
 
                           <button
                             onClick={() => onRemoveItem(item.product.id)}
+                            data-testid={`cart-remove-${item.product.id}`}
                             className="text-slate-400 hover:text-rose-600 p-1 rounded-lg transition shrink-0"
                             title="حذف من السلة"
                           >
@@ -135,15 +136,17 @@ export const CartView: React.FC<CartViewProps> = ({
                           <div className="flex items-center gap-2 bg-slate-100 dark:bg-slate-800 p-1 rounded-lg">
                             <button
                               onClick={() => onUpdateQuantity(item.product.id, item.quantity - 1)}
+                              data-testid={`cart-dec-${item.product.id}`}
                               className="w-6 h-6 rounded bg-white dark:bg-slate-700 flex items-center justify-center font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-200 transition"
                             >
                               <Minus className="w-3 h-3" />
                             </button>
-                            <span className="text-xs font-bold w-6 text-center text-slate-900 dark:text-white">
+                            <span data-testid={`cart-qty-${item.product.id}`} className="text-xs font-bold w-6 text-center text-slate-900 dark:text-white">
                               {item.quantity}
                             </span>
                             <button
                               onClick={() => onUpdateQuantity(item.product.id, item.quantity + 1)}
+                              data-testid={`cart-inc-${item.product.id}`}
                               className="w-6 h-6 rounded bg-white dark:bg-slate-700 flex items-center justify-center font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-200 transition"
                             >
                               <Plus className="w-3 h-3" />
@@ -154,7 +157,7 @@ export const CartView: React.FC<CartViewProps> = ({
                             <span className="text-[11px] text-slate-400 block">
                               ${item.product.price} للقطعة × {item.quantity}
                             </span>
-                            <span className="text-sm font-black text-emerald-600 dark:text-emerald-400">
+                            <span data-testid={`cart-item-subtotal-${item.product.id}`} className="text-sm font-black text-emerald-600 dark:text-emerald-400">
                               ${itemSubtotal}
                             </span>
                           </div>
@@ -184,7 +187,7 @@ export const CartView: React.FC<CartViewProps> = ({
           {/* Right Col: Order Summary & Checkout Trigger */}
           <div className="lg:col-span-4 space-y-4">
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-sm space-y-4">
-              <h3 className="font-bold text-sm text-slate-900 dark:text-white border-b border-slate-100 dark:border-slate-800 pb-3">
+              <h3 data-testid="cart-summary-count" className="font-bold text-sm text-slate-900 dark:text-white border-b border-slate-100 dark:border-slate-800 pb-3">
                 ملخص الطلب ({totalItemsCount} منتجات)
               </h3>
 
@@ -204,13 +207,14 @@ export const CartView: React.FC<CartViewProps> = ({
 
                 <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex justify-between items-baseline font-bold">
                   <span className="text-slate-900 dark:text-white text-sm">المجموع الكلي للدفع:</span>
-                  <span className="text-xl font-black text-emerald-600 dark:text-emerald-400">${subtotal}</span>
+                  <span data-testid="cart-total" className="text-xl font-black text-emerald-600 dark:text-emerald-400">${subtotal}</span>
                 </div>
               </div>
 
               {/* Checkout Trigger Button (Opens Multi-step Checkout) */}
               <button
                 onClick={onProceedToCheckout}
+                data-testid="cart-checkout-btn"
                 className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-3 px-4 rounded-xl text-xs flex items-center justify-center gap-2 shadow-md shadow-emerald-600/20 transition"
               >
                 <Lock className="w-4 h-4" />

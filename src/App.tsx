@@ -32,20 +32,27 @@ import {
   getDeletedPostIds,
   getDeletedCommentIds,
   bumpPostMutationEpoch,
-  fetchRemoteProducts,
+  fetchRemoteProductsWithStatus,
   saveRemoteProduct,
   deleteRemoteProduct,
+  deleteRemoteReview,
   subscribeToRemoteProducts,
+  getDeletedProductIds,
+  getDeletedReviewIds,
+  bumpProductMutationEpoch,
   fetchRemoteConversations,
   saveRemoteConversation,
   sendRemoteMessage,
   markRemoteConversationRead,
+  markRemoteConversationUnread,
   deleteRemoteConversation,
   subscribeToRemoteConversations,
   fetchRemoteOrders,
   saveRemoteOrder,
   fetchRemoteUser,
-  saveRemoteUser
+  saveRemoteUser,
+  fetchRemoteCart,
+  saveRemoteCart
 } from './services/dataService';
 import { mergePostLists, FAKE_USERNAMES, isFakePost, isFakeComment } from './utils/postUtils';
 import { 
@@ -499,22 +506,40 @@ export default function App() {
 
   // Track user switches to smoothly swap cart, orders, and messages
   const previousUserIdRef = useRef<string>(currentUser.id);
+  const cartSyncedUserIdRef = useRef<string | null>(null);
+  const cartMutationEpochRef = useRef<number>(0);
+  const ordersRef = useRef<Order[]>(orders);
+  useEffect(() => {
+    ordersRef.current = orders;
+  }, [orders]);
+  const productsRef = useRef<Product[]>(products);
+  useEffect(() => {
+    productsRef.current = products;
+  }, [products]);
 
   useEffect(() => {
     const prevId = previousUserIdRef.current;
     const currentId = currentUser.id;
+    let cancelled = false;
 
     if (prevId !== currentId) {
       // 1. Cart: If logging in from guest with items in guest cart, merge them into user cart!
       if (prevId === 'guest' && currentId !== 'guest') {
         const guestCart = loadUserCart('guest');
-        const userCart = loadUserCart(currentId);
-        if (guestCart.length > 0) {
-          const mergedCart = [...userCart];
+        const localUserCart = loadUserCart(currentId);
+        const epochAtStart = cartMutationEpochRef.current;
+
+        fetchRemoteCart(currentId).then(({ items: remoteCart, authoritative }) => {
+          if (cancelled || cartMutationEpochRef.current !== epochAtStart) return;
+          const baseCart = authoritative ? remoteCart : localUserCart;
+          const mergedCart = [...baseCart];
           guestCart.forEach(gItem => {
             const existingIdx = mergedCart.findIndex(i => i.product.id === gItem.product.id);
             if (existingIdx >= 0) {
-              mergedCart[existingIdx].quantity += gItem.quantity;
+              mergedCart[existingIdx] = {
+                ...mergedCart[existingIdx],
+                quantity: mergedCart[existingIdx].quantity + gItem.quantity
+              };
             } else {
               mergedCart.push(gItem);
             }
@@ -522,11 +547,25 @@ export default function App() {
           setCartItems(mergedCart);
           localStorage.setItem(getUserStorageKey('socialcart_cart', currentId), JSON.stringify(mergedCart));
           localStorage.removeItem(getUserStorageKey('socialcart_cart', 'guest'));
-        } else {
-          setCartItems(userCart);
-        }
+          cartSyncedUserIdRef.current = currentId;
+          if (guestCart.length > 0 || !authoritative) {
+            saveRemoteCart(currentId, mergedCart);
+          }
+        });
       } else {
+        cartSyncedUserIdRef.current = null;
         setCartItems(loadUserCart(currentId));
+        if (currentId !== 'guest') {
+          const epochAtStart = cartMutationEpochRef.current;
+          fetchRemoteCart(currentId).then(({ items: remoteCart, authoritative }) => {
+            if (cancelled || cartMutationEpochRef.current !== epochAtStart) return;
+            if (authoritative) {
+              setCartItems(remoteCart);
+              localStorage.setItem(getUserStorageKey('socialcart_cart', currentId), JSON.stringify(remoteCart));
+            }
+            cartSyncedUserIdRef.current = currentId;
+          });
+        }
       }
 
       // 2. Orders / Purchases: Load user-specific orders
@@ -546,7 +585,22 @@ export default function App() {
       })));
 
       previousUserIdRef.current = currentId;
+    } else if (currentId !== 'guest' && cartSyncedUserIdRef.current !== currentId) {
+      // Initial mount while already logged in: sync cart from server
+      const epochAtStart = cartMutationEpochRef.current;
+      fetchRemoteCart(currentId).then(({ items: remoteCart, authoritative }) => {
+        if (cancelled || cartMutationEpochRef.current !== epochAtStart) return;
+        if (authoritative) {
+          setCartItems(remoteCart);
+          localStorage.setItem(getUserStorageKey('socialcart_cart', currentId), JSON.stringify(remoteCart));
+        }
+        cartSyncedUserIdRef.current = currentId;
+      });
     }
+
+    return () => {
+      cancelled = true;
+    };
   }, [currentUser.id, currentUser.username, currentUser.email]);
 
   // Save per-user changes to storage (strictly scoped to current user ID)
@@ -554,6 +608,9 @@ export default function App() {
     if (previousUserIdRef.current !== currentUser.id) return;
     const key = getUserStorageKey('socialcart_cart', currentUser.id);
     localStorage.setItem(key, JSON.stringify(cartItems));
+    if (currentUser.id !== 'guest' && (cartSyncedUserIdRef.current === currentUser.id || cartMutationEpochRef.current > 0)) {
+      saveRemoteCart(currentUser.id, cartItems);
+    }
   }, [cartItems, currentUser.id]);
 
   useEffect(() => {
@@ -672,6 +729,7 @@ export default function App() {
   const pendingLikeCountsRef = useRef<Map<string, number>>(new Map());
   const pendingCommentCountsRef = useRef<Map<string, number>>(new Map());
   const pendingCreatePostIdsRef = useRef<Set<string>>(new Set());
+  const pendingCreateProductIdsRef = useRef<Set<string>>(new Set());
   const likeQueueRef = useRef<Map<string, Promise<void>>>(new Map());
   const commentQueueRef = useRef<Map<string, Promise<void>>>(new Map());
 
@@ -717,31 +775,75 @@ export default function App() {
   }, [getMergePostOptions]);
 
   // 2. Real-time Subscription and Remote Synchronization for Products
-  useEffect(() => {
-    fetchRemoteProducts().then(remoteProducts => {
-      if (Array.isArray(remoteProducts) && remoteProducts.length > 0) {
-        setProducts(prev => {
-          const map = new Map<string, Product>();
-          remoteProducts.forEach(p => { if (p && p.id) map.set(p.id, p); });
-          prev.forEach(p => { if (p && p.id && !map.has(p.id)) map.set(p.id, p); });
-          return Array.from(map.values());
-        });
+  const mergeProductLists = useCallback((prev: Product[], remote: Product[], isAuthoritative: boolean): Product[] => {
+    const deletedProds = getDeletedProductIds();
+    const deletedRevs = getDeletedReviewIds();
+
+    const sanitizeProd = (p: Product): Product => {
+      const revs = (Array.isArray(p.reviews) ? p.reviews : []).filter(
+        r => r && r.id && !deletedRevs.has(r.id)
+      );
+      const count = revs.length;
+      const avg = count > 0
+        ? Number((revs.reduce((s, r) => s + Number(r.rating || 0), 0) / count).toFixed(1))
+        : 0;
+      return {
+        ...p,
+        reviews: revs,
+        seller: p.seller
+          ? {
+              ...p.seller,
+              rating: avg,
+              reviewsCount: count
+            }
+          : p.seller
+      };
+    };
+
+    const map = new Map<string, Product>();
+    remote.forEach(p => {
+      if (p && p.id && !deletedProds.has(p.id)) {
+        map.set(p.id, sanitizeProd(p));
       }
     });
 
-    const unsubProducts = subscribeToRemoteProducts(updatedProducts => {
-      if (Array.isArray(updatedProducts) && updatedProducts.length > 0) {
-        setProducts(prev => {
-          const map = new Map<string, Product>();
-          updatedProducts.forEach(p => { if (p && p.id) map.set(p.id, p); });
-          prev.forEach(p => { if (p && p.id && !map.has(p.id)) map.set(p.id, p); });
-          return Array.from(map.values());
-        });
+    if (isAuthoritative) {
+      // Only preserve local products currently mid-creation; removed server products disappear cleanly
+      prev.forEach(p => {
+        if (p && p.id && !deletedProds.has(p.id) && pendingCreateProductIdsRef.current.has(p.id) && !map.has(p.id)) {
+          map.set(p.id, sanitizeProd(p));
+        }
+      });
+    } else {
+      prev.forEach(p => {
+        if (p && p.id && !deletedProds.has(p.id) && !map.has(p.id)) {
+          map.set(p.id, sanitizeProd(p));
+        }
+      });
+    }
+
+    return Array.from(map.values()).sort((a, b) => {
+      const tA = new Date(a.createdAt || 0).getTime() || 0;
+      const tB = new Date(b.createdAt || 0).getTime() || 0;
+      return tB - tA;
+    });
+  }, []);
+
+  useEffect(() => {
+    fetchRemoteProductsWithStatus().then(({ products: remoteProducts, authoritative }) => {
+      if (authoritative || remoteProducts.length > 0) {
+        setProducts(prev => mergeProductLists(prev, remoteProducts, authoritative));
+      }
+    });
+
+    const unsubProducts = subscribeToRemoteProducts((updatedProducts, isAuthoritative) => {
+      if (Array.isArray(updatedProducts) && (isAuthoritative || updatedProducts.length > 0)) {
+        setProducts(prev => mergeProductLists(prev, updatedProducts, Boolean(isAuthoritative)));
       }
     });
 
     return () => unsubProducts();
-  }, []);
+  }, [mergeProductLists]);
 
   // 3. Real-time Subscription and Cross-Browser Sync for Conversations & Inquiries
   useEffect(() => {
@@ -1625,6 +1727,7 @@ export default function App() {
       return;
     }
 
+    cartMutationEpochRef.current += 1;
     setCartSeen(false); // Unseen items added to cart -> show badge until opened
     setCartItems(prev => {
       const existing = prev.find(item => item.product.id === product.id);
@@ -1720,18 +1823,26 @@ export default function App() {
       reviews: []
     };
 
+    pendingCreateProductIdsRef.current.add(newProduct.id);
+    bumpProductMutationEpoch();
+
     // Optimistic UI update
     setProducts(prev => [newProduct, ...prev]);
     setActiveSection('market');
     setActiveTab('marketplace');
 
     // Remote persistence to Firebase and Express server
-    saveRemoteProduct(newProduct);
+    try {
+      await saveRemoteProduct(newProduct);
+    } finally {
+      pendingCreateProductIdsRef.current.delete(newProduct.id);
+    }
   };
 
   const handleDeleteProduct = async (productId: string) => {
+    bumpProductMutationEpoch();
     setProducts(prev => prev.filter(p => p.id !== productId));
-    deleteRemoteProduct(productId);
+    await deleteRemoteProduct(productId);
   };
 
   // Cart quantity update
@@ -1740,12 +1851,14 @@ export default function App() {
       handleRemoveFromCart(productId);
       return;
     }
+    cartMutationEpochRef.current += 1;
     setCartItems(prev => prev.map(item => 
       item.product.id === productId ? { ...item, quantity: newQuantity } : item
     ));
   };
 
   const handleRemoveFromCart = (productId: string) => {
+    cartMutationEpochRef.current += 1;
     setCartItems(prev => prev.filter(item => item.product.id !== productId));
   };
 
@@ -1791,26 +1904,26 @@ export default function App() {
       boughtQtyMap.set(it.product.id, (boughtQtyMap.get(it.product.id) || 0) + it.quantity);
     });
 
-    let updatedProductsToSync: Product[] = [];
-    setProducts(prev => {
-      const next = prev.map(p => {
-        const addQty = boughtQtyMap.get(p.id);
-        if (addQty) {
-          const updatedProd: Product = {
-            ...p,
-            salesCount: (p.salesCount || 0) + addQty,
-            seller: {
-              ...p.seller,
-              totalSales: (p.seller?.totalSales || 0) + addQty
-            }
-          };
-          updatedProductsToSync.push(updatedProd);
-          return updatedProd;
-        }
-        return p;
-      });
-      return next;
+    bumpProductMutationEpoch();
+    const updatedProductsToSync: Product[] = [];
+    const nextProducts = (productsRef.current.length > 0 ? productsRef.current : products).map(p => {
+      const addQty = boughtQtyMap.get(p.id);
+      if (addQty) {
+        const updatedProd: Product = {
+          ...p,
+          salesCount: (p.salesCount || 0) + addQty,
+          seller: {
+            ...p.seller,
+            totalSales: (p.seller?.totalSales || 0) + addQty
+          }
+        };
+        updatedProductsToSync.push(updatedProd);
+        return updatedProd;
+      }
+      return p;
     });
+    productsRef.current = nextProducts;
+    setProducts(nextProducts);
 
     // Sync updated product sales to Firebase & backend
     for (const prod of updatedProductsToSync) {
@@ -1856,6 +1969,7 @@ export default function App() {
     }
 
     // Remove bought items from cart
+    cartMutationEpochRef.current += 1;
     const boughtIds = new Set(ordersData.items.map(i => i.product.id));
     setCartItems(prev => prev.filter(i => !boughtIds.has(i.product.id)));
 
@@ -1883,10 +1997,13 @@ export default function App() {
 
   // 5. Rate seller handler
   const handleRateSellerSubmit = async (orderId: string, rating: number, comment: string) => {
-    setOrders(prev => prev.map(o => o.id === orderId ? { ...o, hasRatedSeller: true } : o));
-
-    const targetOrder = orders.find(o => o.id === orderId);
+    const targetOrder = ordersRef.current.find(o => o.id === orderId) || orders.find(o => o.id === orderId);
     if (!targetOrder) return;
+
+    const updatedOrder: Order = { ...targetOrder, hasRatedSeller: true };
+    ordersRef.current = ordersRef.current.map(o => (o.id === orderId ? updatedOrder : o));
+    setOrders(prev => prev.map(o => (o.id === orderId ? updatedOrder : o)));
+    await saveRemoteOrder(updatedOrder);
 
     const newReview: SellerReview = {
       id: `rev_${Date.now()}`,
@@ -1898,30 +2015,31 @@ export default function App() {
       productTitle: targetOrder.productTitle
     };
 
+    bumpProductMutationEpoch();
+
     // Update product reviews & seller rating mathematically
-    let updatedProductsToSync: Product[] = [];
-    setProducts(prev => {
-      const next = prev.map(p => {
-        if (p.seller.username.toLowerCase() === targetOrder.sellerUsername.toLowerCase()) {
-          const updatedReviews = [newReview, ...(p.reviews || [])];
-          const avg = Number((updatedReviews.reduce((s, r) => s + Number(r.rating || 0), 0) / updatedReviews.length).toFixed(1));
-          const updatedProd = {
-            ...p,
+    const updatedProductsToSync: Product[] = [];
+    const nextProducts = (productsRef.current.length > 0 ? productsRef.current : products).map(p => {
+      if (p.seller.username.toLowerCase() === targetOrder.sellerUsername.toLowerCase()) {
+        const updatedReviews = [newReview, ...(p.reviews || [])];
+        const avg = Number((updatedReviews.reduce((s, r) => s + Number(r.rating || 0), 0) / updatedReviews.length).toFixed(1));
+        const updatedProd = {
+          ...p,
+          rating: avg,
+          reviews: updatedReviews,
+          seller: {
+            ...p.seller,
             rating: avg,
-            reviews: updatedReviews,
-            seller: {
-              ...p.seller,
-              rating: avg,
-              reviewsCount: updatedReviews.length
-            }
-          };
-          updatedProductsToSync.push(updatedProd);
-          return updatedProd;
-        }
-        return p;
-      });
-      return next;
+            reviewsCount: updatedReviews.length
+          }
+        };
+        updatedProductsToSync.push(updatedProd);
+        return updatedProd;
+      }
+      return p;
     });
+    productsRef.current = nextProducts;
+    setProducts(nextProducts);
 
     // If target seller is the current logged in user, update their sellerRating & reviewsCount
     if (currentUser && currentUser.username.toLowerCase() === targetOrder.sellerUsername.toLowerCase()) {
@@ -1940,53 +2058,46 @@ export default function App() {
     }
 
     for (const prod of updatedProductsToSync) {
-      saveRemoteProduct(prod);
+      await saveRemoteProduct(prod);
     }
   };
 
   const handleDeleteReview = async (productId: string, reviewId: string) => {
-    let updatedProductsToSync: Product[] = [];
-    setProducts(prev => {
-      const next = prev.map(p => {
-        if (p.id === productId) {
-          const nextReviews = (p.reviews || []).filter(r => r.id !== reviewId);
-          const avg = nextReviews.length > 0
-            ? Number((nextReviews.reduce((s, r) => s + Number(r.rating || 0), 0) / nextReviews.length).toFixed(1))
-            : 0;
-          const updatedProd = {
-            ...p,
+    bumpProductMutationEpoch();
+    const updatedProductsToSync: Product[] = [];
+    const nextProducts = (productsRef.current.length > 0 ? productsRef.current : products).map(p => {
+      if (p.id === productId) {
+        const nextReviews = (p.reviews || []).filter(r => r.id !== reviewId);
+        const avg = nextReviews.length > 0
+          ? Number((nextReviews.reduce((s, r) => s + Number(r.rating || 0), 0) / nextReviews.length).toFixed(1))
+          : 0;
+        const updatedProd = {
+          ...p,
+          rating: avg,
+          reviews: nextReviews,
+          seller: {
+            ...p.seller,
             rating: avg,
-            reviews: nextReviews,
-            seller: {
-              ...p.seller,
-              rating: avg,
-              reviewsCount: nextReviews.length
-            }
-          };
-          updatedProductsToSync.push(updatedProd);
-          return updatedProd;
-        }
-        return p;
-      });
-      return next;
+            reviewsCount: nextReviews.length
+          }
+        };
+        updatedProductsToSync.push(updatedProd);
+        return updatedProd;
+      }
+      return p;
     });
+    productsRef.current = nextProducts;
+    setProducts(nextProducts);
 
-    // Server-side deletion endpoint
-    try {
-      await fetch(`/api/products/${productId}/reviews/${reviewId}`, {
-        method: 'DELETE'
-      });
-    } catch (err) {
-      console.error('Failed to delete review via endpoint:', err);
-    }
+    await deleteRemoteReview(productId, reviewId);
 
     for (const prod of updatedProductsToSync) {
-      saveRemoteProduct(prod);
+      await saveRemoteProduct(prod);
     }
   };
 
   // 6. Report and Refund Submission
-  const handleReportSubmit = (data: {
+  const handleReportSubmit = async (data: {
     targetType: string;
     targetId: string;
     reason: string;
@@ -1994,7 +2105,15 @@ export default function App() {
     requestRefund: boolean;
   }) => {
     if (data.targetType === 'order' && data.requestRefund) {
-      setOrders(prev => prev.map(o => o.id === data.targetId ? { ...o, status: 'refunded' } : o));
+      const targetOrder = ordersRef.current.find(o => o.id === data.targetId) || orders.find(o => o.id === data.targetId);
+      if (targetOrder) {
+        const refundedOrder: Order = { ...targetOrder, status: 'refunded' };
+        ordersRef.current = ordersRef.current.map(o => (o.id === data.targetId ? refundedOrder : o));
+        setOrders(prev => prev.map(o => (o.id === data.targetId ? refundedOrder : o)));
+        await saveRemoteOrder(refundedOrder);
+      } else {
+        setOrders(prev => prev.map(o => o.id === data.targetId ? { ...o, status: 'refunded' } : o));
+      }
     }
 
     const notif: NotificationItem = {
@@ -2125,12 +2244,25 @@ export default function App() {
   };
 
   const handleToggleConversationUnread = (conversationId: string) => {
+    const target = conversations.find(c => c.id === conversationId);
+    const userKey = (currentUser.username || '').toLowerCase().trim().replace(/^@/, '');
+    const currentStoredUnread = target ? getConversationUnreadCount(target, currentUser.username, null) : 0;
+    const newUnread = currentStoredUnread > 0 ? 0 : 1;
+
+    if (newUnread > 0) {
+      if (selectedMarketConvId === conversationId) {
+        setSelectedMarketConvId(null);
+      }
+      if (selectedSocialConvId === conversationId) {
+        setSelectedSocialConvId(null);
+      }
+    }
+
+    markRemoteConversationUnread(conversationId, currentUser.username, newUnread);
+
     setConversations(prev => {
-      const userKey = (currentUser.username || '').toLowerCase().trim().replace(/^@/, '');
       const next = prev.map(c => {
         if (c.id === conversationId) {
-          const currentUnread = getConvUnread(c);
-          const newUnread = currentUnread > 0 ? 0 : 1;
           const nextUnreadBy = { ...(c.unreadCountBy || {}) };
           if (userKey) {
             nextUnreadBy[userKey] = newUnread;
@@ -2859,7 +2991,7 @@ export default function App() {
       <ProductReviewsModal
         isOpen={!!reviewsTargetProduct}
         onClose={() => setReviewsTargetProduct(null)}
-        product={reviewsTargetProduct}
+        product={reviewsTargetProduct ? (products.find(p => p.id === reviewsTargetProduct.id) || reviewsTargetProduct) : null}
         currentUser={currentUser}
         onDeleteReview={handleDeleteReview}
         onOpenDirectChat={handleOpenDirectChat}

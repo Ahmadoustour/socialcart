@@ -116,6 +116,7 @@ export const Header: React.FC<HeaderProps> = ({
             {/* MAIN TOP SWITCHER: Social vs Marketplace */}
             <div className="bg-slate-100 dark:bg-slate-800 p-0.5 sm:p-1 rounded-xl flex items-center gap-0.5 sm:gap-1 border border-slate-200/80 dark:border-slate-700/80 shrink-0">
               <button
+                data-testid="nav-section-social"
                 onClick={() => {
                   onSwitchSection('social');
                   onSelectTab('feed');
@@ -131,6 +132,7 @@ export const Header: React.FC<HeaderProps> = ({
               </button>
 
               <button
+                data-testid="nav-section-market"
                 onClick={() => {
                   onSwitchSection('market');
                   onSelectTab('marketplace');
@@ -152,6 +154,7 @@ export const Header: React.FC<HeaderProps> = ({
             {activeSection === 'social' ? (
               <>
                 <button
+                  data-testid="nav-tab-feed"
                   onClick={() => onSelectTab('feed')}
                   className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition select-none ${
                     activeTab === 'feed'
@@ -164,6 +167,7 @@ export const Header: React.FC<HeaderProps> = ({
                 </button>
 
                 <button
+                  data-testid="nav-tab-social-messages"
                   onClick={() => {
                     if (!isLoggedIn) onOpenAuthModal();
                     else onSelectTab('messages');
@@ -177,7 +181,7 @@ export const Header: React.FC<HeaderProps> = ({
                   <div className="relative">
                     <MessageSquare className="w-4 h-4" />
                     {isLoggedIn && unreadMessagesCount > 0 && (
-                      <span className="absolute -top-1.5 -right-2 bg-indigo-600 text-white text-[9px] min-w-[15px] h-[15px] px-0.5 rounded-full flex items-center justify-center font-bold shadow-xs">
+                      <span data-testid="nav-unread-social-badge" className="absolute -top-1.5 -right-2 bg-indigo-600 text-white text-[9px] min-w-[15px] h-[15px] px-0.5 rounded-full flex items-center justify-center font-bold shadow-xs">
                         {unreadMessagesCount}
                       </span>
                     )}
@@ -187,6 +191,7 @@ export const Header: React.FC<HeaderProps> = ({
 
                 {isLoggedIn && (
                   <button
+                    data-testid="nav-tab-profile"
                     onClick={() => onSelectTab('profile')}
                     className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition select-none ${
                       activeTab === 'profile'
@@ -201,6 +206,7 @@ export const Header: React.FC<HeaderProps> = ({
 
                 {onOpenCreatePost && (
                   <button
+                    data-testid="nav-create-post-btn"
                     onClick={() => {
                       if (!isLoggedIn) onOpenAuthModal();
                       else onOpenCreatePost();
@@ -215,6 +221,7 @@ export const Header: React.FC<HeaderProps> = ({
             ) : (
               <>
                 <button
+                  data-testid="nav-tab-marketplace"
                   onClick={() => onSelectTab('marketplace')}
                   className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition select-none ${
                     activeTab === 'marketplace'
@@ -227,6 +234,7 @@ export const Header: React.FC<HeaderProps> = ({
                 </button>
 
                 <button
+                  data-testid="nav-tab-cart"
                   onClick={() => {
                     if (!isLoggedIn) onOpenAuthModal();
                     else onSelectTab('cart');
@@ -240,7 +248,7 @@ export const Header: React.FC<HeaderProps> = ({
                   <div className="relative">
                     <ShoppingCart className="w-4 h-4" />
                     {isLoggedIn && cartBadgeCount > 0 && (
-                      <span className="absolute -top-1.5 -right-2 bg-emerald-600 text-white text-[9px] min-w-[15px] h-[15px] px-0.5 rounded-full flex items-center justify-center font-bold shadow-xs">
+                      <span data-testid="nav-cart-badge" className="absolute -top-1.5 -right-2 bg-emerald-600 text-white text-[9px] min-w-[15px] h-[15px] px-0.5 rounded-full flex items-center justify-center font-bold shadow-xs">
                         {cartBadgeCount}
                       </span>
                     )}
@@ -250,6 +258,7 @@ export const Header: React.FC<HeaderProps> = ({
 
                 {isLoggedIn && (
                   <button
+                    data-testid="nav-tab-purchases"
                     onClick={() => onSelectTab('purchases')}
                     className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition select-none ${
                       activeTab === 'purchases'
@@ -263,6 +272,7 @@ export const Header: React.FC<HeaderProps> = ({
                 )}
 
                 <button
+                  data-testid="nav-tab-market-messages"
                   onClick={() => {
                     if (!isLoggedIn) onOpenAuthModal();
                     else onSelectTab('messages');
@@ -276,7 +286,7 @@ export const Header: React.FC<HeaderProps> = ({
                   <div className="relative">
                     <MessageSquare className="w-4 h-4" />
                     {isLoggedIn && unreadMessagesCount > 0 && (
-                      <span className="absolute -top-1.5 -right-2 bg-emerald-600 text-white text-[9px] min-w-[15px] h-[15px] px-0.5 rounded-full flex items-center justify-center font-bold shadow-xs">
+                      <span data-testid="nav-unread-market-badge" className="absolute -top-1.5 -right-2 bg-emerald-600 text-white text-[9px] min-w-[15px] h-[15px] px-0.5 rounded-full flex items-center justify-center font-bold shadow-xs">
                         {unreadMessagesCount}
                       </span>
                     )}
@@ -286,6 +296,7 @@ export const Header: React.FC<HeaderProps> = ({
 
                 {onOpenSellModal && (
                   <button
+                    data-testid="nav-sell-product-btn"
                     onClick={() => {
                       if (!isLoggedIn) onOpenAuthModal();
                       else onOpenSellModal();

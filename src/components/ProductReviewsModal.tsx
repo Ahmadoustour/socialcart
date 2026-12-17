@@ -41,6 +41,7 @@ export const ProductReviewsModal: React.FC<ProductReviewsModalProps> = ({
       onClick={onClose}
     >
       <div 
+        data-testid="product-reviews-modal"
         className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl shadow-2xl max-w-lg w-full p-6 text-slate-900 dark:text-slate-100 max-h-[85vh] overflow-y-auto my-auto mx-auto"
         onClick={(e) => e.stopPropagation()}
       >
@@ -53,14 +54,14 @@ export const ProductReviewsModal: React.FC<ProductReviewsModalProps> = ({
             <span className="text-[11px] text-slate-400">@{product.seller.username} • {product.seller.displayName}</span>
           </div>
 
-          <button onClick={onClose} className="text-slate-400 hover:text-slate-600 p-1">
+          <button data-testid="reviews-modal-close" onClick={onClose} className="text-slate-400 hover:text-slate-600 p-1">
             <X className="w-5 h-5" />
           </button>
         </div>
 
         {/* Rating Summary */}
         {reviewsCount === 0 ? (
-          <div className="p-4 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 rounded-2xl flex items-center justify-between mb-4">
+          <div data-testid="reviews-empty" className="p-4 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 rounded-2xl flex items-center justify-between mb-4">
             <div className="flex items-center gap-3">
               <div className="w-11 h-11 rounded-xl bg-slate-100 dark:bg-slate-700 text-slate-400 dark:text-slate-300 flex items-center justify-center shrink-0">
                 <Star className="w-6 h-6 text-slate-300 dark:text-slate-500" />
@@ -84,7 +85,7 @@ export const ProductReviewsModal: React.FC<ProductReviewsModalProps> = ({
           <div className="p-4 bg-amber-50/60 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-900/80 rounded-2xl flex items-center justify-between mb-4">
             <div className="flex items-center gap-3">
               <div className="text-center">
-                <span className="text-3xl font-black text-amber-600 dark:text-amber-400 block leading-none">
+                <span data-testid="reviews-avg-rating" className="text-3xl font-black text-amber-600 dark:text-amber-400 block leading-none">
                   {avgRating}
                 </span>
                 <div className="flex items-center justify-center gap-0.5 mt-1">
@@ -100,7 +101,7 @@ export const ProductReviewsModal: React.FC<ProductReviewsModalProps> = ({
                 <span className="text-xs font-bold text-slate-800 dark:text-slate-200 block">
                   {getSatisfactionLabel(avgRating)}
                 </span>
-                <span className="text-[11px] text-slate-500">مبني على {reviewsCount} تقييماً معتمداً</span>
+                <span data-testid="reviews-count-text" className="text-[11px] text-slate-500">مبني على {reviewsCount} تقييماً معتمداً</span>
               </div>
             </div>
 
@@ -124,6 +125,7 @@ export const ProductReviewsModal: React.FC<ProductReviewsModalProps> = ({
               return (
                 <div 
                   key={rev.id}
+                  data-testid={`review-item-${rev.id}`}
                   className="p-3 bg-slate-50 dark:bg-slate-800/60 border border-slate-200/70 dark:border-slate-700/70 rounded-2xl space-y-1.5"
                 >
                   <div className="flex items-center justify-between">
@@ -156,6 +158,7 @@ export const ProductReviewsModal: React.FC<ProductReviewsModalProps> = ({
                       {canDeleteReview && onDeleteReview && (
                         <button
                           type="button"
+                          data-testid={`delete-review-${rev.id}`}
                           onClick={() => onDeleteReview(product.id, rev.id)}
                           className="text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 p-1 rounded-md transition"
                           title="حذف هذا التقييم"
@@ -180,6 +183,7 @@ export const ProductReviewsModal: React.FC<ProductReviewsModalProps> = ({
         <div className="flex flex-col sm:flex-row items-center gap-2 mt-5">
           {onOpenDirectChat && (
             <button
+              data-testid="reviews-chat-seller"
               onClick={() => {
                 onClose();
                 onOpenDirectChat(

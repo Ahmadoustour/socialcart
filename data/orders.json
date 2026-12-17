@@ -1,1 +1,23 @@
-[]
+[
+  {
+    "id": "ord_1890",
+    "productId": "prod_1797464008210",
+    "productTitle": "باقة_دفع_ومراجعة_323555",
+    "productImage": "https://images.unsplash.com/photo-1551288049-bebda4e38f71?w=800&auto=format&fit=crop&q=80",
+    "category": "قوالب وأدوات",
+    "sellerUsername": "e2e_chk_seller_323555",
+    "sellerDisplayName": "بائع_الشراء_323555",
+    "buyerId": "usr_1797464013372_hqus",
+    "buyerUsername": "e2e_chk_buyer_323555",
+    "buyerEmail": "e2e_chk_buyer_323555@example.com",
+    "unitPrice": 30,
+    "quantity": 3,
+    "totalPaid": 90,
+    "purchasedAt": "2026-12-16T23:33:36.824Z",
+    "downloadUrl": "https://files.socialcart.org/assets/checkout_bundle_323555.zip",
+    "isEscrowReleased": false,
+    "escrowReleaseDate": "متبقي 14 يوماً بحماية الضمان Escrow",
+    "status": "completed",
+    "hasRatedSeller": true
+  }
+]
