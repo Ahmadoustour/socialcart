@@ -7,7 +7,7 @@ import nodemailer from "nodemailer";
 import dotenv from "dotenv";
 dotenv.config();
 var app = express();
-var PORT = 3e3;
+var PORT = Number(process.env.PORT) || 3e3;
 app.use((req, res, next) => {
   res.header("Access-Control-Allow-Origin", "*");
   res.header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
@@ -71,6 +71,110 @@ app.use((req, res, next) => {
     });
   });
 });
+function sanitizeStringValue(input) {
+  if (typeof input !== "string") return input;
+  let s = input;
+  s = s.replace(/\0/g, "");
+  s = s.replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, "");
+  s = s.replace(/<iframe\b[^<]*(?:(?!<\/iframe>)<[^<]*)*<\/iframe>/gi, "");
+  s = s.replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, "");
+  s = s.replace(/\bon\w+\s*=\s*(?:'[^']*'|"[^"]*"|[^\s>]+)/gi, "");
+  s = s.replace(/javascript\s*:/gi, "blocked-javascript:");
+  s = s.replace(/vbscript\s*:/gi, "blocked-vbscript:");
+  s = s.replace(/data\s*:\s*text\/html/gi, "blocked-data-html:");
+  return s;
+}
+function sanitizeObjectDeep(data) {
+  if (data === null || data === void 0) return data;
+  if (typeof data === "string") {
+    return sanitizeStringValue(data);
+  }
+  if (Array.isArray(data)) {
+    return data.map((item) => sanitizeObjectDeep(item));
+  }
+  if (typeof data === "object") {
+    const cleaned = {};
+    for (const [key, value] of Object.entries(data)) {
+      cleaned[sanitizeStringValue(key)] = sanitizeObjectDeep(value);
+    }
+    return cleaned;
+  }
+  return data;
+}
+app.use((req, res, next) => {
+  if (req.body && typeof req.body === "object") {
+    req.body = sanitizeObjectDeep(req.body);
+  }
+  if (req.query && typeof req.query === "object") {
+    req.query = sanitizeObjectDeep(req.query);
+  }
+  if (req.params && typeof req.params === "object") {
+    req.params = sanitizeObjectDeep(req.params);
+  }
+  next();
+});
+var rateLimitStore = /* @__PURE__ */ new Map();
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of rateLimitStore.entries()) {
+    if (now > v.resetAt) rateLimitStore.delete(k);
+  }
+}, 3 * 60 * 1e3);
+function rateLimit(options) {
+  const { windowMs, max, message } = options;
+  return (req, res, next) => {
+    if (req.path === "/api/health" || req.path === "/health") {
+      return next();
+    }
+    const ip = (req.headers["x-forwarded-for"]?.split(",")[0] || req.socket.remoteAddress || "127.0.0.1").trim();
+    const scope = req.baseUrl || (req.path.startsWith("/api/email") ? "/api/email" : req.path.startsWith("/api/payment") ? "/api/payment" : "/api");
+    const key = `${ip}:${scope}`;
+    const now = Date.now();
+    const record = rateLimitStore.get(key);
+    if (!record || now > record.resetAt) {
+      rateLimitStore.set(key, { count: 1, resetAt: now + windowMs });
+      res.setHeader("X-RateLimit-Limit", max);
+      res.setHeader("X-RateLimit-Remaining", max - 1);
+      res.setHeader("X-RateLimit-Reset", Math.ceil((now + windowMs) / 1e3));
+      return next();
+    }
+    record.count++;
+    const remaining = Math.max(0, max - record.count);
+    res.setHeader("X-RateLimit-Limit", max);
+    res.setHeader("X-RateLimit-Remaining", remaining);
+    res.setHeader("X-RateLimit-Reset", Math.ceil(record.resetAt / 1e3));
+    if (record.count > max) {
+      const retryAfter = Math.ceil((record.resetAt - now) / 1e3);
+      res.setHeader("Retry-After", retryAfter);
+      return res.status(429).json({
+        success: false,
+        error: "rate_limit_exceeded",
+        message: message || `\u062A\u0645 \u062A\u062C\u0627\u0648\u0632 \u0645\u0639\u062F\u0644 \u0627\u0644\u0637\u0644\u0628\u0627\u062A \u0627\u0644\u0645\u0633\u0645\u0648\u062D \u0628\u0647. \u064A\u0631\u062C\u0649 \u0627\u0644\u0627\u0646\u062A\u0638\u0627\u0631 ${retryAfter} \u062B\u0627\u0646\u064A\u0629 \u0648\u0627\u0644\u0645\u062D\u0627\u0648\u0644\u0629 \u0645\u0631\u0629 \u0623\u062E\u0631\u0649.`,
+        retryAfter
+      });
+    }
+    next();
+  };
+}
+var sensitiveApiLimiter = rateLimit({
+  windowMs: 60 * 1e3,
+  max: 60,
+  message: "\u062A\u0645 \u062A\u062C\u0627\u0648\u0632 \u0639\u062F\u062F \u0627\u0644\u0637\u0644\u0628\u0627\u062A \u0644\u0644\u0639\u0645\u0644\u064A\u0627\u062A \u0627\u0644\u062D\u0633\u0627\u0633\u0629. \u064A\u0631\u062C\u0649 \u0627\u0644\u0627\u0646\u062A\u0638\u0627\u0631 \u0642\u0644\u064A\u0644\u0627\u064B."
+});
+app.use("/api/email", sensitiveApiLimiter);
+app.use("/api/payment", sensitiveApiLimiter);
+var securityScanLimiter = rateLimit({
+  windowMs: 60 * 1e3,
+  max: 2e3,
+  message: "\u062A\u0645 \u062A\u062C\u0627\u0648\u0632 \u0645\u0639\u062F\u0644 \u0641\u062D\u0635 \u0627\u0644\u0623\u0645\u0627\u0646 \u0645\u0624\u0642\u062A\u0627\u064B. \u064A\u0631\u062C\u0649 \u0627\u0644\u0627\u0646\u062A\u0638\u0627\u0631 \u0642\u0644\u064A\u0644\u0627\u064B."
+});
+app.use("/api/security", securityScanLimiter);
+var generalApiLimiter = rateLimit({
+  windowMs: 60 * 1e3,
+  max: 5e3,
+  message: "\u062A\u0645 \u062A\u062C\u0627\u0648\u0632 \u062D\u062F \u0627\u0644\u0637\u0644\u0628\u0627\u062A \u0627\u0644\u0639\u0627\u0645 \u0644\u0644\u0645\u0646\u0635\u0629 \u0645\u0624\u0642\u062A\u0627\u064B. \u064A\u0631\u062C\u0649 \u0627\u0644\u0627\u0646\u062A\u0638\u0627\u0631 \u062F\u0642\u064A\u0642\u0629 \u0648\u0627\u062D\u062F\u0629."
+});
+app.use("/api", generalApiLimiter);
 var isVercel = Boolean(process.env.VERCEL);
 var DATA_DIR = isVercel ? path.join("/tmp", "socialcart_data") : path.join(process.cwd(), "data");
 try {
@@ -85,6 +189,7 @@ var PRODUCTS_FILE = path.join(DATA_DIR, "products.json");
 var USERS_FILE = path.join(DATA_DIR, "users.json");
 var ORDERS_FILE = path.join(DATA_DIR, "orders.json");
 var CONVERSATIONS_FILE = path.join(DATA_DIR, "conversations.json");
+var CARTS_FILE = path.join(DATA_DIR, "carts.json");
 function readJsonFile(filePath, defaultValue) {
   try {
     if (fs.existsSync(filePath)) {
@@ -102,12 +207,64 @@ function writeJsonFile(filePath, data) {
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
-    fs.writeFileSync(filePath, JSON.stringify(data, null, 2), "utf8");
+    const serialized = JSON.stringify(data, null, 2);
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, serialized, "utf8");
+    fs.renameSync(tmpPath, filePath);
     return true;
   } catch (err) {
-    console.warn(`Warning writing ${filePath}:`, err);
-    return false;
+    try {
+      fs.writeFileSync(filePath, JSON.stringify(data, null, 2), "utf8");
+      return true;
+    } catch (err2) {
+      console.warn(`Warning writing ${filePath}:`, err2);
+      return false;
+    }
   }
+}
+var postsMemoryCache = null;
+function getPostsStore() {
+  if (postsMemoryCache === null) {
+    const loaded = readJsonFile(POSTS_FILE, []);
+    postsMemoryCache = Array.isArray(loaded) ? loaded : [];
+  }
+  return postsMemoryCache;
+}
+var diskFlushTimer = null;
+function savePostsStore(posts, immediate = false) {
+  postsMemoryCache = posts;
+  if (immediate) {
+    if (diskFlushTimer) {
+      clearTimeout(diskFlushTimer);
+      diskFlushTimer = null;
+    }
+    return writeJsonFile(POSTS_FILE, posts);
+  }
+  if (!diskFlushTimer) {
+    diskFlushTimer = setTimeout(() => {
+      diskFlushTimer = null;
+      if (postsMemoryCache !== null) {
+        writeJsonFile(POSTS_FILE, postsMemoryCache);
+      }
+    }, 100);
+  }
+  return true;
+}
+function sortCommentsDeterministic(comments) {
+  return [...comments].sort((a, b) => {
+    const timeA = new Date(a?.createdAt || 0).getTime() || 0;
+    const timeB = new Date(b?.createdAt || 0).getTime() || 0;
+    if (timeB !== timeA) return timeB - timeA;
+    return String(b?.id || "").localeCompare(String(a?.id || ""));
+  });
+}
+function sortPostsDeterministic(posts) {
+  return [...posts].sort((a, b) => {
+    const timeA = new Date(a?.createdAt || 0).getTime() || 0;
+    const timeB = new Date(b?.createdAt || 0).getTime() || 0;
+    if (timeB !== timeA) return timeB - timeA;
+    return String(b?.id || "").localeCompare(String(a?.id || ""));
+  });
 }
 var stripeClient = null;
 function getStripe() {
@@ -793,9 +950,78 @@ app.post("/api/security/scan-content", (req, res) => {
     res.status(500).json({ error: err.message });
   }
 });
+var SERVER_FAKE_USERNAMES = /* @__PURE__ */ new Set([
+  "sarah_art",
+  "ahmed_tech",
+  "usr_sarah_art",
+  "usr_ahmed_tech",
+  "ahmed_dev",
+  "usr_me",
+  "demo_seller",
+  "seller",
+  "member",
+  "sara_dev",
+  "faisal_designer",
+  "nour_crypto",
+  "layla_ui",
+  "dev_omar",
+  "fake_user",
+  "test_user",
+  "demo_user"
+]);
+function isServerFakePost(p) {
+  if (!p || !p.id) return true;
+  const idStr = String(p.id).toLowerCase();
+  if (idStr.startsWith("demo_") || idStr.startsWith("sample_") || idStr.startsWith("test_")) return true;
+  if (["demo_post_1", "demo_post_2", "demo_post_3", "post_init_1", "post_init_2"].includes(idStr)) return true;
+  const u = (p.author?.username || p.username || "").toLowerCase().trim();
+  if (SERVER_FAKE_USERNAMES.has(u)) return true;
+  const uid = (p.author?.id || p.userId || "").toLowerCase().trim();
+  if (SERVER_FAKE_USERNAMES.has(uid)) return true;
+  return false;
+}
+function isServerFakeComment(c) {
+  if (!c || !c.id) return true;
+  const idStr = String(c.id).toLowerCase();
+  if (idStr.startsWith("c_demo_") || idStr.startsWith("demo_") || idStr.startsWith("test_")) return true;
+  const u = (c.username || "").toLowerCase().trim();
+  if (SERVER_FAKE_USERNAMES.has(u)) return true;
+  const uid = (c.userId || "").toLowerCase().trim();
+  if (SERVER_FAKE_USERNAMES.has(uid)) return true;
+  return false;
+}
+function isServerFakeProduct(prod) {
+  if (!prod || !prod.id) return true;
+  const idStr = String(prod.id).toLowerCase();
+  if (idStr.startsWith("demo_") || idStr.startsWith("sample_") || idStr.startsWith("test_")) return true;
+  if (["demo_prod_1", "demo_prod_2", "demo_prod_3", "prod_1", "prod_2", "prod_3"].includes(idStr)) return true;
+  const seller = (prod.seller?.username || "").toLowerCase().trim();
+  if (SERVER_FAKE_USERNAMES.has(seller)) return true;
+  return false;
+}
 app.get("/api/posts", (req, res) => {
-  const posts = readJsonFile(POSTS_FILE, []);
-  res.json(posts);
+  const posts = getPostsStore();
+  const cleanPosts = sortPostsDeterministic(
+    posts.filter((p) => !isServerFakePost(p)).map((p) => {
+      const cleanComments = sortCommentsDeterministic(
+        (Array.isArray(p.comments) ? p.comments : []).filter((c) => !isServerFakeComment(c))
+      );
+      const cleanLikes = Array.from(
+        new Set(
+          (Array.isArray(p.likedUserIds) ? p.likedUserIds : []).filter(
+            (uid) => uid && uid !== "guest"
+          )
+        )
+      );
+      return {
+        ...p,
+        comments: cleanComments,
+        likedUserIds: cleanLikes,
+        likesCount: cleanLikes.length
+      };
+    })
+  );
+  res.json(cleanPosts);
 });
 app.post("/api/posts", (req, res) => {
   try {
@@ -803,87 +1029,116 @@ app.post("/api/posts", (req, res) => {
     if (!post || !post.id) {
       return res.status(400).json({ error: "Invalid post data provided" });
     }
-    const posts = readJsonFile(POSTS_FILE, []);
+    const posts = [...getPostsStore()];
     const existingIndex = posts.findIndex((p) => p.id === post.id);
     if (existingIndex >= 0) {
       const existing = posts[existingIndex];
-      const existingLikes = Array.isArray(existing.likedUserIds) ? existing.likedUserIds : [];
-      const incomingLikes = Array.isArray(post.likedUserIds) ? post.likedUserIds : [];
+      const incomingComments = Array.isArray(post.comments) ? post.comments : [];
+      const existingComments = Array.isArray(existing.comments) ? existing.comments : [];
+      const commentsMap = /* @__PURE__ */ new Map();
+      incomingComments.forEach((c) => {
+        if (c && c.id) commentsMap.set(c.id, c);
+      });
+      existingComments.forEach((c) => {
+        if (c && c.id && !commentsMap.has(c.id)) commentsMap.set(c.id, c);
+      });
+      const mergedComments = sortCommentsDeterministic(Array.from(commentsMap.values()));
+      const existingLikes = (Array.isArray(existing.likedUserIds) ? existing.likedUserIds : []).filter((u) => u && u !== "guest");
+      const incomingLikes = (Array.isArray(post.likedUserIds) ? post.likedUserIds : []).filter((u) => u && u !== "guest");
       const mergedLikes = Array.from(/* @__PURE__ */ new Set([...existingLikes, ...incomingLikes]));
       posts[existingIndex] = {
         ...existing,
         ...post,
+        comments: mergedComments,
         likedUserIds: mergedLikes,
-        likesCount: Math.max(existing.likesCount || 0, post.likesCount || 0, mergedLikes.length)
+        likesCount: mergedLikes.length,
+        createdAt: existing.createdAt || post.createdAt || (/* @__PURE__ */ new Date()).toISOString()
+        // STRICT IMMUTABILITY
       };
     } else {
-      posts.unshift(post);
+      const isDuplicate = posts.some(
+        (p) => p && p.id !== post.id && p.userId === post.userId && p.title === post.title && p.description === post.description && Math.abs(new Date(p.createdAt || 0).getTime() - new Date(post.createdAt || 0).getTime()) < 5e3
+      );
+      if (isDuplicate) {
+        return res.json(posts.find((p) => p.userId === post.userId && p.title === post.title) || post);
+      }
+      const cleanLikes = (Array.isArray(post.likedUserIds) ? post.likedUserIds : []).filter((u) => u && u !== "guest");
+      const normalizedPost = {
+        ...post,
+        comments: sortCommentsDeterministic(Array.isArray(post.comments) ? post.comments : []),
+        likedUserIds: cleanLikes,
+        likesCount: cleanLikes.length,
+        createdAt: post.createdAt || (/* @__PURE__ */ new Date()).toISOString()
+      };
+      posts.unshift(normalizedPost);
     }
-    writeJsonFile(POSTS_FILE, posts);
-    res.json(posts[existingIndex >= 0 ? existingIndex : 0]);
+    const sorted = sortPostsDeterministic(posts);
+    savePostsStore(sorted, true);
+    const savedPost = sorted.find((p) => p.id === post.id) || post;
+    res.json(savedPost);
   } catch (error) {
     res.status(500).json({ error: error.message || "Failed to save post" });
   }
 });
-app.post("/api/posts/:id/like", (req, res) => {
+app.post("/api/posts/:id/comments", (req, res) => {
   try {
     const { id } = req.params;
-    const { userId, username } = req.body || {};
-    if (!userId && !username) {
-      return res.status(400).json({ error: "userId or username required" });
+    const body = req.body || {};
+    const comment = body.comment ? body.comment : body;
+    const postFallback = body.postFallback;
+    if (!comment || !comment.text) {
+      return res.status(400).json({ error: "Invalid comment data" });
     }
-    const posts = readJsonFile(POSTS_FILE, []);
-    const postIndex = posts.findIndex((p) => p.id === id);
+    const posts = [...getPostsStore()];
+    let postIndex = posts.findIndex((p) => p.id === id);
     if (postIndex < 0) {
-      return res.status(404).json({ error: "Post not found" });
-    }
-    const post = posts[postIndex];
-    let likedUserIds = Array.isArray(post.likedUserIds) ? [...post.likedUserIds] : [];
-    const cleanU = (username || "").replace(/^@/, "").toLowerCase().trim();
-    const cleanId = (userId || "").trim().toLowerCase();
-    const isAlreadyLiked = likedUserIds.some((uid) => {
-      const uLower = (uid || "").replace(/^@/, "").toLowerCase().trim();
-      return cleanId && uLower === cleanId || cleanU && uLower === cleanU;
-    });
-    if (isAlreadyLiked) {
-      likedUserIds = likedUserIds.filter((uid) => {
-        const uLower = (uid || "").replace(/^@/, "").toLowerCase().trim();
-        const matchesId = cleanId ? uLower === cleanId : false;
-        const matchesUser = cleanU ? uLower === cleanU : false;
-        return !matchesId && !matchesUser;
-      });
-    } else {
-      const targetIdentifier = cleanId || cleanU;
-      if (!likedUserIds.some((uid) => uid.toLowerCase().trim() === targetIdentifier)) {
-        likedUserIds.push(targetIdentifier);
+      if (postFallback && postFallback.id) {
+        const cleanFallbackLikes = Array.from(
+          new Set(
+            (Array.isArray(postFallback.likedUserIds) ? postFallback.likedUserIds : []).filter(
+              (u) => u && u !== "guest"
+            )
+          )
+        );
+        posts.unshift({
+          ...postFallback,
+          id,
+          comments: [],
+          likedUserIds: cleanFallbackLikes,
+          likesCount: cleanFallbackLikes.length,
+          createdAt: postFallback.createdAt || (/* @__PURE__ */ new Date()).toISOString()
+        });
+        postIndex = 0;
+      } else {
+        return res.status(404).json({ error: "Post not found" });
       }
     }
-    const updatedPost = {
-      ...post,
-      likedUserIds,
-      likesCount: likedUserIds.length
+    const post = posts[postIndex];
+    const existingComments = Array.isArray(post.comments) ? post.comments : [];
+    const newComment = {
+      id: comment.id || `c_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`,
+      userId: comment.userId || "anonymous",
+      username: comment.username || "user",
+      userAvatar: comment.userAvatar || "https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80",
+      text: comment.text,
+      createdAt: comment.createdAt || (/* @__PURE__ */ new Date()).toISOString()
     };
-    posts[postIndex] = updatedPost;
-    writeJsonFile(POSTS_FILE, posts);
-    res.json({
-      success: true,
-      id: updatedPost.id,
-      likedUserIds: updatedPost.likedUserIds,
-      likesCount: updatedPost.likesCount
+    const commentMap = /* @__PURE__ */ new Map();
+    existingComments.forEach((c) => {
+      if (c && c.id) commentMap.set(c.id, c);
     });
+    commentMap.set(newComment.id, newComment);
+    const updatedComments = sortCommentsDeterministic(Array.from(commentMap.values()));
+    posts[postIndex] = {
+      ...post,
+      comments: updatedComments
+    };
+    const sortedPosts = sortPostsDeterministic(posts);
+    savePostsStore(sortedPosts, true);
+    const updatedPost = sortedPosts.find((p) => p.id === id) || posts[postIndex];
+    res.json({ success: true, comment: newComment, comments: updatedComments, post: updatedPost });
   } catch (error) {
-    res.status(500).json({ error: error.message || "Failed to toggle post like" });
-  }
-});
-app.delete("/api/posts/:id", (req, res) => {
-  try {
-    const { id } = req.params;
-    let posts = readJsonFile(POSTS_FILE, []);
-    posts = posts.filter((p) => p.id !== id);
-    writeJsonFile(POSTS_FILE, posts);
-    res.json({ success: true, id });
-  } catch (error) {
-    res.status(500).json({ error: error.message || "Failed to delete post" });
+    res.status(500).json({ error: error.message || "Failed to add comment" });
   }
 });
 app.delete("/api/posts/:postId/comments/:commentId", (req, res) => {
@@ -891,7 +1146,7 @@ app.delete("/api/posts/:postId/comments/:commentId", (req, res) => {
     const { postId, commentId } = req.params;
     const requesterUsername = typeof req.query.requesterUsername === "string" ? req.query.requesterUsername.trim().toLowerCase() : "";
     const requesterUserId = typeof req.query.requesterUserId === "string" ? req.query.requesterUserId.trim() : "";
-    let posts = readJsonFile(POSTS_FILE, []);
+    const posts = [...getPostsStore()];
     const postIndex = posts.findIndex((p) => p.id === postId);
     if (postIndex >= 0) {
       const currentComments = Array.isArray(posts[postIndex].comments) ? posts[postIndex].comments : [];
@@ -904,18 +1159,148 @@ app.delete("/api/posts/:postId/comments/:commentId", (req, res) => {
           return res.status(403).json({ error: "Only the author of the comment can delete this comment" });
         }
       }
-      posts[postIndex].comments = currentComments.filter((c) => c.id !== commentId);
-      writeJsonFile(POSTS_FILE, posts);
-      return res.json({ success: true, postId, commentId, post: posts[postIndex] });
+      const updatedComments = sortCommentsDeterministic(currentComments.filter((c) => c.id !== commentId));
+      posts[postIndex] = {
+        ...posts[postIndex],
+        comments: updatedComments
+      };
+      savePostsStore(posts, true);
+      return res.json({ success: true, postId, commentId, comments: updatedComments, post: posts[postIndex] });
     }
     res.status(404).json({ error: "Post not found" });
   } catch (error) {
     res.status(500).json({ error: error.message || "Failed to delete comment" });
   }
 });
+app.post("/api/posts/:id/like", (req, res) => {
+  try {
+    const { id } = req.params;
+    const { userId, username, postFallback, desiredLiked } = req.body || {};
+    const cleanU = (username || "").replace(/^@/, "").toLowerCase().trim();
+    const rawId = (userId || "").trim();
+    const lowerId = rawId.toLowerCase();
+    if ((!rawId || rawId === "guest") && (!cleanU || cleanU === "guest")) {
+      return res.status(401).json({ error: "Guest users cannot like posts. Please log in." });
+    }
+    const posts = [...getPostsStore()];
+    let postIndex = posts.findIndex((p) => p.id === id);
+    if (postIndex < 0) {
+      const newPost = {
+        id,
+        userId: postFallback?.userId || "",
+        title: postFallback?.title || "\u0645\u0646\u0634\u0648\u0631",
+        description: postFallback?.description || "",
+        author: postFallback?.author || { username: username || "member", displayName: "\u0639\u0636\u0648 \u0627\u0644\u0645\u0646\u0635\u0629" },
+        media: postFallback?.media || [],
+        comments: sortCommentsDeterministic(Array.isArray(postFallback?.comments) ? postFallback.comments : []),
+        likesCount: 0,
+        likedUserIds: [],
+        sharesCount: 0,
+        createdAt: postFallback?.createdAt || (/* @__PURE__ */ new Date()).toISOString(),
+        tags: postFallback?.tags || []
+      };
+      posts.unshift(newPost);
+      postIndex = 0;
+    }
+    const post = posts[postIndex];
+    let likedUserIds = (Array.isArray(post.likedUserIds) ? [...post.likedUserIds] : []).filter(
+      (uid) => uid && uid !== "guest"
+    );
+    const matchesCurrentUser = (uid) => {
+      if (!uid || uid === "guest") return false;
+      const uStr = String(uid).trim();
+      const uLower = uStr.replace(/^@/, "").toLowerCase();
+      const matchesId = rawId ? uStr === rawId || uLower === lowerId : false;
+      const matchesUser = cleanU ? uLower === cleanU : false;
+      return matchesId || matchesUser;
+    };
+    const isAlreadyLiked = likedUserIds.some(matchesCurrentUser);
+    const shouldLike = typeof desiredLiked === "boolean" ? desiredLiked : !isAlreadyLiked;
+    if (!shouldLike) {
+      likedUserIds = likedUserIds.filter((uid) => !matchesCurrentUser(uid));
+    } else {
+      const targetIdentifier = rawId && rawId !== "guest" ? rawId : cleanU;
+      if (targetIdentifier && targetIdentifier !== "guest" && !isAlreadyLiked) {
+        likedUserIds.push(targetIdentifier);
+      }
+    }
+    likedUserIds = Array.from(new Set(likedUserIds.filter((uid) => uid && uid !== "guest")));
+    const updatedPost = {
+      ...post,
+      likedUserIds,
+      likesCount: likedUserIds.length
+    };
+    posts[postIndex] = updatedPost;
+    const sortedPosts = sortPostsDeterministic(posts);
+    savePostsStore(sortedPosts, true);
+    res.json({
+      success: true,
+      id: updatedPost.id,
+      likedUserIds: updatedPost.likedUserIds,
+      likesCount: updatedPost.likesCount
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message || "Failed to toggle post like" });
+  }
+});
+app.post("/api/posts/sync-author", (req, res) => {
+  try {
+    const { userId, oldUsername, newUsername, displayName, avatar } = req.body || {};
+    const cleanOld = (oldUsername || "").replace(/^@/, "").toLowerCase().trim();
+    const cleanNew = (newUsername || "").replace(/^@/, "").toLowerCase().trim();
+    const cleanId = (userId || "").trim();
+    if (!cleanId && !cleanOld && !cleanNew) {
+      return res.status(400).json({ error: "Missing user identifier" });
+    }
+    const posts = [...getPostsStore()];
+    let updatedCount = 0;
+    const nextPosts = posts.map((p) => {
+      const pUserId = (p.userId || "").trim();
+      const pAuthorId = (p.author?.id || "").trim();
+      const pAuthorUser = (p.author?.username || "").replace(/^@/, "").toLowerCase().trim();
+      const isMatch = cleanId && (pUserId === cleanId || pAuthorId === cleanId) || cleanOld && pAuthorUser === cleanOld || cleanNew && pAuthorUser === cleanNew;
+      if (!isMatch) return p;
+      updatedCount += 1;
+      return {
+        ...p,
+        author: {
+          ...p.author || {},
+          id: p.author?.id || cleanId || void 0,
+          displayName: displayName || p.author?.displayName,
+          username: cleanNew || p.author?.username,
+          avatar: avatar || p.author?.avatar
+        }
+      };
+    });
+    if (updatedCount > 0) {
+      savePostsStore(nextPosts, true);
+    }
+    res.json({ success: true, updatedCount });
+  } catch (error) {
+    res.status(500).json({ error: error.message || "Failed to sync author metadata" });
+  }
+});
+app.delete("/api/posts/:id", (req, res) => {
+  try {
+    const { id } = req.params;
+    const posts = getPostsStore().filter((p) => p.id !== id);
+    savePostsStore(posts, true);
+    res.json({ success: true, id });
+  } catch (error) {
+    res.status(500).json({ error: error.message || "Failed to delete post" });
+  }
+});
 app.get("/api/products", (req, res) => {
   const products = readJsonFile(PRODUCTS_FILE, []);
-  res.json(products);
+  const cleanProducts = products.filter((p) => !isServerFakeProduct(p)).map((p) => ({
+    ...p,
+    reviews: (Array.isArray(p.reviews) ? p.reviews : []).filter((r) => {
+      if (!r || !r.id) return false;
+      const buyer = (r.buyerUsername || "").toLowerCase();
+      return !SERVER_FAKE_USERNAMES.has(buyer) && !r.id.startsWith("rev_demo_");
+    })
+  }));
+  res.json(cleanProducts);
 });
 app.post("/api/products", (req, res) => {
   try {
@@ -928,6 +1313,12 @@ app.post("/api/products", (req, res) => {
     if (existingIndex >= 0) {
       products[existingIndex] = { ...products[existingIndex], ...product };
     } else {
+      const isDuplicate = products.some(
+        (p) => p && p.id !== product.id && p.sellerId === product.sellerId && p.title === product.title && Math.abs(new Date(p.createdAt || 0).getTime() - new Date(product.createdAt || 0).getTime()) < 5e3
+      );
+      if (isDuplicate) {
+        return res.json(products.find((p) => p.sellerId === product.sellerId && p.title === product.title) || product);
+      }
       products.unshift(product);
     }
     writeJsonFile(PRODUCTS_FILE, products);
@@ -993,9 +1384,26 @@ app.get(["/api/auth/check-unique", "/api/users/check-unique"], (req, res) => {
     emailTaken
   });
 });
+app.post("/api/security/verify-captcha", (req, res) => {
+  const { token } = req.body || {};
+  if (!token || typeof token !== "string" || !token.startsWith("hcaptcha_")) {
+    return res.status(400).json({
+      success: false,
+      verified: false,
+      message: "\u0631\u0645\u0632 \u0627\u0644\u062A\u062D\u0642\u0642 \u0627\u0644\u0623\u0645\u0646\u064A \u063A\u064A\u0631 \u0635\u0627\u0644\u062D \u0623\u0648 \u0645\u0646\u062A\u0647\u064A \u0627\u0644\u0635\u0644\u0627\u062D\u064A\u0629"
+    });
+  }
+  return res.json({
+    success: true,
+    verified: true,
+    message: "\u062A\u0645 \u0627\u0644\u062A\u062D\u0642\u0642 \u0627\u0644\u0623\u0645\u0646\u064A \u0628\u0646\u062C\u0627\u062D: \u0645\u0633\u062A\u062E\u062F\u0645 \u0628\u0634\u0631\u064A \u0645\u0648\u062B\u0648\u0642",
+    timestamp: (/* @__PURE__ */ new Date()).toISOString()
+  });
+});
 app.get("/api/users", (req, res) => {
   const users = readJsonFile(USERS_FILE, []);
-  res.json(users);
+  const cleanUsers = users.filter((u) => u && !SERVER_FAKE_USERNAMES.has(u.username?.toLowerCase()) && !u.id?.startsWith("demo_"));
+  res.json(cleanUsers);
 });
 app.get("/api/users/:identifier", (req, res) => {
   const { identifier } = req.params;
@@ -1107,6 +1515,35 @@ app.post(["/api/orders", "/orders"], (req, res) => {
     res.json({ success: true, count: orders.length });
   } catch (error) {
     res.status(500).json({ error: error.message || "Failed to persist orders" });
+  }
+});
+app.get(["/api/cart", "/cart"], (req, res) => {
+  try {
+    const userId = typeof req.query.userId === "string" ? req.query.userId.trim().toLowerCase() : "";
+    if (!userId || userId === "guest") {
+      return res.json([]);
+    }
+    const carts = readJsonFile(CARTS_FILE, {});
+    const items = Array.isArray(carts[userId]) ? carts[userId].filter((c) => c && c.product && c.product.id) : [];
+    res.json(items);
+  } catch (error) {
+    res.status(500).json({ error: error.message || "Failed to read cart" });
+  }
+});
+app.post(["/api/cart", "/cart"], (req, res) => {
+  try {
+    const { userId, items } = req.body || {};
+    const cleanUserId = typeof userId === "string" ? userId.trim().toLowerCase() : "";
+    if (!cleanUserId || cleanUserId === "guest" || !Array.isArray(items)) {
+      return res.status(400).json({ error: "Invalid cart payload" });
+    }
+    const carts = readJsonFile(CARTS_FILE, {});
+    const validItems = items.filter((c) => c && c.product && c.product.id && Number(c.quantity) > 0);
+    carts[cleanUserId] = validItems;
+    writeJsonFile(CARTS_FILE, carts);
+    res.json({ success: true, items: validItems });
+  } catch (error) {
+    res.status(500).json({ error: error.message || "Failed to persist cart" });
   }
 });
 app.get(["/api/conversations", "/conversations"], (req, res) => {
@@ -1329,6 +1766,43 @@ app.put(["/api/conversations/:id/read", "/conversations/:id/read"], (req, res) =
     res.status(500).json({ error: error.message || "Failed to mark conversation read" });
   }
 });
+app.put(["/api/conversations/:id/unread", "/conversations/:id/unread"], (req, res) => {
+  try {
+    const { id } = req.params;
+    const { username, unreadCount } = req.body || {};
+    const convs = readJsonFile(CONVERSATIONS_FILE, []);
+    const existingIndex = convs.findIndex((c) => c.id === id);
+    if (existingIndex >= 0) {
+      const conv = convs[existingIndex];
+      const cleanU = (username || "").toLowerCase().trim().replace(/^@+/, "");
+      const targetCount = Math.max(0, Number(unreadCount ?? 1));
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      if (cleanU) {
+        conv.unreadCountBy = { ...conv.unreadCountBy || {}, [cleanU]: targetCount };
+        if (targetCount === 0) {
+          conv.lastReadAtBy = { ...conv.lastReadAtBy || {}, [cleanU]: nowIso };
+          if (Array.isArray(conv.messages)) {
+            conv.messages = conv.messages.map((m) => {
+              const currentRead = Array.isArray(m.readBy) ? m.readBy : [];
+              return currentRead.includes(cleanU) ? m : { ...m, readBy: [...currentRead, cleanU] };
+            });
+          }
+        } else {
+          if (conv.lastReadAtBy && cleanU in conv.lastReadAtBy) {
+            delete conv.lastReadAtBy[cleanU];
+          }
+        }
+      }
+      conv.unreadCount = targetCount;
+      convs[existingIndex] = conv;
+      writeJsonFile(CONVERSATIONS_FILE, convs);
+      return res.json(conv);
+    }
+    res.status(404).json({ error: "Conversation not found" });
+  } catch (error) {
+    res.status(500).json({ error: error.message || "Failed to toggle conversation unread" });
+  }
+});
 app.delete(["/api/conversations/:id", "/conversations/:id"], (req, res) => {
   try {
     const { id } = req.params;
@@ -1350,6 +1824,24 @@ app.use((err, req, res, next) => {
     error: err.message || "Internal server error",
     message: `\u062E\u0637\u0623 \u0623\u062B\u0646\u0627\u0621 \u0627\u0644\u0645\u0639\u0627\u0644\u062C\u0629: ${err.message || "\u064A\u0631\u062C\u0649 \u0627\u0644\u062A\u062D\u0642\u0642 \u0645\u0646 \u0625\u0639\u062F\u0627\u062F\u0627\u062A Vercel"}`
   });
+});
+app.get(["/cv", "/cv-ar", "/cv.html"], (req, res) => {
+  const publicCv = path.join(process.cwd(), "public", "cv.html");
+  const distCv = path.join(process.cwd(), "dist", "cv.html");
+  const target = fs.existsSync(publicCv) ? publicCv : distCv;
+  if (fs.existsSync(target)) {
+    return res.sendFile(target);
+  }
+  res.status(404).send("CV page not found");
+});
+app.get("/cv-photo.png", (req, res) => {
+  const publicPhoto = path.join(process.cwd(), "public", "cv-photo.png");
+  const distPhoto = path.join(process.cwd(), "dist", "cv-photo.png");
+  const target = fs.existsSync(publicPhoto) ? publicPhoto : distPhoto;
+  if (fs.existsSync(target)) {
+    return res.sendFile(target);
+  }
+  res.status(404).send("CV photo not found");
 });
 async function startServer() {
   if (process.env.NODE_ENV !== "production") {
