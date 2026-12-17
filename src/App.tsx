@@ -619,15 +619,30 @@ export default function App() {
     localStorage.setItem(key, JSON.stringify(orders));
   }, [orders, currentUser.id]);
 
+  const prevPostsLengthForStorageRef = useRef<number>(posts.length);
   useEffect(() => {
-    const timer = setTimeout(() => {
+    const persistPosts = () => {
       try {
         localStorage.setItem('socialcart_posts', JSON.stringify(posts));
       } catch (err) {
         console.warn('Notice: localStorage posts save:', err);
       }
-    }, 250);
-    return () => clearTimeout(timer);
+    };
+
+    if (posts.length !== prevPostsLengthForStorageRef.current) {
+      prevPostsLengthForStorageRef.current = posts.length;
+      persistPosts();
+      return;
+    }
+
+    const timer = setTimeout(persistPosts, 250);
+    window.addEventListener('beforeunload', persistPosts);
+    window.addEventListener('pagehide', persistPosts);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener('beforeunload', persistPosts);
+      window.removeEventListener('pagehide', persistPosts);
+    };
   }, [posts]);
 
   useEffect(() => {

@@ -1398,6 +1398,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                         </button>
                       )}
                       <button
+                        type="button"
+                        data-testid={`delete-product-${prod.id}`}
                         onClick={() => setDeleteConfirmTarget({ type: 'product', id: prod.id, title: prod.title })}
                         title="حذف هذا المنتج من المتجر"
                         className="px-2.5 py-1 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50 rounded-lg transition flex items-center gap-1 text-[11px] font-bold cursor-pointer"

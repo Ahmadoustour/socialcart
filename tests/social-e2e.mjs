@@ -104,6 +104,18 @@ async function registerUser(page, user, trackers) {
 
   await page.getByRole('button', { name: /إنشاء الحساب وبدء التجربة/ }).click();
   await page.locator('[data-testid="nav-tab-profile"], [data-testid="nav-tab-purchases"]').first().waitFor({ timeout: 10000 });
+
+  const registeredUid = await page.evaluate(() => {
+    try {
+      return JSON.parse(localStorage.getItem('socialcart_user') || '{}').id || '';
+    } catch {
+      return '';
+    }
+  });
+  if (registeredUid) {
+    trackers.createdUserIds.add(registeredUid);
+    trackers.createdCartUserIds.add(registeredUid);
+  }
 }
 
 async function loginUser(page, user) {
@@ -375,6 +387,7 @@ async function runScale10x10x10Suite(browser, trackers, errors, runId) {
   }));
 
   const postIds = [];
+  const postMetaList = [];
 
   // Step 1: 10 accounts each register and publish 10 posts
   for (let a = 0; a < ACCOUNTS_COUNT; a++) {
@@ -385,12 +398,22 @@ async function runScale10x10x10Suite(browser, trackers, errors, runId) {
       await page.goto(BASE_URL, { waitUntil: 'networkidle' });
       await registerUser(page, accounts[a], trackers);
       for (let p = 0; p < POSTS_PER_ACCOUNT; p++) {
+        const title = `منشور_مقياس_${runId}_u${a + 1}_p${p + 1}`;
         const pid = await createPost(page, {
-          title: `منشور_مقياس_${runId}_u${a + 1}_p${p + 1}`,
+          title,
           description: `تفاصيل منشور رقم ${p + 1} للحساب رقم ${a + 1}.`,
           tags: `مقياس_${a + 1}`
         }, trackers);
         postIds.push(pid);
+        const meta = {
+          id: pid,
+          title,
+          authorDisplayName: accounts[a].displayName,
+          expectedLikes: 10,
+          expectedComments: 10
+        };
+        postMetaList.push(meta);
+        trackers.activePosts.set(pid, meta);
       }
       // Let final saveRemotePost settle
       await page.waitForTimeout(500);
@@ -442,7 +465,44 @@ async function runScale10x10x10Suite(browser, trackers, errors, runId) {
     console.log(`[Suite B] Account ${a + 1}/10 completed 100 likes + 100 comments`);
   }
 
-  // Step 3: Fresh verifier account checks all 100 posts have 10 likes and 10 comments, and zero flicker over 8.5s
+  // Step 3: Fresh verifier account checks ALL 100 posts (10 likes + 10 comments + rendered comment DOM) across ALL 6 reloads + clean context
+  const assertAll100PostsInDOM = async (targetPage, stageLabel) => {
+    await targetPage.locator(`[data-post-id="${postIds[0]}"]`).waitFor({ timeout: 10000 });
+    const result = await targetPage.evaluate((expected) => {
+      const failures = [];
+      for (const item of expected) {
+        const article = document.querySelector(`[data-post-id="${item.id}"]`);
+        if (!article) {
+          failures.push(`Missing post ${item.id} (${item.title})`);
+          continue;
+        }
+        const txt = article.textContent || '';
+        if (!txt.includes(item.title)) {
+          failures.push(`Post ${item.id} missing title ${item.title}`);
+        }
+        if (!txt.includes(item.authorDisplayName)) {
+          failures.push(`Post ${item.id} missing author ${item.authorDisplayName}`);
+        }
+        const likesEl = article.querySelector(`[data-testid="likes-count-${item.id}"]`);
+        const commentsEl = article.querySelector(`[data-testid="comments-count-${item.id}"]`);
+        const likesNum = likesEl ? parseInt((likesEl.textContent || '').replace(/\D/g, ''), 10) : -1;
+        const commentsNum = commentsEl ? parseInt((commentsEl.textContent || '').replace(/\D/g, ''), 10) : -1;
+        if (likesNum !== item.expectedLikes) {
+          failures.push(`Post ${item.id} likes expected ${item.expectedLikes}, got ${likesNum}`);
+        }
+        if (commentsNum !== item.expectedComments) {
+          failures.push(`Post ${item.id} comments count expected ${item.expectedComments}, got ${commentsNum}`);
+        }
+        const renderedCommentNodes = article.querySelectorAll('div.space-y-2 > div.group');
+        if (renderedCommentNodes.length !== item.expectedComments) {
+          failures.push(`Post ${item.id} rendered comment nodes expected ${item.expectedComments}, got ${renderedCommentNodes.length}`);
+        }
+      }
+      return failures;
+    }, postMetaList);
+    assert(result.length === 0, `[${stageLabel}] DOM verification failures:\n${result.slice(0, 10).join('\n')}`);
+  };
+
   const verifierUser = {
     displayName: `المدقق_العام_${runId}`,
     username: `e2e_verifier_${runId}`,
@@ -456,22 +516,17 @@ async function runScale10x10x10Suite(browser, trackers, errors, runId) {
     await pageV.goto(BASE_URL, { waitUntil: 'networkidle' });
     await registerUser(pageV, verifierUser, trackers);
 
-    for (const pid of postIds) {
-      const counts = await getPostCountsFromDOM(pageV, pid);
-      assert(counts.likes === 10, `Post ${pid} expected 10 likes in DOM, got ${counts.likes}`);
-      assert(counts.comments === 10, `Post ${pid} expected 10 comments in DOM, got ${counts.comments}`);
-    }
+    await assertAll100PostsInDOM(pageV, 'SuiteB-Initial');
 
-    // Anti-flicker check across 6 reloads over 15 seconds on sampled posts (and all 100 on final reload)
-    const sampleIds = [postIds[0], postIds[Math.floor(postIds.length / 2)], postIds[postIds.length - 1]];
+    // Anti-flicker check across ALL 6 reloads / 15s inspecting ALL 100 posts on EVERY reload
     await verifyAcrossSixReloads(pageV, async (reloadIdx) => {
-      const checkIds = reloadIdx === 6 ? postIds : sampleIds;
-      await pageV.locator(`[data-post-id="${checkIds[0]}"]`).waitFor({ timeout: 10000 });
-      for (const pid of checkIds) {
-        const counts = await getPostCountsFromDOM(pageV, pid);
-        assert(counts.likes === 10 && counts.comments === 10, `Flicker on reload #${reloadIdx} for ${pid}: ${JSON.stringify(counts)}`);
-      }
+      await assertAll100PostsInDOM(pageV, `SuiteB-Reload#${reloadIdx}`);
     }, 'SuiteB-Verifier');
+
+    // Also verify ALL 100 posts + 1000 likes + 1000 comments in a brand-new clean BrowserContext (0 localStorage)
+    await verifyInCleanContext(browser, verifierUser, async (cleanPage) => {
+      await assertAll100PostsInDOM(cleanPage, 'SuiteB-CleanContext');
+    }, errors, 'SuiteB-CleanVerifier');
 
     // Verify server JSON counts match 100%
     const srvPosts = await (await fetch(`${BASE_URL}/api/posts`)).json();
@@ -481,7 +536,7 @@ async function runScale10x10x10Suite(browser, trackers, errors, runId) {
       assert(sp.likesCount === 10, `Server likesCount mismatch for ${pid}: ${sp.likesCount}`);
       assert((sp.comments || []).length === 10, `Server comments mismatch for ${pid}: ${(sp.comments || []).length}`);
     }
-    console.log('Suite B passed: 100 posts, 1000 likes, 1000 comments verified with 0 flicker!');
+    console.log('Suite B passed: 100 posts, 1000 likes, 1000 comments verified across all 6 reloads & clean context with 0 flicker!');
   } finally {
     await ctxV.close();
   }
@@ -526,6 +581,13 @@ async function runMessagesE2ESuite(browser, trackers, errors, runId) {
       description: 'منشور للتأكد من أن المراسلة الاجتماعية لا تختلط بمراسلات المتجر.',
       tags: 'تواصل'
     }, trackers);
+    trackers.activePosts.set(postId, {
+      id: postId,
+      title: postTitle,
+      authorDisplayName: sellerUser.displayName,
+      expectedLikes: 0,
+      expectedComments: 0
+    });
 
     const prodId = await createProduct(pageSeller, {
       title: productTitle,
@@ -534,6 +596,13 @@ async function runMessagesE2ESuite(browser, trackers, errors, runId) {
       category: 'برمجة وتطوير',
       fileUrl: `https://files.socialcart.org/assets/msg_item_${runId}.zip`
     }, trackers);
+    trackers.activeProducts.set(prodId, {
+      id: prodId,
+      title: productTitle,
+      price: 35,
+      expectedSales: 0,
+      expectedReviewsCount: 0
+    });
     await pageSeller.waitForTimeout(500);
 
     // Return seller to Social Feed home so unread badges for both sections are observable cleanly
@@ -738,6 +807,13 @@ async function runMarketplaceAndCartE2ESuite(browser, trackers, errors, runId) {
       category: 'تصاميم وجرافيك',
       fileUrl: `https://files.socialcart.org/assets/template_${runId}.zip`
     }, trackers);
+    trackers.activeProducts.set(prod1Id, {
+      id: prod1Id,
+      title: prod1Title,
+      price: 25,
+      expectedSales: 0,
+      expectedReviewsCount: 0
+    });
 
     // Wait past 1500ms submit guard before creating second product
     await pageSeller.waitForTimeout(1600);
@@ -749,6 +825,13 @@ async function runMarketplaceAndCartE2ESuite(browser, trackers, errors, runId) {
       category: 'برمجة وتطوير',
       fileUrl: `https://files.socialcart.org/assets/devpack_${runId}.zip`
     }, trackers);
+    trackers.activeProducts.set(prod2Id, {
+      id: prod2Id,
+      title: prod2Title,
+      price: 40,
+      expectedSales: 0,
+      expectedReviewsCount: 0
+    });
     await pageSeller.waitForTimeout(600);
 
     // Verify no duplicate products on server
@@ -877,6 +960,7 @@ async function runMarketplaceAndCartE2ESuite(browser, trackers, errors, runId) {
     const afterDeleteProds = await (await fetch(`${BASE_URL}/api/products`)).json();
     assert(!afterDeleteProds.some(p => p.id === prod2Id), 'Deleted prod2 still present in /api/products');
     trackers.createdProductIds.delete(prod2Id);
+    trackers.activeProducts.delete(prod2Id);
 
     console.log('Suite D passed: Marketplace, self-purchase guard, cart merge/math, 6 reloads / 15s, clean context & deletion verified!');
   } finally {
@@ -922,6 +1006,13 @@ async function runCheckoutPurchasesReviewsSuite(browser, trackers, errors, runId
       category: 'قوالب وأدوات',
       fileUrl: `https://files.socialcart.org/assets/checkout_bundle_${runId}.zip`
     }, trackers);
+    trackers.activeProducts.set(prodId, {
+      id: prodId,
+      title: prodTitle,
+      price: 30,
+      expectedSales: 3,
+      expectedReviewsCount: 0
+    });
     await pageSeller.waitForTimeout(500);
 
     // 2. Buyer registers + intercepts /api/payment/verify-and-charge for deterministic decline & success testing
@@ -1107,7 +1198,7 @@ async function runCheckoutPurchasesReviewsSuite(browser, trackers, errors, runId
       assert(await cleanBuyer.locator(`[data-testid="order-rate-${orderId}"]`).isDisabled(), 'CleanContext hasRatedSeller not persisted');
     }, errors, 'SuiteE-CleanBuyer');
 
-    // 8. Delete review & test Escrow Refund persistence across reload & server
+    // 8. Delete review & test Escrow Refund persistence across 6 reloads / 15s & server
     await pageBuyer.locator('[data-testid="nav-section-market"]').first().click();
     await pageBuyer.locator(`[data-testid="product-reviews-btn-${prodId}"]`).click();
     await pageBuyer.locator('[data-testid^="delete-review-"]').first().click();
@@ -1115,17 +1206,11 @@ async function runCheckoutPurchasesReviewsSuite(browser, trackers, errors, runId
     await pageBuyer.locator('[data-testid="reviews-modal-close"]').click();
     await pageBuyer.waitForTimeout(600);
 
-    await pageBuyer.reload({ waitUntil: 'networkidle' });
-    await pageBuyer.locator('[data-testid="nav-section-market"]').first().click();
-    await pageBuyer.locator(`[data-testid="product-reviews-btn-${prodId}"]`).click();
-    await pageBuyer.locator('[data-testid="reviews-empty"]').waitFor({ timeout: 5000 });
-    await pageBuyer.locator('[data-testid="reviews-modal-close"]').click();
-
     const srvProdsAfterDelRev = await (await fetch(`${BASE_URL}/api/products`)).json();
     const srvProd = srvProdsAfterDelRev.find(p => p.id === prodId);
     assert(srvProd && (!srvProd.reviews || srvProd.reviews.length === 0), 'Deleted review still persisted on server!');
 
-    // Refund request on PurchasesView -> status changes to refunded & persists across reload and /api/orders
+    // Refund request on PurchasesView -> status changes to refunded & persists across 6 reloads / 15s and /api/orders
     await pageBuyer.locator('[data-testid="nav-tab-purchases"]').click();
     await pageBuyer.locator(`[data-testid="order-refund-${orderId}"]`).click();
     await pageBuyer.locator('textarea[placeholder*="اذكر ما حدث بالتفصيل"]').fill(`طلب استرجاع تجريبي ${runId}`);
@@ -1133,10 +1218,18 @@ async function runCheckoutPurchasesReviewsSuite(browser, trackers, errors, runId
     await pageBuyer.locator(`[data-testid="order-status-${orderId}"]:has-text("تم استرجاع الأموال")`).waitFor({ timeout: 8000 });
     await pageBuyer.waitForTimeout(600);
 
-    await pageBuyer.reload({ waitUntil: 'networkidle' });
-    await pageBuyer.locator('[data-testid="nav-section-market"]').first().click();
-    await pageBuyer.locator('[data-testid="nav-tab-purchases"]').click();
-    await pageBuyer.locator(`[data-testid="order-status-${orderId}"]:has-text("تم استرجاع الأموال")`).waitFor({ timeout: 8000 });
+    await verifyAcrossSixReloads(pageBuyer, async (reloadIdx) => {
+      await pageBuyer.locator('[data-testid="nav-section-market"]').first().click();
+      await pageBuyer.locator(`[data-testid="product-reviews-btn-${prodId}"]`).click();
+      await pageBuyer.locator('[data-testid="reviews-empty"]').waitFor({ timeout: 5000 });
+      await pageBuyer.locator('[data-testid="reviews-modal-close"]').click();
+
+      await pageBuyer.locator('[data-testid="nav-tab-purchases"]').click();
+      await pageBuyer.locator(`[data-testid="order-status-${orderId}"]:has-text("تم استرجاع الأموال")`).waitFor({ timeout: 8000 });
+      assert(await pageBuyer.locator(`[data-testid="order-rate-${orderId}"]`).isDisabled(), `[Reload #${reloadIdx}] hasRatedSeller reverted after refund!`);
+
+      await pageBuyer.locator('[data-testid="nav-section-social"]').first().click();
+    }, 'SuiteE-DeleteReviewAndRefund6Reloads');
 
     const finalSrvOrders = await (await fetch(`${BASE_URL}/api/orders?userId=${encodeURIComponent(buyerUserId)}`)).json();
     const finalOrder = finalSrvOrders.find(o => o.id === orderId);
@@ -1149,31 +1242,262 @@ async function runCheckoutPurchasesReviewsSuite(browser, trackers, errors, runId
   }
 }
 
-async function cleanupTestData(trackers) {
-  console.log(`[Cleanup] Removing ${trackers.createdPostIds.size} posts, ${trackers.createdProductIds.size} products, ${trackers.createdOrderIds.size} orders, ${trackers.createdConvIds.size} conversations, ${trackers.createdCartUserIds.size} carts, ${trackers.createdUsernames.size} accounts...`);
-  for (const postId of trackers.createdPostIds) {
+async function runGlobalInspectorSuite(browser, trackers, errors, runId) {
+  console.log('=== Suite F: Global Inspector Account Auditing ALL Active Posts, Comments, Likes, Products & Reviews Across 6 Reloads / 15s ===');
+  let postsToVerify = Array.from(trackers.activePosts.values());
+  let productsToVerify = Array.from(trackers.activeProducts.values());
+
+  // Fallback when Suite F is invoked standalone via E2E_SUITES=F
+  if (postsToVerify.length === 0 && productsToVerify.length === 0) {
+    const seedUser = {
+      displayName: `مجهز_التفقد_${runId}`,
+      username: `e2e_seed_insp_${runId}`,
+      email: `e2e_seed_insp_${runId}@example.com`,
+      password: 'StrongPassword#123'
+    };
+    const ctxSeed = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const pageSeed = await ctxSeed.newPage();
+    attachErrorListeners(pageSeed, 'Inspector-Seed', errors);
     try {
-      await fetch(`${BASE_URL}/api/posts/${encodeURIComponent(postId)}`, { method: 'DELETE' });
-    } catch {
-      // ignore
-    }
-  }
-  for (const prodId of trackers.createdProductIds) {
-    try {
-      await fetch(`${BASE_URL}/api/products/${encodeURIComponent(prodId)}`, { method: 'DELETE' });
-    } catch {
-      // ignore
-    }
-  }
-  for (const convId of trackers.createdConvIds) {
-    try {
-      await fetch(`${BASE_URL}/api/conversations/${encodeURIComponent(convId)}`, { method: 'DELETE' });
-    } catch {
-      // ignore
+      await pageSeed.goto(BASE_URL, { waitUntil: 'networkidle' });
+      await registerUser(pageSeed, seedUser, trackers);
+      const pid = await createPost(pageSeed, {
+        title: `منشور_فحص_شامل_${runId}`,
+        description: 'منشور للتأكد من أن حساب المدقق يرى جميع المحتويات بدون تذبذب.',
+        tags: 'تدقيق'
+      }, trackers);
+      const prodId = await createProduct(pageSeed, {
+        title: `منتج_فحص_شامل_${runId}`,
+        description: 'منتج للتأكد من أن حساب المدقق يرى المنتجات بدون تذبذب.',
+        price: 19,
+        category: 'قوالب وأدوات',
+        fileUrl: `https://files.socialcart.org/assets/inspector_${runId}.zip`
+      }, trackers);
+      postsToVerify = [{ id: pid, title: `منشور_فحص_شامل_${runId}`, authorDisplayName: seedUser.displayName, expectedLikes: 0, expectedComments: 0 }];
+      productsToVerify = [{ id: prodId, title: `منتج_فحص_شامل_${runId}`, price: 19, expectedSales: 0, expectedReviewsCount: 0 }];
+      await pageSeed.waitForTimeout(500);
+    } finally {
+      await ctxSeed.close();
     }
   }
 
-  // Fallback surgical cleanup across all 6 data/*.json files
+  const inspectorUser = {
+    displayName: `الحساب_المتفقد_${runId}`,
+    username: `e2e_inspector_${runId}`,
+    email: `e2e_inspector_${runId}@example.com`,
+    password: 'StrongPassword#123'
+  };
+
+  // Fresh BrowserContext (zero localStorage) so 100% of data comes from server
+  const ctxInsp = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const pageInsp = await ctxInsp.newPage();
+  attachErrorListeners(pageInsp, 'Global-Inspector', errors);
+
+  const inspectEverythingInDOM = async (stageLabel) => {
+    // 1. Inspect ALL posts, authors, likes counts, comments counts, and rendered comment nodes in Social Feed
+    if (postsToVerify.length > 0) {
+      await pageInsp.locator('[data-testid="nav-section-social"]').first().click();
+      await pageInsp.locator(`[data-post-id="${postsToVerify[0].id}"]`).waitFor({ timeout: 10000 });
+      const postFailures = await pageInsp.evaluate((expectedPosts) => {
+        const issues = [];
+        for (const item of expectedPosts) {
+          const article = document.querySelector(`[data-post-id="${item.id}"]`);
+          if (!article) {
+            issues.push(`Missing post ${item.id} (${item.title})`);
+            continue;
+          }
+          const txt = article.textContent || '';
+          if (!txt.includes(item.title)) {
+            issues.push(`Post ${item.id} missing title ${item.title}`);
+          }
+          if (!txt.includes(item.authorDisplayName)) {
+            issues.push(`Post ${item.id} missing author ${item.authorDisplayName}`);
+          }
+          const likesEl = article.querySelector(`[data-testid="likes-count-${item.id}"]`);
+          const commentsEl = article.querySelector(`[data-testid="comments-count-${item.id}"]`);
+          const likesNum = likesEl ? parseInt((likesEl.textContent || '').replace(/\D/g, ''), 10) : -1;
+          const commentsNum = commentsEl ? parseInt((commentsEl.textContent || '').replace(/\D/g, ''), 10) : -1;
+          if (likesNum !== item.expectedLikes) {
+            issues.push(`Post ${item.id} likes expected ${item.expectedLikes}, got ${likesNum}`);
+          }
+          if (commentsNum !== item.expectedComments) {
+            issues.push(`Post ${item.id} comments count expected ${item.expectedComments}, got ${commentsNum}`);
+          }
+          const commentNodes = article.querySelectorAll('div.space-y-2 > div.group');
+          if (commentNodes.length !== item.expectedComments) {
+            issues.push(`Post ${item.id} rendered comments expected ${item.expectedComments}, got ${commentNodes.length}`);
+          }
+        }
+        return issues;
+      }, postsToVerify);
+      assert(postFailures.length === 0, `[${stageLabel}] Global Inspector post failures:\n${postFailures.slice(0, 10).join('\n')}`);
+    }
+
+    // 2. Inspect ALL active Marketplace products, prices, sales counts, and reviews in DOM
+    if (productsToVerify.length > 0) {
+      await pageInsp.locator('[data-testid="nav-section-market"]').first().click();
+      await pageInsp.locator(`[data-testid="product-card-${productsToVerify[0].id}"]`).waitFor({ timeout: 10000 });
+      const prodFailures = await pageInsp.evaluate((expectedProds) => {
+        const issues = [];
+        for (const item of expectedProds) {
+          const card = document.querySelector(`[data-testid="product-card-${item.id}"]`);
+          if (!card) {
+            issues.push(`Missing product ${item.id} (${item.title})`);
+            continue;
+          }
+          const txt = card.textContent || '';
+          if (!txt.includes(item.title)) {
+            issues.push(`Product ${item.id} missing title ${item.title}`);
+          }
+          const priceEl = card.querySelector(`[data-testid="product-price-${item.id}"]`);
+          const priceTxt = priceEl ? (priceEl.textContent || '') : '';
+          if (!priceTxt.includes(`$${item.price}`)) {
+            issues.push(`Product ${item.id} price expected $${item.price}, got ${priceTxt}`);
+          }
+          const salesEl = card.querySelector(`[data-testid="product-sales-${item.id}"]`);
+          const salesNum = salesEl ? parseInt((salesEl.textContent || '').replace(/\D/g, ''), 10) : -1;
+          if (salesNum !== item.expectedSales) {
+            issues.push(`Product ${item.id} sales expected ${item.expectedSales}, got ${salesNum}`);
+          }
+        }
+        return issues;
+      }, productsToVerify);
+      assert(prodFailures.length === 0, `[${stageLabel}] Global Inspector product failures:\n${prodFailures.join('\n')}`);
+    }
+
+    // Return to Social Feed before next reload baseline
+    await pageInsp.locator('[data-testid="nav-section-social"]').first().click();
+  };
+
+  try {
+    await pageInsp.goto(BASE_URL, { waitUntil: 'networkidle' });
+    const hasPriorStorage = await pageInsp.evaluate(() => Boolean(localStorage.getItem('socialcart_user')));
+    assert(!hasPriorStorage, '[SuiteF] Expected completely clean BrowserContext');
+    await registerUser(pageInsp, inspectorUser, trackers);
+
+    await inspectEverythingInDOM('SuiteF-Initial');
+
+    await verifyAcrossSixReloads(pageInsp, async (reloadIdx) => {
+      await inspectEverythingInDOM(`SuiteF-Reload#${reloadIdx}`);
+    }, 'SuiteF-GlobalInspector6Reloads');
+
+    // Final server parity verification against /api/posts and /api/products
+    const [srvPosts, srvProds] = await Promise.all([
+      (await fetch(`${BASE_URL}/api/posts`)).json(),
+      (await fetch(`${BASE_URL}/api/products`)).json()
+    ]);
+
+    for (const p of postsToVerify) {
+      const sp = srvPosts.find(x => x.id === p.id);
+      assert(sp, `[SuiteF-Server] Missing post ${p.id}`);
+      assert(sp.likesCount === p.expectedLikes, `[SuiteF-Server] Post ${p.id} likes mismatch`);
+      assert((sp.comments || []).length === p.expectedComments, `[SuiteF-Server] Post ${p.id} comments mismatch`);
+    }
+    for (const pr of productsToVerify) {
+      const spr = srvProds.find(x => x.id === pr.id);
+      assert(spr, `[SuiteF-Server] Missing product ${pr.id}`);
+      assert(Number(spr.salesCount || 0) === pr.expectedSales, `[SuiteF-Server] Product ${pr.id} sales mismatch`);
+      assert((spr.reviews || []).length === pr.expectedReviewsCount, `[SuiteF-Server] Product ${pr.id} reviews mismatch`);
+    }
+
+    console.log(`Suite F passed: Inspector account verified ALL ${postsToVerify.length} posts & ALL ${productsToVerify.length} products in clean BrowserContext across 6 reloads / 15s with 0 flicker!`);
+  } finally {
+    await ctxInsp.close();
+  }
+}
+
+async function cleanupTestData(trackers) {
+  console.log(`[Cleanup] Removing ${trackers.createdPostIds.size} posts, ${trackers.createdProductIds.size} products, ${trackers.createdOrderIds.size} orders, ${trackers.createdConvIds.size} conversations, ${trackers.createdUserIds.size} accounts/carts...`);
+
+  const isE2ETestUsername = (uname) => /^e2e_/.test(String(uname || '').toLowerCase().trim());
+
+  // 1. Delete via server APIs FIRST so in-memory caches (postsMemoryCache) are also flushed!
+  try {
+    const srvPosts = await (await fetch(`${BASE_URL}/api/posts`)).json();
+    const postIdsToDelete = new Set(trackers.createdPostIds);
+    for (const p of (Array.isArray(srvPosts) ? srvPosts : [])) {
+      const au = (p?.author?.username || '').toLowerCase().trim();
+      if (trackers.createdUsernames.has(au) || isE2ETestUsername(au)) {
+        postIdsToDelete.add(p.id);
+      }
+    }
+    for (const postId of postIdsToDelete) {
+      await fetch(`${BASE_URL}/api/posts/${encodeURIComponent(postId)}`, { method: 'DELETE' }).catch(() => {});
+    }
+  } catch {
+    for (const postId of trackers.createdPostIds) {
+      await fetch(`${BASE_URL}/api/posts/${encodeURIComponent(postId)}`, { method: 'DELETE' }).catch(() => {});
+    }
+  }
+
+  try {
+    const srvProds = await (await fetch(`${BASE_URL}/api/products`)).json();
+    const prodIdsToDelete = new Set(trackers.createdProductIds);
+    for (const p of (Array.isArray(srvProds) ? srvProds : [])) {
+      const su = (p?.seller?.username || '').toLowerCase().trim();
+      if (trackers.createdUsernames.has(su) || isE2ETestUsername(su)) {
+        prodIdsToDelete.add(p.id);
+      }
+    }
+    for (const prodId of prodIdsToDelete) {
+      await fetch(`${BASE_URL}/api/products/${encodeURIComponent(prodId)}`, { method: 'DELETE' }).catch(() => {});
+    }
+  } catch {
+    for (const prodId of trackers.createdProductIds) {
+      await fetch(`${BASE_URL}/api/products/${encodeURIComponent(prodId)}`, { method: 'DELETE' }).catch(() => {});
+    }
+  }
+
+  try {
+    const srvConvs = await (await fetch(`${BASE_URL}/api/conversations`)).json();
+    const convIdsToDelete = new Set(trackers.createdConvIds);
+    for (const c of (Array.isArray(srvConvs) ? srvConvs : [])) {
+      const cu = (c?.creatorUsername || '').toLowerCase().trim();
+      const pu = (c?.participantUsername || '').toLowerCase().trim();
+      const parts = Array.isArray(c?.participants) ? c.participants.map(x => String(x || '').toLowerCase().trim()) : [];
+      if (
+        trackers.createdUsernames.has(cu) ||
+        trackers.createdUsernames.has(pu) ||
+        parts.some(x => trackers.createdUsernames.has(x) || isE2ETestUsername(x)) ||
+        isE2ETestUsername(cu) ||
+        isE2ETestUsername(pu)
+      ) {
+        convIdsToDelete.add(c.id);
+      }
+    }
+    for (const convId of convIdsToDelete) {
+      await fetch(`${BASE_URL}/api/conversations/${encodeURIComponent(convId)}`, { method: 'DELETE' }).catch(() => {});
+    }
+  } catch {
+    for (const convId of trackers.createdConvIds) {
+      await fetch(`${BASE_URL}/api/conversations/${encodeURIComponent(convId)}`, { method: 'DELETE' }).catch(() => {});
+    }
+  }
+
+  // 2. Collect user IDs of any deleted test users from users.json BEFORE removing them so carts.json is cleaned too
+  const remainingRealUserIds = new Set();
+  try {
+    if (fs.existsSync(USERS_FILE)) {
+      const users = JSON.parse(fs.readFileSync(USERS_FILE, 'utf8'));
+      if (Array.isArray(users)) {
+        for (const u of users) {
+          if (!u) continue;
+          const uname = (u.username || '').toLowerCase().trim();
+          const email = (u.email || '').toLowerCase().trim();
+          const isTestUser = trackers.createdUsernames.has(uname) || trackers.createdEmails.has(email) || isE2ETestUsername(uname) || trackers.createdUserIds.has(u.id);
+          if (isTestUser && u.id) {
+            trackers.createdCartUserIds.add(String(u.id).toLowerCase().trim());
+          } else if (u.id) {
+            remainingRealUserIds.add(String(u.id).toLowerCase().trim());
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[Cleanup] pre-scan users.json warning:', err.message);
+  }
+
+  // 3. Surgical cleanup across all 6 data/*.json files
   const cleanJsonArrayFile = (filePath, keepPredicate, label) => {
     try {
       if (!fs.existsSync(filePath)) return;
@@ -1191,13 +1515,13 @@ async function cleanupTestData(trackers) {
   cleanJsonArrayFile(POSTS_FILE, p => {
     if (!p) return true;
     const au = (p.author?.username || '').toLowerCase().trim();
-    return !trackers.createdPostIds.has(p.id) && !trackers.createdUsernames.has(au);
+    return !trackers.createdPostIds.has(p.id) && !trackers.createdUsernames.has(au) && !isE2ETestUsername(au);
   }, 'posts.json');
 
   cleanJsonArrayFile(PRODUCTS_FILE, p => {
     if (!p) return true;
     const su = (p.seller?.username || '').toLowerCase().trim();
-    return !trackers.createdProductIds.has(p.id) && !trackers.createdUsernames.has(su);
+    return !trackers.createdProductIds.has(p.id) && !trackers.createdUsernames.has(su) && !isE2ETestUsername(su);
   }, 'products.json');
 
   cleanJsonArrayFile(ORDERS_FILE, o => {
@@ -1205,7 +1529,7 @@ async function cleanupTestData(trackers) {
     const bu = (o.buyerUsername || '').toLowerCase().trim();
     const su = (o.sellerUsername || '').toLowerCase().trim();
     const be = (o.buyerEmail || '').toLowerCase().trim();
-    return !trackers.createdOrderIds.has(o.id) && !trackers.createdUsernames.has(bu) && !trackers.createdUsernames.has(su) && !trackers.createdEmails.has(be);
+    return !trackers.createdOrderIds.has(o.id) && !trackers.createdUsernames.has(bu) && !trackers.createdUsernames.has(su) && !trackers.createdEmails.has(be) && !isE2ETestUsername(bu) && !isE2ETestUsername(su);
   }, 'orders.json');
 
   cleanJsonArrayFile(CONVERSATIONS_FILE, c => {
@@ -1213,7 +1537,7 @@ async function cleanupTestData(trackers) {
     const cu = (c.creatorUsername || '').toLowerCase().trim();
     const pu = (c.participantUsername || '').toLowerCase().trim();
     const parts = Array.isArray(c.participants) ? c.participants.map(x => String(x || '').toLowerCase().trim()) : [];
-    const touchesTestUser = trackers.createdUsernames.has(cu) || trackers.createdUsernames.has(pu) || parts.some(x => trackers.createdUsernames.has(x));
+    const touchesTestUser = trackers.createdUsernames.has(cu) || trackers.createdUsernames.has(pu) || isE2ETestUsername(cu) || isE2ETestUsername(pu) || parts.some(x => trackers.createdUsernames.has(x) || isE2ETestUsername(x));
     return !trackers.createdConvIds.has(c.id) && !touchesTestUser;
   }, 'conversations.json');
 
@@ -1221,7 +1545,7 @@ async function cleanupTestData(trackers) {
     if (!u) return true;
     const uname = (u.username || '').toLowerCase().trim();
     const email = (u.email || '').toLowerCase().trim();
-    return !trackers.createdUsernames.has(uname) && !trackers.createdEmails.has(email);
+    return !trackers.createdUsernames.has(uname) && !trackers.createdEmails.has(email) && !trackers.createdUserIds.has(u.id) && !isE2ETestUsername(uname);
   }, 'users.json');
 
   try {
@@ -1233,6 +1557,14 @@ async function cleanupTestData(trackers) {
           const cleanUid = String(uid || '').trim().toLowerCase();
           if (cleanUid && cleanUid in cartsObj) {
             delete cartsObj[cleanUid];
+            changed = true;
+          }
+        }
+        // Remove orphaned test/empty carts for non-existent users
+        for (const key of Object.keys(cartsObj)) {
+          const cleanKey = String(key || '').trim().toLowerCase();
+          if (!remainingRealUserIds.has(cleanKey)) {
+            delete cartsObj[key];
             changed = true;
           }
         }
@@ -1256,9 +1588,12 @@ async function main() {
     createdProductIds: new Set(),
     createdOrderIds: new Set(),
     createdConvIds: new Set(),
+    createdUserIds: new Set(),
     createdCartUserIds: new Set(),
     createdUsernames: new Set(),
-    createdEmails: new Set()
+    createdEmails: new Set(),
+    activePosts: new Map(),
+    activeProducts: new Map()
   };
 
   let serverProc = null;
@@ -1284,12 +1619,13 @@ async function main() {
   });
 
   try {
-    const only = (process.env.E2E_SUITES || 'A,B,C,D,E').split(',').map(s => s.trim().toUpperCase());
+    const only = (process.env.E2E_SUITES || 'A,B,C,D,E,F').split(',').map(s => s.trim().toUpperCase());
     if (only.includes('A')) await runEdgeCaseSuite(browser, trackers, errors, runId);
     if (only.includes('B')) await runScale10x10x10Suite(browser, trackers, errors, runId);
     if (only.includes('C')) await runMessagesE2ESuite(browser, trackers, errors, runId);
     if (only.includes('D')) await runMarketplaceAndCartE2ESuite(browser, trackers, errors, runId);
     if (only.includes('E')) await runCheckoutPurchasesReviewsSuite(browser, trackers, errors, runId);
+    if (only.includes('F')) await runGlobalInspectorSuite(browser, trackers, errors, runId);
     assert(errors.length === 0, `Browser/API errors captured:\n${errors.join('\n')}`);
     console.log('ALL_E2E_SUITES_PASSED');
   } finally {
