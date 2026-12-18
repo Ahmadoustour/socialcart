@@ -161,6 +161,38 @@ const SUSPICIOUS_DOMAINS = [
 
 const HIGH_RISK_TLDS = ['.top', '.xyz', '.tk', '.ml', '.ga', '.cf', '.gq', '.buzz', '.fit', '.pw'];
 
+function hasDangerousFileExtension(lower: string): string | null {
+  if (!lower || lower.startsWith('data:') || lower.startsWith('blob:')) return null;
+  let pathToCheck = lower;
+  try {
+    if (lower.startsWith('http://') || lower.startsWith('https://')) {
+      const parsed = new URL(lower);
+      pathToCheck = decodeURIComponent(parsed.pathname || '').toLowerCase();
+      const searchClean = decodeURIComponent(parsed.search || '').toLowerCase();
+      for (const ext of DANGEROUS_EXTENSIONS) {
+        const escaped = ext.replace('.', '\\.');
+        if (
+          pathToCheck.endsWith(ext) ||
+          new RegExp(`${escaped}(?:[/?#]|$)`).test(pathToCheck) ||
+          new RegExp(`=[^&]*${escaped}(?:&|$)`).test(searchClean)
+        ) {
+          return ext;
+        }
+      }
+      return null;
+    }
+  } catch {
+    pathToCheck = lower.split('?')[0].split('#')[0];
+  }
+  for (const ext of DANGEROUS_EXTENSIONS) {
+    const escaped = ext.replace('.', '\\.');
+    if (pathToCheck.endsWith(ext) || new RegExp(`${escaped}(?:[/?#]|$)`).test(pathToCheck)) {
+      return ext;
+    }
+  }
+  return null;
+}
+
 export function scanUrlOrFile(url: string): SecurityScanResult {
   const threats: string[] = [];
   const lower = (url || '').toLowerCase().trim();
@@ -186,12 +218,10 @@ export function scanUrlOrFile(url: string): SecurityScanResult {
     threats.push('تم اكتشاف محاولة إدراج كود خبيث أو محاولة تحويل غير شرعية.');
   }
 
-  // 3. Check dangerous executable extensions
-  for (const ext of DANGEROUS_EXTENSIONS) {
-    if (lower.includes(ext)) {
-      threats.push(`تم اكتشاف امتداد ملف تنفيذي خطر (${ext}) قد يحوي برمجيات خبيثة أو برامج فدية.`);
-      break;
-    }
+  // 3. Check dangerous executable extensions in file path/query (not domain)
+  const dangerousExt = hasDangerousFileExtension(lower);
+  if (dangerousExt) {
+    threats.push(`تم اكتشاف امتداد ملف تنفيذي خطر (${dangerousExt}) قد يحوي برمجيات خبيثة أو برامج فدية.`);
   }
 
   // 4. Check for double extension spoofing (e.g. video.mp4.exe, image.png.bat)

@@ -1580,6 +1580,155 @@ async function cleanupTestData(trackers) {
   console.log('[Cleanup] Surgical test cleanup across all 6 data/*.json files completed.');
 }
 
+async function runSecurityAndUniquenessSuite(browser, trackers, errors, runId) {
+  console.log('=== Suite G: Security, Captcha, URL Extensions & Duplicate Email/Username Guard ===');
+
+  // 1. Health & Captcha checks
+  const healthRes = await fetch(`${BASE_URL}/api/health`);
+  assert(healthRes.ok, '[SuiteG] /api/health failed');
+  const healthData = await healthRes.json();
+  assert(healthData.status === 'ok', '[SuiteG] Expected status ok from /api/health');
+
+  const badCaptcha = await fetch(`${BASE_URL}/api/security/verify-captcha`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: 'invalid_captcha_token' })
+  });
+  assert(badCaptcha.status === 400, `[SuiteG] Expected 400 for invalid captcha, got ${badCaptcha.status}`);
+
+  const goodCaptcha = await fetch(`${BASE_URL}/api/security/verify-captcha`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: `hcaptcha_${Date.now()}` })
+  });
+  const goodCaptchaData = await goodCaptcha.json();
+  assert(goodCaptcha.ok && goodCaptchaData.verified === true, '[SuiteG] Valid captcha failed');
+
+  // 2. Security URL scanner: safe .com URLs must pass, dangerous files/protocols must be blocked
+  const safeUrls = [
+    'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde',
+    'https://drive.google.com/file/d/abc123/view?usp=sharing'
+  ];
+  for (const safeUrl of safeUrls) {
+    const scanRes = await fetch(`${BASE_URL}/api/security/scan-url`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: safeUrl })
+    });
+    const scanData = await scanRes.json();
+    assert(scanData.isSafe === true, `[SuiteG] Safe URL falsely blocked (${safeUrl}): ${JSON.stringify(scanData)}`);
+  }
+
+  const dangerousUrls = [
+    'javascript:alert(1)',
+    'https://example.com/setup.exe',
+    'https://example.com/payload.com',
+    'https://example.com/photo.png.exe',
+    'http://192.168.1.55/payload.zip'
+  ];
+  for (const badUrl of dangerousUrls) {
+    const scanRes = await fetch(`${BASE_URL}/api/security/scan-url`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: badUrl })
+    });
+    const scanData = await scanRes.json();
+    assert(scanData.isSafe === false && Array.isArray(scanData.threats) && scanData.threats.length > 0, `[SuiteG] Dangerous URL was not blocked: ${badUrl}`);
+  }
+
+  // 3. XSS Sanitization on POST /api/posts
+  const xssPostId = `e2e_xss_${runId}`;
+  trackers.createdPostIds.add(xssPostId);
+  const xssRes = await fetch(`${BASE_URL}/api/posts`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      id: xssPostId,
+      title: `XSS <script>alert(1)</script> Check ${runId}`,
+      description: 'Safe body',
+      author: { id: `e2e_u_${runId}`, username: `e2e_xss_${runId}`, displayName: 'XSS Test' }
+    })
+  });
+  const xssSaved = await xssRes.json();
+  assert(xssRes.ok && !String(xssSaved.title || '').includes('<script>'), `[SuiteG] XSS script tag was not stripped: ${xssSaved.title}`);
+
+  // 4. Duplicate Gmail & Username Protection (Playwright UI + Server API)
+  const userPrimary = {
+    displayName: `حساب اساسي ${runId}`,
+    username: `e2e_uniq1_${runId}`,
+    email: `e2e_uniq1_${runId}@gmail.com`,
+    password: 'StrongPassword#123'
+  };
+  const userAlt = {
+    displayName: `حساب بديل ${runId}`,
+    username: `e2e_uniq2_${runId}`,
+    email: `e2e_uniq2_${runId}@gmail.com`,
+    password: 'StrongPassword#123'
+  };
+
+  const ctx1 = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const page1 = await ctx1.newPage();
+  attachErrorListeners(page1, 'SuiteG-Primary', errors);
+  try {
+    await page1.goto(BASE_URL, { waitUntil: 'networkidle' });
+    await registerUser(page1, userPrimary, trackers);
+  } finally {
+    await ctx1.close();
+  }
+
+  // Server check-unique & POST /api/users 409 checks
+  const uniqCheck = await (await fetch(
+    `${BASE_URL}/api/auth/check-unique?username=${encodeURIComponent(userPrimary.username.toUpperCase())}&email=${encodeURIComponent(userPrimary.email.toUpperCase())}`
+  )).json();
+  assert(uniqCheck.emailTaken === true && uniqCheck.usernameTaken === true && uniqCheck.available === false, '[SuiteG] /api/auth/check-unique failed to detect case-insensitive duplicates');
+
+  const dupEmailApi = await fetch(`${BASE_URL}/api/users`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: `e2e_dup_e_${runId}`, username: userAlt.username, email: userPrimary.email })
+  });
+  assert(dupEmailApi.status === 409, `[SuiteG] Expected 409 for duplicate email, got ${dupEmailApi.status}`);
+
+  const dupUserApi = await fetch(`${BASE_URL}/api/users`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: `e2e_dup_u_${runId}`, username: userPrimary.username, email: userAlt.email })
+  });
+  assert(dupUserApi.status === 409, `[SuiteG] Expected 409 for duplicate username, got ${dupUserApi.status}`);
+
+  // Playwright clean context trying duplicate Gmail & duplicate Username in Registration UI
+  const ctx2 = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const page2 = await ctx2.newPage();
+  attachErrorListeners(page2, 'SuiteG-DupCheck', errors);
+  try {
+    await page2.goto(BASE_URL, { waitUntil: 'networkidle' });
+    await page2.getByRole('button', { name: /تسجيل الدخول/ }).first().click();
+    await page2.getByRole('button', { name: 'إنشاء حساب' }).first().click();
+
+    await page2.locator('input[placeholder*="عبد الله السعيد"]').fill(userAlt.displayName);
+    await page2.locator('input[placeholder="abdullah_dev"]').fill(userAlt.username);
+    await page2.locator('input[type="email"]').fill(userPrimary.email); // duplicate Gmail
+    const pwInputs = page2.locator('input[placeholder="••••••••"]');
+    await pwInputs.nth(0).fill(userAlt.password);
+    await pwInputs.nth(1).fill(userAlt.password);
+
+    await page2.getByText('أنا لست برنامج روبوت').click();
+    await page2.getByText('تم التحقق بنجاح (أنت بشري)').waitFor({ timeout: 5000 });
+    await page2.getByRole('button', { name: /إنشاء الحساب وبدء التجربة/ }).click();
+    await page2.getByText(/مسجل مسبقاً|لا يمكن تكرار البريد/).first().waitFor({ timeout: 5000 });
+
+    // Now switch email to unique and try duplicate username
+    await page2.locator('input[type="email"]').fill(userAlt.email);
+    await page2.locator('input[placeholder="abdullah_dev"]').fill(userPrimary.username); // duplicate username
+    await page2.getByRole('button', { name: /إنشاء الحساب وبدء التجربة/ }).click();
+    await page2.getByText(/محجوز بالفعل|محجوز ومستخدم/).first().waitFor({ timeout: 5000 });
+  } finally {
+    await ctx2.close();
+  }
+
+  console.log('Suite G passed: Captcha, safe .com URLs, dangerous URL blocks, XSS sanitization & duplicate Gmail/username UI+API guards verified!');
+}
+
 async function main() {
   const runId = `${Date.now().toString().slice(-6)}`;
   const errors = [];
@@ -1619,13 +1768,14 @@ async function main() {
   });
 
   try {
-    const only = (process.env.E2E_SUITES || 'A,B,C,D,E,F').split(',').map(s => s.trim().toUpperCase());
+    const only = (process.env.E2E_SUITES || 'A,B,C,D,E,F,G').split(',').map(s => s.trim().toUpperCase());
     if (only.includes('A')) await runEdgeCaseSuite(browser, trackers, errors, runId);
     if (only.includes('B')) await runScale10x10x10Suite(browser, trackers, errors, runId);
     if (only.includes('C')) await runMessagesE2ESuite(browser, trackers, errors, runId);
     if (only.includes('D')) await runMarketplaceAndCartE2ESuite(browser, trackers, errors, runId);
     if (only.includes('E')) await runCheckoutPurchasesReviewsSuite(browser, trackers, errors, runId);
     if (only.includes('F')) await runGlobalInspectorSuite(browser, trackers, errors, runId);
+    if (only.includes('G')) await runSecurityAndUniquenessSuite(browser, trackers, errors, runId);
     assert(errors.length === 0, `Browser/API errors captured:\n${errors.join('\n')}`);
     console.log('ALL_E2E_SUITES_PASSED');
   } finally {
