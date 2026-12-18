@@ -69,7 +69,6 @@ import {
   SellerReview
 } from './types';
 import { getConversationPartner, getConversationUnreadCount, normalizeUsername } from './utils/conversationUtils';
-import { INITIAL_CONVERSATIONS } from './mockData';
 
 const GUEST_USER: User = {
   id: 'guest',

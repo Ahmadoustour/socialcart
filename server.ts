@@ -361,8 +361,6 @@ function resolveGmailCredentials(): { user: string; pass: string } {
       if (!user) {
         if (cleanKey.includes("GMAIL") && cleanKey.includes("USER")) {
           user = cleanVal;
-        } else if (cleanKey.includes("MAKANDERSON143@GMAIL.COM")) {
-          user = "makanderson143@gmail.com";
         } else if (cleanVal.toLowerCase().includes("@gmail.com")) {
           user = cleanVal;
         }
@@ -374,12 +372,6 @@ function resolveGmailCredentials(): { user: string; pass: string } {
         }
       }
     }
-  }
-
-  // 3. Fallback: If pass is verified present (passwordConfigured: true) but user key is missing/unmatched,
-  // use the verified owner email makanderson143@gmail.com!
-  if (!user && pass) {
-    user = "makanderson143@gmail.com";
   }
 
   // Sanitize
@@ -2082,27 +2074,6 @@ app.use((err: any, req: express.Request, res: express.Response, next: express.Ne
     error: err.message || "Internal server error",
     message: `خطأ أثناء المعالجة: ${err.message || "يرجى التحقق من إعدادات Vercel"}`
   });
-});
-
-// Serve standalone Arabic CV page & portrait asset in both dev and production
-app.get(["/cv", "/cv-ar", "/cv.html"], (req, res) => {
-  const publicCv = path.join(process.cwd(), "public", "cv.html");
-  const distCv = path.join(process.cwd(), "dist", "cv.html");
-  const target = fs.existsSync(publicCv) ? publicCv : distCv;
-  if (fs.existsSync(target)) {
-    return res.sendFile(target);
-  }
-  res.status(404).send("CV page not found");
-});
-
-app.get("/cv-photo.png", (req, res) => {
-  const publicPhoto = path.join(process.cwd(), "public", "cv-photo.png");
-  const distPhoto = path.join(process.cwd(), "dist", "cv-photo.png");
-  const target = fs.existsSync(publicPhoto) ? publicPhoto : distPhoto;
-  if (fs.existsSync(target)) {
-    return res.sendFile(target);
-  }
-  res.status(404).send("CV photo not found");
 });
 
 // Start Server with Vite middleware for dev / static for prod
