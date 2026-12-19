@@ -10,7 +10,8 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test:e2e": "node tests/social-e2e.mjs"
+    "test:e2e": "node tests/social-e2e.mjs",
+    "test:auth-audit": "node tests/auth-audit-e2e.mjs"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.1.14",

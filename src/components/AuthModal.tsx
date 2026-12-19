@@ -18,11 +18,11 @@ import { User } from '../types';
 import { auth, googleProvider } from '../lib/firebase';
 import { saveRemoteUser, isFirebaseReady } from '../services/dataService';
 import { RobotVerification } from './RobotVerification';
+import { normalizeOtpDigits, validatePasswordStrength } from '../utils/authSecurity';
 import { 
   signInWithPopup, 
   signInWithEmailAndPassword, 
   createUserWithEmailAndPassword,
-  sendPasswordResetEmail,
   updateProfile,
   signOut
 } from 'firebase/auth';
@@ -68,6 +68,23 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [isLockedOut, setIsLockedOut] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isRobotVerified, setIsRobotVerified] = useState(false);
+  const [honeypot, setHoneypot] = useState('');
+  const [handshakeToken, setHandshakeToken] = useState<string | null>(null);
+
+  // 2FA login challenge state
+  const [requiresLogin2FA, setRequiresLogin2FA] = useState(false);
+  const [loginTotpCode, setLoginTotpCode] = useState('');
+
+  // Inline Forgot Password OTP state
+  const [isResetMode, setIsResetMode] = useState(false);
+  const [resetStep, setResetStep] = useState<'email' | 'otp'>('email');
+  const [resetEmail, setResetEmail] = useState('');
+  const [resetOtp, setResetOtp] = useState('');
+  const [resetNewPassword, setResetNewPassword] = useState('');
+  const [resetConfirmPassword, setResetConfirmPassword] = useState('');
+  const [resetTotpCode, setResetTotpCode] = useState('');
+  const [resetRequires2FA, setResetRequires2FA] = useState(false);
+  const [resetDevCode, setResetDevCode] = useState<string | null>(null);
 
   useEffect(() => {
     if (isOpen) {
@@ -83,8 +100,41 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setSuccessMsg(null);
       setIsSubmitting(false);
       setIsRobotVerified(false);
+      setHoneypot('');
+      setRequiresLogin2FA(false);
+      setLoginTotpCode('');
+      setIsResetMode(false);
+      setResetStep('email');
+      setResetEmail('');
+      setResetOtp('');
+      setResetNewPassword('');
+      setResetConfirmPassword('');
+      setResetTotpCode('');
+      setResetRequires2FA(false);
+      setResetDevCode(null);
     }
   }, [isOpen, initialMode]);
+
+  useEffect(() => {
+    if (!isOpen || mode !== 'register') return;
+    let cancelled = false;
+    fetch('/api/auth/handshake', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include'
+    })
+      .then(async (res) => {
+        if (!res.ok) return;
+        const data = await res.json().catch(() => ({}));
+        if (!cancelled && typeof data?.handshakeToken === 'string') {
+          setHandshakeToken(data.handshakeToken);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, mode]);
 
   if (!isOpen) return null;
 
@@ -92,6 +142,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     e.preventDefault();
     setErrorMsg(null);
     setSuccessMsg(null);
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setErrorMsg('لا يوجد اتصال بالإنترنت حالياً. يرجى الاتصال بالشبكة للمتابعة.');
+      return;
+    }
 
     if (isLockedOut) {
       setErrorMsg('⚠️ تم تجميد تسجيل الدخول مؤقتاً لحماية الحساب من محاولات التخمين المتكررة. يرجى المحاولة لاحقاً.');
@@ -112,114 +167,143 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setErrorMsg('يرجى إدخال كلمة المرور.');
       return;
     }
+    if (requiresLogin2FA && !loginTotpCode.trim()) {
+      setErrorMsg('يرجى إدخال رمز التحقق الثنائي (6 أرقام) أو رمز الاسترداد الاحتياطي.');
+      return;
+    }
 
     setIsSubmitting(true);
 
-    // If identifier is not an email format, check local registered users first
-    const isEmail = identifier.includes('@');
-    let emailToAuth = identifier;
+    const stripClientPassword = (u: User): User => {
+      const { password: _pw, ...safe } = u;
+      return safe;
+    };
 
-    if (!isEmail) {
-      const savedUsersStr = localStorage.getItem('socialcart_registered_users');
-      const savedUsers: User[] = savedUsersStr ? JSON.parse(savedUsersStr) : [];
-      const userMatch = savedUsers.find(u => u.username.toLowerCase() === identifier.toLowerCase());
-      if (userMatch && userMatch.email) {
-        emailToAuth = userMatch.email;
-      }
-    }
+    const cacheSafeUserLocally = (safeUser: User) => {
+      try {
+        const savedUsersStr = localStorage.getItem('socialcart_registered_users');
+        const savedUsers: User[] = savedUsersStr ? JSON.parse(savedUsersStr) : [];
+        const matchIdx = savedUsers.findIndex(
+          u => u.id === safeUser.id || (u.email && safeUser.email && u.email.toLowerCase() === safeUser.email.toLowerCase())
+        );
+        if (matchIdx >= 0) {
+          savedUsers[matchIdx] = stripClientPassword({ ...savedUsers[matchIdx], ...safeUser });
+        } else {
+          savedUsers.push(stripClientPassword(safeUser));
+        }
+        localStorage.setItem('socialcart_registered_users', JSON.stringify(savedUsers));
+      } catch {}
+    };
 
     try {
-      if (!isFirebaseReady()) {
-        throw { code: 'auth/firebase-not-configured' };
-      }
-
-      // 1. Attempt real Firebase Authentication
-      const userCredential = await signInWithEmailAndPassword(auth, emailToAuth, loginPassword);
-      const fbUser = userCredential.user;
-
-      const savedUsersStr = localStorage.getItem('socialcart_registered_users');
-      const savedUsers: User[] = savedUsersStr ? JSON.parse(savedUsersStr) : [];
-      const userMatch = savedUsers.find(u => 
-        u.id === fbUser.uid || 
-        (u.email && u.email.toLowerCase() === emailToAuth.toLowerCase()) ||
-        (u.username && u.username.toLowerCase() === identifier.toLowerCase())
-      );
-      
-      const appUser: User = {
-        id: fbUser.uid,
-        username: userMatch?.username || (fbUser.displayName ? fbUser.displayName.toLowerCase().replace(/\s+/g, '_') : (fbUser.email?.split('@')[0] || 'user')),
-        displayName: userMatch?.displayName || fbUser.displayName || fbUser.email?.split('@')[0] || 'مستخدم مسجل',
-        email: fbUser.email || emailToAuth,
-        avatar: userMatch?.avatar || fbUser.photoURL || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80',
-        bio: userMatch?.bio !== undefined ? userMatch.bio : 'عضو في منصة سوشيال كارت.',
-        savedCard: userMatch?.savedCard,
-        password: loginPassword || userMatch?.password,
-        joinedDate: userMatch?.joinedDate || 'سبتمبر 2026',
-        isVerifiedSeller: userMatch?.isVerifiedSeller ?? false,
-        sellerRating: userMatch?.sellerRating ?? 0,
-        sellerReviewsCount: userMatch?.sellerReviewsCount ?? 0,
-        totalSales: userMatch?.totalSales ?? 0,
-        trustScore: userMatch?.trustScore ?? 100,
-        isEmailVerified: fbUser.emailVerified ?? userMatch?.isEmailVerified ?? false,
-        twoFactorEnabled: userMatch?.twoFactorEnabled ?? false
+      // 1. Primary authentication on server (scrypt verification + HttpOnly session cookie)
+      const loginPayload: Record<string, string> = {
+        identifier,
+        password: loginPassword,
+        fax_number: honeypot
       };
-
-      // Ensure cached in registered list with latest password
-      const matchIdx = savedUsers.findIndex(u => u.id === appUser.id || (u.email && u.email.toLowerCase() === appUser.email.toLowerCase()));
-      if (matchIdx >= 0) {
-        savedUsers[matchIdx] = { ...savedUsers[matchIdx], ...appUser };
-      } else {
-        savedUsers.push(appUser);
+      if (requiresLogin2FA && loginTotpCode.trim()) {
+        loginPayload.totpCode = loginTotpCode.trim();
       }
-      localStorage.setItem('socialcart_registered_users', JSON.stringify(savedUsers));
+      const loginRes = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify(loginPayload)
+      });
+      const loginData = await loginRes.json().catch(() => ({}));
 
-      // Persist to Firebase and server
-      await saveRemoteUser(appUser);
-
-      setSuccessMsg(`أهلاً بك مجدداً يا ${appUser.displayName}! تم تسجيل الدخول بنجاح 🛡️`);
-      setTimeout(() => {
-        onLoginSuccess(appUser);
-        onClose();
-        setSuccessMsg(null);
-      }, 300);
-    } catch (fbErr: any) {
-      if (fbErr?.code !== 'auth/firebase-not-configured') {
-        console.warn('Firebase Email sign-in:', fbErr);
+      if (loginData?.requires2FA) {
+        setRequiresLogin2FA(true);
+        setErrorMsg(loginData?.message || 'يرجى إدخال رمز التحقق الثنائي (2FA) أو أحد رموز الاسترداد الاحتياطية.');
+        return;
       }
 
-      // Check locally registered accounts in browser cache
-      const savedUsersStr = localStorage.getItem('socialcart_registered_users');
-      const savedUsers: any[] = savedUsersStr ? JSON.parse(savedUsersStr) : [];
-      let localMatched = savedUsers.find(
-        u => (u.email?.toLowerCase() === identifier.toLowerCase() || u.username?.toLowerCase() === identifier.toLowerCase()) && u.password === loginPassword
-      );
+      if (loginRes.ok && loginData?.user) {
+        const safeUser = stripClientPassword(loginData.user as User);
+        cacheSafeUserLocally(safeUser);
 
-      // If not found in local cache, check server database
-      if (!localMatched) {
-        try {
-          const srvUserRes = await fetch(`/api/users/${encodeURIComponent(identifier)}`);
-          if (srvUserRes.ok) {
-            const srvUser = await srvUserRes.json();
-            if (srvUser && srvUser.password === loginPassword) {
-              localMatched = srvUser;
-              // Cache locally
-              savedUsers.push(srvUser);
-              localStorage.setItem('socialcart_registered_users', JSON.stringify(savedUsers));
-            }
-          }
-        } catch (e) {
-          // ignore
+        // Best-effort Firebase Auth sync in background when configured
+        if (isFirebaseReady() && safeUser.email) {
+          signInWithEmailAndPassword(auth, safeUser.email, loginPassword).catch(() => {});
         }
-      }
 
-      if (localMatched) {
-        setSuccessMsg(`أهلاً بك مجدداً يا ${localMatched.displayName}! تم تسجيل الدخول بنجاح.`);
+        setFailedAttempts(0);
+        setRequiresLogin2FA(false);
+        setLoginTotpCode('');
+        setSuccessMsg(`أهلاً بك مجدداً يا ${safeUser.displayName}! تم تسجيل الدخول بنجاح 🛡️`);
         setTimeout(() => {
-          onLoginSuccess(localMatched);
+          onLoginSuccess(safeUser);
           onClose();
           setSuccessMsg(null);
         }, 300);
         return;
+      }
+
+      if (loginRes.status === 429) {
+        setIsLockedOut(true);
+        setErrorMsg(loginData?.message || '🛡️ تم قفل تسجيل الدخول مؤقتاً بعد محاولات خاطئة متتالية. يرجى المحاولة لاحقاً.');
+        const retryMs = Math.min(Math.max(Number(loginData?.retryAfter || 60), 5), 600) * 1000;
+        setTimeout(() => {
+          setIsLockedOut(false);
+          setFailedAttempts(0);
+        }, retryMs);
+        return;
+      }
+
+      if (loginRes.status === 403) {
+        setErrorMsg(loginData?.message || 'تم حظر الطلب لاشتباه نشاط غير طبيعي.');
+        return;
+      }
+
+      // 2. If server returned 401 and Firebase is configured, allow legacy Firebase-only accounts
+      if (isFirebaseReady()) {
+        let emailToAuth = identifier;
+        if (!identifier.includes('@')) {
+          try {
+            const savedUsersStr = localStorage.getItem('socialcart_registered_users');
+            const savedUsers: User[] = savedUsersStr ? JSON.parse(savedUsersStr) : [];
+            const userMatch = savedUsers.find(u => u.username.toLowerCase() === identifier.toLowerCase());
+            if (userMatch?.email) emailToAuth = userMatch.email;
+          } catch {}
+        }
+
+        try {
+          const userCredential = await signInWithEmailAndPassword(auth, emailToAuth, loginPassword);
+          const fbUser = userCredential.user;
+          const appUser: User = {
+            id: fbUser.uid,
+            username: (fbUser.displayName ? fbUser.displayName.toLowerCase().replace(/\s+/g, '_') : (fbUser.email?.split('@')[0] || 'user')),
+            displayName: fbUser.displayName || fbUser.email?.split('@')[0] || 'مستخدم مسجل',
+            email: fbUser.email || emailToAuth,
+            avatar: fbUser.photoURL || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80',
+            bio: 'عضو في منصة سوشيال كارت.',
+            joinedDate: 'سبتمبر 2026',
+            isVerifiedSeller: false,
+            sellerRating: 0,
+            sellerReviewsCount: 0,
+            totalSales: 0,
+            trustScore: 100,
+            isEmailVerified: Boolean(fbUser.emailVerified),
+            hasPassword: true,
+            twoFactorEnabled: false
+          };
+
+          // Sync safe profile + establish server session
+          await saveRemoteUser(appUser);
+          cacheSafeUserLocally(appUser);
+
+          setFailedAttempts(0);
+          setSuccessMsg(`أهلاً بك مجدداً يا ${appUser.displayName}! تم تسجيل الدخول بنجاح 🛡️`);
+          setTimeout(() => {
+            onLoginSuccess(appUser);
+            onClose();
+            setSuccessMsg(null);
+          }, 300);
+          return;
+        } catch (fbErr: any) {
+          console.warn('Firebase Email sign-in:', fbErr?.code || fbErr);
+        }
       }
 
       const nextAttempts = failedAttempts + 1;
@@ -235,13 +319,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         return;
       }
 
-      if (fbErr.code === 'auth/invalid-credential' || fbErr.code === 'auth/wrong-password' || fbErr.code === 'auth/user-not-found' || fbErr.code === 'auth/firebase-not-configured') {
-        setErrorMsg(`بيانات تسجيل الدخول غير صحيحة. متبقي لديك (${5 - nextAttempts}) محاولات.`);
-      } else if (fbErr.code === 'auth/invalid-email') {
-        setErrorMsg('صيغة البريد الإلكتروني غير صالحة.');
-      } else {
-        setErrorMsg(fbErr.message || 'بيانات الدخول غير صحيحة. يرجى التحقق من البريد وكلمة المرور.');
-      }
+      setErrorMsg(loginData?.message || `بيانات تسجيل الدخول غير صحيحة. متبقي لديك (${5 - nextAttempts}) محاولات.`);
+    } catch {
+      setErrorMsg('تعذر الاتصال بالخادم للتحقق من بيانات الدخول. يرجى المحاولة مرة أخرى.');
     } finally {
       setIsSubmitting(false);
     }
@@ -269,7 +349,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         avatar: userMatch?.avatar || fbUser.photoURL || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80',
         bio: userMatch?.bio !== undefined ? userMatch.bio : 'عضو في منصة سوشيال كارت.',
         savedCard: userMatch?.savedCard,
-        password: userMatch?.password,
         joinedDate: userMatch?.joinedDate || 'سبتمبر 2026',
         isVerifiedSeller: userMatch?.isVerifiedSeller ?? false,
         sellerRating: userMatch?.sellerRating ?? 0,
@@ -280,15 +359,17 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         twoFactorEnabled: userMatch?.twoFactorEnabled ?? false
       };
 
-      const matchIdx = savedUsers.findIndex(u => u.id === appUser.id || (u.email && u.email.toLowerCase() === appUser.email.toLowerCase()));
+      const { password: _ignorePw, ...safeAppUser } = appUser;
+      const matchIdx = savedUsers.findIndex(u => u.id === safeAppUser.id || (u.email && safeAppUser.email && u.email.toLowerCase() === safeAppUser.email.toLowerCase()));
       if (matchIdx >= 0) {
-        savedUsers[matchIdx] = { ...savedUsers[matchIdx], ...appUser };
+        const { password: _oldPw, ...existingSafe } = savedUsers[matchIdx];
+        savedUsers[matchIdx] = { ...existingSafe, ...safeAppUser };
       } else {
-        savedUsers.push(appUser);
+        savedUsers.push(safeAppUser);
       }
       localStorage.setItem('socialcart_registered_users', JSON.stringify(savedUsers));
 
-      saveRemoteUser(appUser);
+      saveRemoteUser(safeAppUser);
 
       setSuccessMsg(`أهلاً بك يا ${appUser.displayName}! تم تسجيل الدخول عبر Google بنجاح 🛡️`);
       setTimeout(() => {
@@ -310,18 +391,115 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
   };
 
-  const handleForgotPassword = async () => {
-    const email = loginIdentifier.trim();
-    if (!email || !email.includes('@')) {
-      setErrorMsg('يرجى كتابة بريدك الإلكتروني أولاً في الحقل أعلاه لإرسال رابط استعادة كلمة المرور.');
+  const handleForgotPassword = () => {
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    setResetEmail(loginIdentifier.includes('@') ? loginIdentifier.trim() : '');
+    setResetStep('email');
+    setResetOtp('');
+    setResetNewPassword('');
+    setResetConfirmPassword('');
+    setResetTotpCode('');
+    setResetRequires2FA(false);
+    setResetDevCode(null);
+    setIsResetMode(true);
+  };
+
+  const handleSendResetOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setErrorMsg('لا يوجد اتصال بالإنترنت حالياً.');
       return;
     }
+    const email = resetEmail.trim().toLowerCase();
+    if (!email || !email.includes('@') || !email.includes('.')) {
+      setErrorMsg('يرجى إدخال بريد إلكتروني صحيح لاستلام رمز إعادة التعيين.');
+      return;
+    }
+    setIsSubmitting(true);
     try {
-      await sendPasswordResetEmail(auth, email);
-      setSuccessMsg(`تم إرسال رابط إعادة تعيين كلمة المرور إلى ${email} بنجاح.`);
-      setErrorMsg(null);
-    } catch (err: any) {
-      setErrorMsg(err.message || 'تعذر إرسال رابط الاستعادة حالياً. يرجى التأكد من صحة البريد.');
+      const res = await fetch('/api/auth/send-reset-otp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ email, fax_number: honeypot })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setErrorMsg(data?.message || 'تعذر إرسال رمز الاستعادة حالياً.');
+        return;
+      }
+      setResetStep('otp');
+      setResetDevCode(typeof data?.devPreviewCode === 'string' ? data.devPreviewCode : null);
+      setSuccessMsg(data?.message || 'إذا كان البريد مسجلاً لدينا، فقد تم إرسال رمز إعادة التعيين.');
+    } catch {
+      setErrorMsg('تعذر الاتصال بالخادم. يرجى المحاولة مرة أخرى.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleConfirmResetPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setErrorMsg('لا يوجد اتصال بالإنترنت حالياً.');
+      return;
+    }
+    const normalizedOtp = normalizeOtpDigits(resetOtp);
+    if (normalizedOtp.length !== 6) {
+      setErrorMsg('يرجى إدخال رمز التحقق المكون من 6 أرقام.');
+      return;
+    }
+    const pwCheck = validatePasswordStrength(resetNewPassword, { email: resetEmail });
+    if (!pwCheck.valid) {
+      setErrorMsg(pwCheck.reason || 'كلمة المرور الجديدة ضعيفة.');
+      return;
+    }
+    if (resetNewPassword !== resetConfirmPassword) {
+      setErrorMsg('كلمتا المرور غير متطابقتين.');
+      return;
+    }
+    setIsSubmitting(true);
+    try {
+      const payload: Record<string, string> = {
+        email: resetEmail.trim().toLowerCase(),
+        otpCode: normalizedOtp,
+        newPassword: resetNewPassword,
+        confirmPassword: resetConfirmPassword,
+        fax_number: honeypot
+      };
+      if (resetTotpCode.trim()) payload.totpCode = resetTotpCode.trim();
+      const res = await fetch('/api/auth/reset-password-with-otp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json().catch(() => ({}));
+      if (data?.requires2FA) {
+        setResetRequires2FA(true);
+        setErrorMsg(data?.message || 'يرجى إدخال رمز التحقق الثنائي (2FA) لإتمام إعادة التعيين.');
+        return;
+      }
+      if (!res.ok || data?.success === false) {
+        setErrorMsg(data?.message || 'رمز التحقق غير صحيح أو منتهي الصلاحية.');
+        return;
+      }
+      setSuccessMsg('تم تغيير كلمة المرور بنجاح! يمكنك الآن تسجيل الدخول.');
+      setIsResetMode(false);
+      setResetStep('email');
+      setLoginIdentifier(resetEmail.trim().toLowerCase());
+      setLoginPassword('');
+      setResetDevCode(null);
+      setResetRequires2FA(false);
+    } catch {
+      setErrorMsg('تعذر الاتصال بالخادم لتأكيد إعادة تعيين كلمة المرور.');
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
@@ -334,6 +512,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     const cleanUsername = regUsername.toLowerCase().replace(/\s+/g, '');
     const cleanEmail = regEmail.trim().toLowerCase();
     const cleanName = regDisplayName.trim();
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setErrorMsg('لا يوجد اتصال بالإنترنت حالياً. يرجى الاتصال بالشبكة لإنشاء الحساب.');
+      return;
+    }
 
     if (!isRobotVerified) {
       setErrorMsg('🛡️ يرجى تأكيد أنك لست برنامج روبوت (حدد المربع أدناه) لإتمام إنشاء الحساب.');
@@ -355,8 +538,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       return;
     }
 
-    if (!/^[a-zA-Z0-9_.-]+$/.test(cleanUsername)) {
-      setErrorMsg('اسم المستخدم يجب أن يحتوي فقط على أحرف إنجليزية، أرقام، أو الرموز (_ . -).');
+    if (!/^[a-zA-Z0-9_.]+$/.test(cleanUsername)) {
+      setErrorMsg('اسم المستخدم يجب أن يحتوي فقط على أحرف إنجليزية، أرقام، أو الرموز (_ .).');
       return;
     }
 
@@ -365,8 +548,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       return;
     }
 
-    if (regPassword.length < 6) {
-      setErrorMsg('كلمة المرور يجب أن تتكون من 6 خانات على الأقل.');
+    const pwCheck = validatePasswordStrength(regPassword, { username: cleanUsername, email: cleanEmail });
+    if (!pwCheck.valid) {
+      setErrorMsg(pwCheck.reason || 'كلمة المرور يجب أن تتكون من 8 إلى 64 حرفاً وتحتوي على أحرف وأرقام ورمز.');
       return;
     }
 
@@ -424,119 +608,66 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     } catch {}
 
     try {
-      if (!isFirebaseReady()) {
-        throw { code: 'auth/firebase-not-configured' };
+      // Primary server-side registration: server assigns ID, hashes password with scrypt, checks uniqueness, issues HttpOnly cookie
+      const regHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (handshakeToken) regHeaders['x-auth-handshake'] = handshakeToken;
+      const regRes = await fetch('/api/auth/register', {
+        method: 'POST',
+        headers: regHeaders,
+        credentials: 'include',
+        body: JSON.stringify({
+          displayName: cleanName,
+          username: cleanUsername,
+          email: cleanEmail,
+          password: regPassword,
+          fax_number: honeypot,
+          handshakeToken: handshakeToken || undefined
+        })
+      });
+      const regData = await regRes.json().catch(() => ({}));
+
+      if (!regRes.ok || !regData?.user) {
+        if (regRes.status === 409) {
+          setErrorMsg(`⚠️ ${regData?.message || 'هذا الحساب مسجل مسبقاً بحساب آخر.'}`);
+        } else {
+          setErrorMsg(regData?.message || 'تعذر إنشاء الحساب حالياً. يرجى التحقق من البيانات والمحاولة مرة أخرى.');
+        }
+        return;
       }
 
-      const userCredential = await createUserWithEmailAndPassword(auth, cleanEmail, regPassword);
-      const fbUser = userCredential.user;
+      const { password: _ignorePw, ...safeUser } = regData.user as User;
 
-      try {
-        await updateProfile(fbUser, { displayName: cleanName });
-      } catch (profErr) {
-        console.warn('Could not update profile name immediately:', profErr);
+      // Best-effort Firebase Auth sync when configured
+      if (isFirebaseReady()) {
+        try {
+          const userCredential = await createUserWithEmailAndPassword(auth, cleanEmail, regPassword);
+          await updateProfile(userCredential.user, { displayName: cleanName }).catch(() => {});
+        } catch (fbErr: any) {
+          if (fbErr?.code && fbErr.code !== 'auth/email-already-in-use') {
+            console.warn('Firebase registration sync notice:', fbErr.code);
+          }
+        }
       }
 
-      const newUser: User = {
-        id: fbUser.uid,
-        username: cleanUsername,
-        displayName: cleanName,
-        email: cleanEmail,
-        avatar: 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80',
-        bio: 'عضو جديد في منصة سوشيال كارت.',
-        joinedDate: 'سبتمبر 2026',
-        isVerifiedSeller: false,
-        sellerRating: 0,
-        sellerReviewsCount: 0,
-        totalSales: 0,
-        trustScore: 100,
-        password: regPassword,
-        isEmailVerified: fbUser.emailVerified,
-        twoFactorEnabled: false
-      };
-
-      // Ensure local state is immediately assigned to this brand-new user
-      localStorage.setItem('socialcart_user', JSON.stringify(newUser));
+      // Persist safe user profile (NO password) in local cache
+      localStorage.setItem('socialcart_user', JSON.stringify(safeUser));
       localStorage.setItem('socialcart_logged_in', 'true');
-
-      // Also persist locally for fast offline retrieval and to server
-      savedUsers.push(newUser);
-      localStorage.setItem('socialcart_registered_users', JSON.stringify(savedUsers));
-
-      await saveRemoteUser(newUser);
+      const freshUsers: User[] = JSON.parse(localStorage.getItem('socialcart_registered_users') || '[]');
+      const cleanList = freshUsers.map(u => {
+        const { password: _p, ...rest } = u;
+        return rest;
+      });
+      cleanList.push(safeUser);
+      localStorage.setItem('socialcart_registered_users', JSON.stringify(cleanList));
 
       setSuccessMsg(`تهانينا يا ${cleanName}! تم إنشاء حسابك الجديد بنجاح 🛡️`);
       setTimeout(() => {
-        onLoginSuccess(newUser);
+        onLoginSuccess(safeUser);
         onClose();
         setSuccessMsg(null);
       }, 300);
-    } catch (err: any) {
-      if (err?.code !== 'auth/firebase-not-configured') {
-        console.warn('Firebase registration error:', err);
-      }
-      if (err.code === 'auth/email-already-in-use') {
-        setErrorMsg(`⚠️ البريد الإلكتروني (${cleanEmail}) مسجل مسبقاً بالفعل! لا يمكن إنشاء حساب جديد بنفس البريد.`);
-      } else if (err.code === 'auth/weak-password') {
-        setErrorMsg('كلمة المرور ضعيفة. يرجى اختيار كلمة مرور أقوى (6 أحرف على الأقل).');
-      } else if (err.code === 'auth/invalid-email') {
-        setErrorMsg('صيغة البريد الإلكتروني غير صالحة.');
-      } else {
-        // Fallback / direct server registration when Firebase is not configured or unavailable
-        const freshUsers: User[] = JSON.parse(localStorage.getItem('socialcart_registered_users') || '[]');
-        if (freshUsers.some(u => (u.email && u.email.toLowerCase() === cleanEmail) || (u.username && u.username.toLowerCase().replace(/\s+/g, '') === cleanUsername))) {
-          setErrorMsg('⚠️ هذا الحساب مسجل مسبقاً! يرجى الانتقال إلى تسجيل الدخول.');
-          return;
-        }
-
-        const newUser: User = {
-          id: `usr_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-          username: cleanUsername,
-          displayName: cleanName,
-          email: cleanEmail,
-          avatar: 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80',
-          bio: 'عضو جديد في منصة سوشيال كارت.',
-          joinedDate: 'سبتمبر 2026',
-          isVerifiedSeller: false,
-          sellerRating: 0,
-          sellerReviewsCount: 0,
-          totalSales: 0,
-          trustScore: 100,
-          password: regPassword,
-          isEmailVerified: false,
-          twoFactorEnabled: false
-        };
-
-        // Try backend registration with isRegistration flag BEFORE setting localStorage
-        try {
-          const srvRes = await fetch('/api/users', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ...newUser, isRegistration: true })
-          });
-          if (!srvRes.ok) {
-            const srvData = await srvRes.json().catch(() => ({}));
-            if (srvRes.status === 409) {
-              setErrorMsg(`⚠️ ${srvData.message || 'هذا الحساب مسجل مسبقاً بحساب آخر.'}`);
-              return;
-            }
-          }
-        } catch (e) {
-          console.warn('Backend user registration error:', e);
-        }
-
-        localStorage.setItem('socialcart_user', JSON.stringify(newUser));
-        localStorage.setItem('socialcart_logged_in', 'true');
-        freshUsers.push(newUser);
-        localStorage.setItem('socialcart_registered_users', JSON.stringify(freshUsers));
-
-        setSuccessMsg(`تم إنشاء حسابك الجديد بنجاح يا ${cleanName}!`);
-        setTimeout(() => {
-          onLoginSuccess(newUser);
-          onClose();
-          setSuccessMsg(null);
-        }, 300);
-      }
+    } catch {
+      setErrorMsg('تعذر الاتصال بالخادم لإتمام إنشاء الحساب. يرجى المحاولة مرة أخرى.');
     } finally {
       setIsSubmitting(false);
     }
@@ -665,9 +796,136 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           </div>
         </div>
 
-        {/* LOGIN FORM */}
-        {mode === 'login' ? (
+        {/* LOGIN FORM / FORGOT PASSWORD OTP FLOW */}
+        {mode === 'login' && isResetMode ? (
+          <form onSubmit={resetStep === 'email' ? handleSendResetOtp : handleConfirmResetPassword} className="space-y-3.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold text-slate-800 dark:text-slate-200">استعادة كلمة المرور عبر البريد (OTP)</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsResetMode(false);
+                  setErrorMsg(null);
+                  setSuccessMsg(null);
+                }}
+                className="text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline flex items-center gap-1"
+              >
+                <ArrowRight className="w-3 h-3" />
+                <span>العودة للدخول</span>
+              </button>
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                البريد الإلكتروني المسجل
+              </label>
+              <input
+                type="email"
+                data-testid="forgot-reset-email-input"
+                value={resetEmail}
+                onChange={e => setResetEmail(e.target.value)}
+                placeholder="name@example.com"
+                disabled={resetStep === 'otp'}
+                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white focus:ring-2 focus:ring-indigo-500 focus:outline-none disabled:opacity-60"
+                required
+              />
+            </div>
+
+            {resetStep === 'otp' && (
+              <>
+                {resetDevCode && (
+                  <div
+                    data-testid="forgot-reset-dev-otp"
+                    className="p-2.5 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 rounded-xl text-amber-800 dark:text-amber-200 text-[11px] flex items-center justify-between"
+                  >
+                    <span>رمز التحقق التجريبي (معاينة):</span>
+                    <span className="font-mono font-black tracking-widest select-all">{resetDevCode}</span>
+                  </div>
+                )}
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    رمز التحقق (6 أرقام)
+                  </label>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    inputMode="numeric"
+                    maxLength={24}
+                    data-testid="forgot-reset-otp-input"
+                    value={resetOtp}
+                    onChange={e => setResetOtp(e.target.value)}
+                    placeholder="000000"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-center font-mono font-bold tracking-[0.3em] text-sm text-slate-900 dark:text-white focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                    required
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">كلمة المرور الجديدة</label>
+                    <input
+                      type="password"
+                      data-testid="forgot-reset-new-password-input"
+                      value={resetNewPassword}
+                      onChange={e => setResetNewPassword(e.target.value)}
+                      placeholder="••••••••"
+                      className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">تأكيد الكلمة</label>
+                    <input
+                      type="password"
+                      data-testid="forgot-reset-confirm-password-input"
+                      value={resetConfirmPassword}
+                      onChange={e => setResetConfirmPassword(e.target.value)}
+                      placeholder="••••••••"
+                      className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                      required
+                    />
+                  </div>
+                </div>
+                {resetRequires2FA && (
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                      رمز التحقق الثنائي (2FA) أو رمز الاسترداد
+                    </label>
+                    <input
+                      type="text"
+                      dir="ltr"
+                      data-testid="forgot-reset-totp-input"
+                      value={resetTotpCode}
+                      onChange={e => setResetTotpCode(e.target.value)}
+                      placeholder="123456"
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-center font-mono text-xs text-slate-900 dark:text-white focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                      required
+                    />
+                  </div>
+                )}
+              </>
+            )}
+
+            <button
+              type="submit"
+              data-testid={resetStep === 'email' ? 'forgot-reset-send-btn' : 'forgot-reset-submit-btn'}
+              disabled={isSubmitting}
+              className="w-full py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-bold text-xs shadow-md transition flex items-center justify-center gap-2"
+            >
+              <Mail className="w-4 h-4" />
+              <span>{isSubmitting ? 'جاري التنفيذ...' : resetStep === 'email' ? 'إرسال رمز الاستعادة (OTP)' : 'تحديث كلمة المرور'}</span>
+            </button>
+          </form>
+        ) : mode === 'login' ? (
           <form onSubmit={handleLoginSubmit} className="space-y-3.5">
+            <input
+              type="text"
+              name="fax_number"
+              value={honeypot}
+              onChange={(e) => setHoneypot(e.target.value)}
+              tabIndex={-1}
+              autoComplete="off"
+              aria-hidden="true"
+              className="sr-only opacity-0 pointer-events-none h-0 w-0 absolute"
+            />
             <div>
               <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
                 البريد الإلكتروني أو اسم المستخدم
@@ -692,6 +950,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 </label>
                 <button
                   type="button"
+                  data-testid="forgot-password-btn"
                   onClick={handleForgotPassword}
                   className="text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline"
                 >
@@ -717,6 +976,24 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </div>
             </div>
 
+            {requiresLogin2FA && (
+              <div>
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  رمز التحقق الثنائي (2FA) أو رمز الاسترداد الاحتياطي
+                </label>
+                <input
+                  type="text"
+                  dir="ltr"
+                  data-testid="login-totp-input"
+                  value={loginTotpCode}
+                  onChange={e => setLoginTotpCode(e.target.value)}
+                  placeholder="123456 أو ABCD-EF12"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-indigo-300 dark:border-indigo-700 text-center font-mono text-xs text-slate-900 dark:text-white focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                  required
+                />
+              </div>
+            )}
+
             {/* Anti-Bot Verification Challenge */}
             <div className="pt-1">
               <RobotVerification
@@ -741,6 +1018,16 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         ) : (
           /* REGISTER FORM */
           <form onSubmit={handleRegisterSubmit} className="space-y-3">
+            <input
+              type="text"
+              name="fax_number"
+              value={honeypot}
+              onChange={(e) => setHoneypot(e.target.value)}
+              tabIndex={-1}
+              autoComplete="off"
+              aria-hidden="true"
+              className="sr-only opacity-0 pointer-events-none h-0 w-0 absolute"
+            />
             <div>
               <div className="flex items-center justify-between mb-1">
                 <label className="text-xs font-bold text-slate-700 dark:text-slate-300">

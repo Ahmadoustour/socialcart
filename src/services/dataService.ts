@@ -1074,13 +1074,17 @@ export async function fetchRemoteUser(identifier: string): Promise<User | null> 
     try {
       const userDoc = await getDoc(doc(db, 'users', identifier));
       if (userDoc.exists()) {
-        return userDoc.data() as User;
+        const data = { ...(userDoc.data() as User) };
+        delete data.password;
+        return data;
       }
     } catch (err) {}
   }
 
   try {
-    const res = await fetch(`/api/users/${encodeURIComponent(cleanId)}`);
+    const res = await fetch(`/api/users/${encodeURIComponent(cleanId)}`, {
+      credentials: 'include'
+    });
     if (res.ok) {
       return await res.json();
     }
@@ -1092,19 +1096,35 @@ export async function fetchRemoteUser(identifier: string): Promise<User | null> 
 export async function saveRemoteUser(user: User): Promise<void> {
   if (!user || (!user.id && !user.email)) return;
 
+  // Never persist plaintext passwords in Firestore or raw profile sync payloads
+  const safeUser: Partial<User> = { ...user };
+  delete safeUser.password;
+
   if (isFirebaseReady()) {
     try {
-      await setDoc(doc(db, 'users', user.id), user, { merge: true });
+      await setDoc(doc(db, 'users', user.id), safeUser, { merge: true });
     } catch (err) {}
   }
 
   try {
     await fetch('/api/users', {
       method: 'POST',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(user)
+      body: JSON.stringify(safeUser)
     });
   } catch (err) {}
+}
+
+export async function deleteRemoteUser(userId: string): Promise<void> {
+  if (!userId) return;
+  if (isFirebaseReady()) {
+    try {
+      await deleteDoc(doc(db, 'users', userId));
+    } catch (err) {
+      console.warn('Firestore delete user document notice:', err);
+    }
+  }
 }
 
 // ==========================================

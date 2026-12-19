@@ -13,8 +13,12 @@ export interface User {
   trustScore: number; // e.g. 98%
   savedCard?: SavedCard | null;
   password?: string;
+  hasPassword?: boolean;
   isEmailVerified?: boolean;
   twoFactorEnabled?: boolean;
+  hasPinCode?: boolean;
+  hasPatternPath?: boolean;
+  biometricsEnabled?: boolean;
 }
 
 export interface SavedCard {

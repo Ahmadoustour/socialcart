@@ -37,9 +37,10 @@ import {
   Share2,
   Tag,
   ExternalLink,
-  Play
+  Play,
+  Download
 } from 'lucide-react';
-import { User, SavedCard, Post, Product, MediaItem } from '../types';
+import { User, SavedCard, Post, Product, MediaItem, Order } from '../types';
 import { MediaLightboxModal } from './MediaLightboxModal';
 import { formatRelativeTime } from '../utils/dateUtils';
 import { 
@@ -50,6 +51,7 @@ import {
   validateCardHolder,
   sendSecurityAlertEmail 
 } from '../utils/security';
+import { normalizeOtpDigits, validatePasswordStrength } from '../utils/authSecurity';
 
 const PRESET_AVATARS = [
   { id: 'av_1', label: 'مطور ومبرمج', url: 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=250&auto=format&fit=crop&q=80' },
@@ -69,11 +71,14 @@ const PRESET_AVATARS = [
 interface ProfileViewProps {
   currentUser: User;
   onUpdateProfile: (updated: Partial<User>) => void;
+  onAuthUserUpdated?: (updatedUser: User, extra?: { newPassword?: string; newEmail?: string }) => void;
   registeredUsernames?: string[];
   registeredEmails?: string[];
   onLogout?: () => void;
+  onAccountDeleted?: (deletedUser: User) => void;
   posts?: Post[];
   products?: Product[];
+  orders?: Order[];
   onDeletePost?: (postId: string) => void;
   onDeleteProduct?: (productId: string) => void;
   onOpenCreatePost?: () => void;
@@ -86,11 +91,14 @@ interface ProfileViewProps {
 export const ProfileView: React.FC<ProfileViewProps> = ({
   currentUser,
   onUpdateProfile,
+  onAuthUserUpdated,
   registeredUsernames = [],
   registeredEmails = [],
   onLogout,
+  onAccountDeleted,
   posts = [],
   products = [],
+  orders = [],
   onDeletePost,
   onDeleteProduct,
   onOpenCreatePost,
@@ -213,6 +221,43 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [showPassword, setShowPassword] = useState(false);
   const [securitySuccess, setSecuritySuccess] = useState(false);
   const [securityError, setSecurityError] = useState<string | null>(null);
+  const [pwChangeMode, setPwChangeMode] = useState<'old_password' | 'email_otp'>('old_password');
+  const [pwTotpCode, setPwTotpCode] = useState('');
+  const [pwRequires2FA, setPwRequires2FA] = useState(false);
+  const [pwResetOtp, setPwResetOtp] = useState('');
+  const [pwResetStep, setPwResetStep] = useState<'send' | 'confirm'>('send');
+  const [pwResetDevCode, setPwResetDevCode] = useState<string | null>(null);
+  const [pwResetNotice, setPwResetNotice] = useState<string | null>(null);
+  const [isSendingPwResetOtp, setIsSendingPwResetOtp] = useState(false);
+
+  // 2FA (TOTP + Backup Codes) State
+  const [twoFactorSetupData, setTwoFactorSetupData] = useState<{ secret: string; otpauthUrl: string } | null>(null);
+  const [twoFactorCodeInput, setTwoFactorCodeInput] = useState('');
+  const [twoFactorPasswordInput, setTwoFactorPasswordInput] = useState('');
+  const [twoFactorBackupCodes, setTwoFactorBackupCodes] = useState<string[] | null>(null);
+  const [twoFactorMsg, setTwoFactorMsg] = useState<string | null>(null);
+  const [twoFactorErr, setTwoFactorErr] = useState<string | null>(null);
+  const [is2FALoading, setIs2FALoading] = useState(false);
+
+  // Security Lock (PIN / Pattern) State
+  const [lockPassword, setLockPassword] = useState('');
+  const [lockPin, setLockPin] = useState('');
+  const [lockPattern, setLockPattern] = useState('');
+  const [lockMsg, setLockMsg] = useState<string | null>(null);
+  const [lockErr, setLockErr] = useState<string | null>(null);
+  const [isLockSaving, setIsLockSaving] = useState(false);
+
+  // Active Sessions State
+  const [activeSessions, setActiveSessions] = useState<Array<{
+    id: string;
+    deviceId: string;
+    userAgent: string;
+    createdAt: number;
+    lastActiveAt?: number;
+    isCurrent?: boolean;
+  }>>([]);
+  const [isSessionsLoading, setIsSessionsLoading] = useState(false);
+  const [sessionsMsg, setSessionsMsg] = useState<string | null>(null);
 
   // Email Verification State
   const [showEmailVerifyModal, setShowEmailVerifyModal] = useState(false);
@@ -221,7 +266,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [emailOtpError, setEmailOtpError] = useState<string | null>(null);
   const [isSendingOtp, setIsSendingOtp] = useState(false);
   const [isEmailVerifiedState, setIsEmailVerifiedState] = useState(Boolean(currentUser.isEmailVerified ?? true));
-  const [sentOtpCode, setSentOtpCode] = useState('');
+  const [emailVerifyDevOtp, setEmailVerifyDevOtp] = useState<string | null>(null);
   const [otpServerMsg, setOtpServerMsg] = useState<string | null>(null);
 
   // Card Tab State
@@ -237,7 +282,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [isEmailChangeModalOpen, setIsEmailChangeModalOpen] = useState(false);
   const [pendingNewEmail, setPendingNewEmail] = useState('');
   const [emailChangeOtp, setEmailChangeOtp] = useState('');
-  const [sentEmailChangeOtp, setSentEmailChangeOtp] = useState('');
+  const [emailChangeDevOtp, setEmailChangeDevOtp] = useState<string | null>(null);
   const [emailChangeOtpError, setEmailChangeOtpError] = useState<string | null>(null);
   const [emailChangeOtpNotice, setEmailChangeOtpNotice] = useState<string | null>(null);
   const [isSendingEmailChangeOtp, setIsSendingEmailChangeOtp] = useState(false);
@@ -280,6 +325,281 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     }, 1000);
     return () => clearInterval(timer);
   }, [emailVerifyOtpCooldown]);
+
+  // Account Deletion Modal State (Password + Email OTP + Safe Backup)
+  const [isDeleteAccountModalOpen, setIsDeleteAccountModalOpen] = useState(false);
+  const [deleteStep, setDeleteStep] = useState<'verify' | 'otp'>('verify');
+  const [deletePreflightLoading, setDeletePreflightLoading] = useState(false);
+  const [deletePreflight, setDeletePreflight] = useState<{
+    canDelete: boolean;
+    hasPassword: boolean;
+    hasEmail: boolean;
+    hasVerifiedEmail: boolean;
+    requiresEmailOtp: boolean;
+    maskedEmail: string;
+  } | null>(null);
+  const [deletePassword, setDeletePassword] = useState('');
+  const [showDeletePassword, setShowDeletePassword] = useState(false);
+  const [deleteOtpInput, setDeleteOtpInput] = useState('');
+  const [deleteHoneypot, setDeleteHoneypot] = useState('');
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deleteNotice, setDeleteNotice] = useState<string | null>(null);
+  const [deleteDevPreviewCode, setDeleteDevPreviewCode] = useState<string | null>(null);
+  const [isRequestingDeleteOtp, setIsRequestingDeleteOtp] = useState(false);
+  const [isDeletingAccount, setIsDeletingAccount] = useState(false);
+  const [deleteOtpCooldown, setDeleteOtpCooldown] = useState(0);
+  const [backupDownloaded, setBackupDownloaded] = useState(false);
+  const [deleteTotpCode, setDeleteTotpCode] = useState('');
+  const [deleteRequires2FA, setDeleteRequires2FA] = useState(false);
+
+  useEffect(() => {
+    if (deleteOtpCooldown <= 0) return;
+    const timer = setInterval(() => {
+      setDeleteOtpCooldown(prev => (prev > 1 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [deleteOtpCooldown]);
+
+  useEffect(() => {
+    if (!isDeleteAccountModalOpen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !isDeletingAccount && !isRequestingDeleteOtp) {
+        setIsDeleteAccountModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isDeleteAccountModalOpen, isDeletingAccount, isRequestingDeleteOtp]);
+
+  const handleCloseDeleteAccountModal = () => {
+    if (isDeletingAccount || isRequestingDeleteOtp) return;
+    setIsDeleteAccountModalOpen(false);
+  };
+
+  const handleOpenDeleteAccountModal = async () => {
+    setDeleteStep('verify');
+    setDeletePassword('');
+    setShowDeletePassword(false);
+    setDeleteOtpInput('');
+    setDeleteHoneypot('');
+    setDeleteError(null);
+    setDeleteNotice(null);
+    setDeleteDevPreviewCode(null);
+    setDeleteTotpCode('');
+    setDeleteRequires2FA(false);
+    setBackupDownloaded(false);
+    setDeletePreflight(null);
+    setIsDeleteAccountModalOpen(true);
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setDeleteError('لا يوجد اتصال بالإنترنت حالياً. يرجى الاتصال بالشبكة لإتمام حذف الحساب بأمان.');
+      return;
+    }
+
+    setDeletePreflightLoading(true);
+    try {
+      const res = await fetch('/api/auth/delete-account/preflight', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          userId: currentUser.id,
+          username: currentUser.username,
+          email: currentUser.email,
+          fax_number: deleteHoneypot
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.success === false) {
+        setDeleteError(data.message || 'تعذر التحقق من بيانات الحساب حالياً.');
+      } else {
+        setDeleteRequires2FA(Boolean(data.twoFactorEnabled || currentUser.twoFactorEnabled));
+        setDeletePreflight({
+          canDelete: true,
+          hasPassword: Boolean(data.hasPassword),
+          hasEmail: Boolean(data.hasEmail),
+          hasVerifiedEmail: Boolean(data.hasVerifiedEmail),
+          requiresEmailOtp: Boolean(data.requiresEmailOtp),
+          maskedEmail: data.maskedEmail || currentUser.email || ''
+        });
+      }
+    } catch {
+      setDeleteError('تعذر الاتصال بالخادم. يرجى التأكد من الشبكة والمحاولة مرة أخرى.');
+    } finally {
+      setDeletePreflightLoading(false);
+    }
+  };
+
+  const handleExportSafeBackup = () => {
+    try {
+      const safePayload = {
+        exportedAt: new Date().toISOString(),
+        account: {
+          displayName: currentUser.displayName,
+          username: currentUser.username,
+          bio: currentUser.bio || '',
+          joinedDate: currentUser.joinedDate,
+          isVerifiedSeller: Boolean(currentUser.isVerifiedSeller),
+          sellerRating: currentUser.sellerRating || 0,
+          totalSales: currentUser.totalSales || 0
+        },
+        posts: myPosts.map(p => ({
+          title: p.title,
+          description: p.description,
+          createdAt: p.createdAt,
+          likesCount: getPostLikesCount(p),
+          commentsCount: Array.isArray(p.comments) ? p.comments.length : 0
+        })),
+        products: myProducts.map(p => ({
+          title: p.title,
+          price: p.price,
+          currency: 'USD',
+          category: p.category,
+          createdAt: p.createdAt
+        })),
+        orders: (orders || []).map(o => ({
+          productTitle: o.productTitle,
+          quantity: o.quantity,
+          totalPaid: o.totalPaid,
+          currency: 'USD',
+          status: o.status,
+          purchasedAt: o.purchasedAt
+        }))
+      };
+
+      const blob = new Blob([JSON.stringify(safePayload, null, 2)], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `socialcart-backup-${currentUser.username || 'account'}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      setBackupDownloaded(true);
+      setTimeout(() => setBackupDownloaded(false), 3000);
+    } catch {
+      setDeleteError('تعذر تنزيل النسخة الاحتياطية حالياً.');
+    }
+  };
+
+  const handleRequestDeleteOtp = async () => {
+    setDeleteError(null);
+    setDeleteNotice(null);
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setDeleteError('لا يوجد اتصال بالإنترنت حالياً. يرجى الاتصال بالشبكة أولاً.');
+      return;
+    }
+
+    const needsPassword = deletePreflight ? deletePreflight.hasPassword : Boolean(currentUser.hasPassword ?? currentUser.password);
+    if (needsPassword && !deletePassword) {
+      setDeleteError('يرجى إدخال كلمة المرور الحالية للمتابعة.');
+      return;
+    }
+
+    if (deleteOtpCooldown > 0 && deleteStep === 'otp') {
+      setDeleteError(`يرجى الانتظار ${deleteOtpCooldown} ثانية قبل إعادة إرسال رمز جديد.`);
+      return;
+    }
+
+    setIsRequestingDeleteOtp(true);
+    try {
+      const res = await fetch('/api/auth/delete-account/request-otp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          userId: currentUser.id,
+          username: currentUser.username,
+          email: currentUser.email,
+          password: deletePassword,
+          fax_number: deleteHoneypot
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.success === false) {
+        if (data.remainingSeconds || data.retryAfter) {
+          setDeleteOtpCooldown(Number(data.remainingSeconds || data.retryAfter) || 60);
+        }
+        setDeleteError(data.message || 'تعذر إرسال رمز التحقق حالياً.');
+        return;
+      }
+
+      setDeleteStep('otp');
+      setDeleteOtpCooldown(Number(data.cooldownSeconds) || 60);
+      setDeleteDevPreviewCode(typeof data.devPreviewCode === 'string' ? data.devPreviewCode : null);
+      setDeleteNotice(data.message || 'تم إرسال رمز التحقق إلى بريدك الإلكتروني.');
+    } catch {
+      setDeleteError('تعذر الاتصال بالخادم لإرسال رمز التحقق. يرجى المحاولة مرة أخرى.');
+    } finally {
+      setIsRequestingDeleteOtp(false);
+    }
+  };
+
+  const handleConfirmDeleteAccount = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    setDeleteError(null);
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setDeleteError('لا يوجد اتصال بالإنترنت حالياً. لا يمكن تنفيذ الحذف دون اتصال بالخادم.');
+      return;
+    }
+
+    const needsPassword = deletePreflight ? deletePreflight.hasPassword : Boolean(currentUser.hasPassword ?? currentUser.password);
+    if (needsPassword && !deletePassword) {
+      setDeleteError('يرجى إدخال كلمة المرور الحالية.');
+      return;
+    }
+
+    const needsOtp = deleteStep === 'otp' || Boolean(deletePreflight?.requiresEmailOtp);
+    if (needsOtp && !deleteOtpInput.trim()) {
+      setDeleteError('يرجى إدخال رمز التحقق المرسل إلى بريدك الإلكتروني.');
+      return;
+    }
+
+    setIsDeletingAccount(true);
+    try {
+      const res = await fetch('/api/auth/delete-account', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          userId: currentUser.id,
+          username: currentUser.username,
+          email: currentUser.email,
+          password: deletePassword,
+          otpCode: deleteOtpInput,
+          totpCode: deleteTotpCode.trim() || undefined,
+          fax_number: deleteHoneypot
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (data?.requires2FA) {
+        setDeleteRequires2FA(true);
+        setDeleteError(data?.message || 'يرجى إدخال رمز التحقق الثنائي (2FA) أو رمز الاسترداد لإتمام الحذف.');
+        return;
+      }
+      if (!res.ok || data.success === false) {
+        if (data.retryAfter) {
+          setDeleteOtpCooldown(Number(data.retryAfter) || 60);
+        }
+        setDeleteError(data.message || 'تعذر حذف الحساب. يرجى التحقق من البيانات والمحاولة مجدداً.');
+        return;
+      }
+
+      setIsDeleteAccountModalOpen(false);
+      if (onAccountDeleted) {
+        onAccountDeleted(currentUser);
+      } else if (onLogout) {
+        onLogout();
+      }
+    } catch {
+      setDeleteError('حدث خطأ في الاتصال بالخادم أثناء حذف الحساب. لم يتم حذف حسابك، يرجى المحاولة مرة أخرى.');
+    } finally {
+      setIsDeletingAccount(false);
+    }
+  };
 
   // Handle File Upload from device
   const processImageFile = (file: File) => {
@@ -400,52 +720,42 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       return;
     }
 
-    // Check if email has changed: Require OTP verification sent to the CURRENT (OLD) email!
+    // Check if email has changed: Request server-side OTP sent to CURRENT (OLD) email!
     if (cleanEmail !== currentUser.email.toLowerCase()) {
-      const code = Math.floor(100000 + Math.random() * 900000).toString();
-      setSentEmailChangeOtp(code);
       setPendingNewEmail(cleanEmail);
       setIsSendingEmailChangeOtp(true);
       setEmailChangeOtp('');
+      setEmailChangeDevOtp(null);
       setEmailChangeOtpError(null);
       setEmailChangeOtpNotice(null);
-      setEmailChangeOtpCooldown(60);
       setIsEmailChangeModalOpen(true);
 
-      // 1. Send OTP verification code to the CURRENT (OLD) email for security authorization!
-      const targetEmail = currentUser.email ? currentUser.email : cleanEmail;
-      sendSecurityAlertEmail({
-        email: targetEmail,
-        username: displayName.trim() || currentUser.displayName,
-        actionType: 'email_change_requested',
-        oldEmail: currentUser.email || cleanEmail,
-        newEmail: cleanEmail,
-        otpCode: code
-      }).then(res => {
-        setIsSendingEmailChangeOtp(false);
-        if (!res.success) {
-          setEmailChangeOtpError(res.message || 'تعذر إرسال رمز التحقق إلى بريدك الإلكتروني. لحماية أمان حسابك، لا يمكن إتمام التغيير دون استلام الرمز من صندوق البريد.');
+      fetch('/api/auth/change-email/request-otp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ newEmail: cleanEmail })
+      })
+        .then(async res => {
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok || data?.success === false) {
+            if (data?.remainingSeconds) setEmailChangeOtpCooldown(Number(data.remainingSeconds) || 60);
+            setEmailChangeOtpError(data?.message || 'تعذر إرسال رمز التحقق إلى بريدك الإلكتروني.');
+            setEmailChangeOtpNotice(null);
+          } else {
+            setEmailChangeOtpCooldown(Number(data?.cooldownSeconds) || 60);
+            setEmailChangeDevOtp(typeof data?.devPreviewCode === 'string' ? data.devPreviewCode : null);
+            setEmailChangeOtpNotice(data?.message || 'تم إرسال رمز التحقق إلى بريدك الإلكتروني.');
+            setEmailChangeOtpError(null);
+          }
+        })
+        .catch(() => {
+          setEmailChangeOtpError('تعذر الاتصال بالخادم لإرسال رمز التحقق.');
           setEmailChangeOtpNotice(null);
-        } else {
-          setEmailChangeOtpNotice(res.message);
-          setEmailChangeOtpError(null);
-        }
-      }).catch(() => {
-        setIsSendingEmailChangeOtp(false);
-        setEmailChangeOtpError('تعذر الاتصال بخادم إرسال البريد الإلكتروني. يرجى التأكد من اتصالك بالإنترنت والمحاولة لاحقاً.');
-        setEmailChangeOtpNotice(null);
-      });
-
-      // 2. Also notify the new email if distinct
-      if (currentUser.email && cleanEmail) {
-        sendSecurityAlertEmail({
-          email: cleanEmail,
-          username: displayName.trim() || currentUser.displayName,
-          actionType: 'email_change_requested',
-          oldEmail: currentUser.email,
-          newEmail: cleanEmail
-        }).catch(() => {});
-      }
+        })
+        .finally(() => {
+          setIsSendingEmailChangeOtp(false);
+        });
 
       return;
     }
@@ -453,7 +763,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     onUpdateProfile({
       displayName: displayName.trim(),
       username: cleanUsername,
-      email: cleanEmail,
       bio: bio.trim(),
       avatar: avatar
     });
@@ -462,100 +771,122 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     setTimeout(() => setInfoSuccess(false), 3000);
   };
 
-  // Confirm email change with OTP
-  const handleConfirmEmailChange = () => {
+  // Confirm email change via server OTP verification
+  const handleConfirmEmailChange = async () => {
     setEmailChangeOtpError(null);
     const trimmed = emailChangeOtp.trim();
-    if (!sentEmailChangeOtp || trimmed !== sentEmailChangeOtp) {
-      setEmailChangeOtpError('رمز التحقق غير صحيح أو منتهي الصلاحية. يرجى إدخال الرمز المكون من 6 أرقام المرسل إلى بريدك الإلكتروني.');
+    if (!trimmed) {
+      setEmailChangeOtpError('يرجى إدخال رمز التحقق المكون من 6 أرقام.');
       return;
     }
 
-    // Apply email change to user profile
-    onUpdateProfile({
-      displayName: displayName.trim(),
-      username: username.trim().toLowerCase(),
-      email: pendingNewEmail,
-      isEmailVerified: true,
-      bio: bio.trim(),
-      avatar: avatar
-    });
+    try {
+      const res = await fetch('/api/auth/change-email/confirm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ otpCode: trimmed })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data?.success === false || !data?.user) {
+        setEmailChangeOtpError(data?.message || 'رمز التحقق غير صحيح أو منتهي الصلاحية.');
+        return;
+      }
 
-    // Send confirmation security notice to both new and old email
-    sendSecurityAlertEmail({
-      email: pendingNewEmail,
-      username: displayName.trim() || currentUser.displayName,
-      actionType: 'email_changed',
-      oldEmail: currentUser.email,
-      newEmail: pendingNewEmail
-    });
+      const oldEmail = currentUser.email;
+      const updatedUser = data.user as User;
 
-    sendSecurityAlertEmail({
-      email: currentUser.email,
-      username: currentUser.displayName,
-      actionType: 'email_changed',
-      oldEmail: currentUser.email,
-      newEmail: pendingNewEmail
-    });
+      if (onAuthUserUpdated) {
+        onAuthUserUpdated(updatedUser, { newEmail: updatedUser.email });
+      } else {
+        onUpdateProfile({
+          email: updatedUser.email,
+          isEmailVerified: true
+        });
+      }
 
-    setIsEmailVerifiedState(true);
-    setIsEmailChangeModalOpen(false);
-    setEmail(pendingNewEmail);
-    setInfoSuccess(true);
-    setTimeout(() => setInfoSuccess(false), 3500);
+      // Send confirmation notices best-effort
+      sendSecurityAlertEmail({
+        email: updatedUser.email,
+        username: displayName.trim() || currentUser.displayName,
+        actionType: 'email_changed',
+        oldEmail,
+        newEmail: updatedUser.email
+      }).catch(() => {});
+
+      if (oldEmail && oldEmail !== updatedUser.email) {
+        sendSecurityAlertEmail({
+          email: oldEmail,
+          username: currentUser.displayName,
+          actionType: 'email_changed',
+          oldEmail,
+          newEmail: updatedUser.email
+        }).catch(() => {});
+      }
+
+      setIsEmailVerifiedState(true);
+      setIsEmailChangeModalOpen(false);
+      setEmailChangeDevOtp(null);
+      setEmail(updatedUser.email);
+      setInfoSuccess(true);
+      setTimeout(() => setInfoSuccess(false), 3500);
+    } catch {
+      setEmailChangeOtpError('تعذر الاتصال بالخادم لتأكيد تغيير البريد الإلكتروني.');
+    }
   };
 
-  const handleResendEmailChangeOtp = () => {
+  const handleResendEmailChangeOtp = async () => {
     if (!pendingNewEmail) return;
     if (emailChangeOtpCooldown > 0) {
       setEmailChangeOtpNotice(`يرجى الانتظار ${emailChangeOtpCooldown} ثانية قبل إعادة إرسال رمز جديد.`);
       return;
     }
-    const code = Math.floor(100000 + Math.random() * 900000).toString();
-    setSentEmailChangeOtp(code);
     setIsSendingEmailChangeOtp(true);
-    setEmailChangeOtpCooldown(60);
-    const targetEmail = currentUser.email ? currentUser.email : pendingNewEmail;
-    sendSecurityAlertEmail({
-      email: targetEmail,
-      username: displayName.trim() || currentUser.displayName,
-      actionType: 'email_change_requested',
-      oldEmail: currentUser.email || pendingNewEmail,
-      newEmail: pendingNewEmail,
-      otpCode: code
-    }).then(res => {
-      setIsSendingEmailChangeOtp(false);
-      if (!res.success) {
-        setEmailChangeOtpError(res.message || 'تعذر إعادة إرسال رمز التحقق إلى بريدك الإلكتروني.');
+    setEmailChangeOtpError(null);
+    try {
+      const res = await fetch('/api/auth/change-email/request-otp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ newEmail: pendingNewEmail })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data?.success === false) {
+        if (data?.remainingSeconds) setEmailChangeOtpCooldown(Number(data.remainingSeconds) || 60);
+        setEmailChangeOtpError(data?.message || 'تعذر إعادة إرسال رمز التحقق.');
         setEmailChangeOtpNotice(null);
       } else {
-        setEmailChangeOtpNotice('تمت إعادة إرسال رمز التحقق الأمني بنجاح إلى بريدك الإلكتروني.');
+        setEmailChangeOtpCooldown(Number(data?.cooldownSeconds) || 60);
+        setEmailChangeDevOtp(typeof data?.devPreviewCode === 'string' ? data.devPreviewCode : null);
+        setEmailChangeOtpNotice(data?.message || 'تمت إعادة إرسال رمز التحقق الأمني بنجاح.');
         setEmailChangeOtpError(null);
       }
-    }).catch(() => {
-      setIsSendingEmailChangeOtp(false);
-      setEmailChangeOtpError('تعذر الاتصال بخادم إرسال البريد الإلكتروني.');
+    } catch {
+      setEmailChangeOtpError('تعذر الاتصال بالخادم.');
       setEmailChangeOtpNotice(null);
-    });
+    } finally {
+      setIsSendingEmailChangeOtp(false);
+    }
   };
 
-  // Save Security & Password
-  const handleSaveSecurity = (e: React.FormEvent) => {
+  // Save Security & Password via server-side scrypt verification & session rotation
+  const handleSaveSecurity = async (e: React.FormEvent) => {
     e.preventDefault();
     setSecurityError(null);
     setSecuritySuccess(false);
 
-    // If user already has an existing password, verify old password
-    const hasExistingPassword = Boolean(currentUser.password);
-    if (hasExistingPassword) {
-      if (!oldPassword || oldPassword !== currentUser.password) {
-        setSecurityError('كلمة المرور الحالية غير صحيحة! يرجى إدخال كلمة المرور السابقة لتأكيد هويتك.');
-        return;
-      }
+    const hasExistingPassword = Boolean(currentUser.hasPassword ?? currentUser.password);
+    if (hasExistingPassword && !oldPassword) {
+      setSecurityError('يرجى إدخال كلمة المرور الحالية لتأكيد هويتك.');
+      return;
     }
 
-    if (newPassword.length < 6) {
-      setSecurityError('كلمة المرور الجديدة يجب أن تكون 6 أحرف على الأقل.');
+    const pwCheck = validatePasswordStrength(newPassword, {
+      username: currentUser.username,
+      email: currentUser.email
+    });
+    if (!pwCheck.valid) {
+      setSecurityError(pwCheck.reason || 'كلمة المرور الجديدة يجب أن تتكون من 8 إلى 64 حرفاً وتحتوي على أحرف وأرقام ورمز.');
       return;
     }
     if (hasExistingPassword && newPassword === oldPassword) {
@@ -567,15 +898,292 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       return;
     }
 
-    onUpdateProfile({
-      password: newPassword
-    });
+    try {
+      const payload: Record<string, string> = {
+        userId: currentUser.id,
+        oldPassword,
+        newPassword,
+        confirmPassword
+      };
+      if (pwTotpCode.trim()) payload.totpCode = pwTotpCode.trim();
+      const res = await fetch('/api/auth/change-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json().catch(() => ({}));
+      if (data?.requires2FA) {
+        setPwRequires2FA(true);
+        setSecurityError(data?.message || 'يرجى إدخال رمز التحقق الثنائي (2FA) لتأكيد تغيير كلمة المرور.');
+        return;
+      }
+      if (!res.ok || data?.success === false || !data?.user) {
+        setSecurityError(data?.message || 'تعذر تحديث كلمة المرور. يرجى التحقق من البيانات والمحاولة مجدداً.');
+        return;
+      }
 
-    setSecuritySuccess(true);
-    setOldPassword('');
-    setNewPassword('');
-    setConfirmPassword('');
-    setTimeout(() => setSecuritySuccess(false), 3500);
+      if (onAuthUserUpdated) {
+        onAuthUserUpdated(data.user as User, { newPassword });
+      } else {
+        onUpdateProfile({ hasPassword: true });
+      }
+
+      setSecuritySuccess(true);
+      setOldPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      setPwTotpCode('');
+      setPwRequires2FA(false);
+      setTimeout(() => setSecuritySuccess(false), 3500);
+    } catch {
+      setSecurityError('تعذر الاتصال بالخادم لتحديث كلمة المرور.');
+    }
+  };
+
+  const handleSendPwChangeEmailOtp = async () => {
+    setSecurityError(null);
+    setPwResetNotice(null);
+    setIsSendingPwResetOtp(true);
+    try {
+      const res = await fetch('/api/auth/send-reset-otp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ email: currentUser.email })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setSecurityError(data?.message || 'تعذر إرسال رمز الاستعادة إلى بريدك الإلكتروني.');
+        return;
+      }
+      setPwResetStep('confirm');
+      setPwResetDevCode(typeof data?.devPreviewCode === 'string' ? data.devPreviewCode : null);
+      setPwResetNotice(data?.message || 'تم إرسال رمز إعادة التعيين إلى بريدك الإلكتروني.');
+    } catch {
+      setSecurityError('تعذر الاتصال بالخادم لإرسال الرمز.');
+    } finally {
+      setIsSendingPwResetOtp(false);
+    }
+  };
+
+  const handleConfirmPwChangeEmailOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSecurityError(null);
+    setSecuritySuccess(false);
+    const otpNorm = normalizeOtpDigits(pwResetOtp);
+    if (otpNorm.length !== 6) {
+      setSecurityError('يرجى إدخال رمز التحقق المكون من 6 أرقام.');
+      return;
+    }
+    const pwCheck = validatePasswordStrength(newPassword, { username: currentUser.username, email: currentUser.email });
+    if (!pwCheck.valid) {
+      setSecurityError(pwCheck.reason || 'كلمة المرور الجديدة ضعيفة.');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setSecurityError('كلمة المرور وتأكيدها غير متطابقين.');
+      return;
+    }
+    try {
+      const payload: Record<string, string> = {
+        email: currentUser.email,
+        otpCode: otpNorm,
+        newPassword,
+        confirmPassword
+      };
+      if (pwTotpCode.trim()) payload.totpCode = pwTotpCode.trim();
+      const res = await fetch('/api/auth/reset-password-with-otp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json().catch(() => ({}));
+      if (data?.requires2FA) {
+        setPwRequires2FA(true);
+        setSecurityError(data?.message || 'يرجى إدخال رمز التحقق الثنائي (2FA) لإتمام التحديث.');
+        return;
+      }
+      if (!res.ok || data?.success === false) {
+        setSecurityError(data?.message || 'تعذر تغيير كلمة المرور عبر رمز البريد.');
+        return;
+      }
+      setSecuritySuccess(true);
+      setPwResetOtp('');
+      setPwResetStep('send');
+      setPwResetDevCode(null);
+      setPwResetNotice(null);
+      setNewPassword('');
+      setConfirmPassword('');
+      setPwTotpCode('');
+      setPwRequires2FA(false);
+      setTimeout(() => setSecuritySuccess(false), 3500);
+    } catch {
+      setSecurityError('تعذر الاتصال بالخادم لتحديث كلمة المرور.');
+    }
+  };
+
+  const handleLoadSessions = async () => {
+    setIsSessionsLoading(true);
+    setSessionsMsg(null);
+    try {
+      const res = await fetch('/api/auth/sessions', { credentials: 'include' });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && Array.isArray(data?.sessions)) {
+        setActiveSessions(data.sessions);
+      }
+    } catch {
+      setSessionsMsg('تعذر تحميل الجلسات النشطة.');
+    } finally {
+      setIsSessionsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activeTab === 'security') {
+      handleLoadSessions();
+    }
+  }, [activeTab]);
+
+  const handleLogoutAllDevices = async () => {
+    setSessionsMsg(null);
+    try {
+      const res = await fetch('/api/auth/logout-all', {
+        method: 'POST',
+        credentials: 'include'
+      });
+      if (res.ok) {
+        setSessionsMsg('تم تسجيل الخروج من جميع الأجهزة الأخرى.');
+        if (onLogout) onLogout();
+      }
+    } catch {
+      setSessionsMsg('تعذر تسجيل الخروج من جميع الأجهزة حالياً.');
+    }
+  };
+
+  const handle2FASetup = async () => {
+    setTwoFactorErr(null);
+    setTwoFactorMsg(null);
+    setTwoFactorBackupCodes(null);
+    setIs2FALoading(true);
+    try {
+      const res = await fetch('/api/auth/2fa/setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ password: twoFactorPasswordInput || undefined })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data?.success === false) {
+        setTwoFactorErr(data?.message || 'تعذر تهيئة المصادقة الثنائية.');
+        return;
+      }
+      setTwoFactorSetupData({ secret: data.secret, otpauthUrl: data.otpauthUrl });
+      setTwoFactorMsg('أضف المفتاح التالي إلى تطبيق المصادقة ثم أدخل الرمز المكون من 6 أرقام للتفعيل.');
+    } catch {
+      setTwoFactorErr('تعذر الاتصال بالخادم.');
+    } finally {
+      setIs2FALoading(false);
+    }
+  };
+
+  const handle2FAEnable = async () => {
+    setTwoFactorErr(null);
+    setTwoFactorMsg(null);
+    setIs2FALoading(true);
+    try {
+      const res = await fetch('/api/auth/2fa/enable', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ totpCode: twoFactorCodeInput.trim() })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data?.success === false) {
+        setTwoFactorErr(data?.message || 'رمز التحقق غير صحيح.');
+        return;
+      }
+      setTwoFactorSetupData(null);
+      setTwoFactorCodeInput('');
+      setTwoFactorPasswordInput('');
+      if (Array.isArray(data?.backupCodes)) setTwoFactorBackupCodes(data.backupCodes);
+      setTwoFactorMsg('تم تفعيل المصادقة الثنائية بنجاح! احتفظ برموز الاسترداد في مكان آمن.');
+      if (onAuthUserUpdated && data?.user) onAuthUserUpdated(data.user as User);
+      else onUpdateProfile({ twoFactorEnabled: true });
+    } catch {
+      setTwoFactorErr('تعذر الاتصال بالخادم.');
+    } finally {
+      setIs2FALoading(false);
+    }
+  };
+
+  const handle2FADisable = async () => {
+    setTwoFactorErr(null);
+    setTwoFactorMsg(null);
+    setIs2FALoading(true);
+    try {
+      const res = await fetch('/api/auth/2fa/disable', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          password: twoFactorPasswordInput,
+          totpCode: twoFactorCodeInput.trim()
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data?.success === false) {
+        setTwoFactorErr(data?.message || 'تعذر تعطيل المصادقة الثنائية.');
+        return;
+      }
+      setTwoFactorBackupCodes(null);
+      setTwoFactorCodeInput('');
+      setTwoFactorPasswordInput('');
+      setTwoFactorMsg('تم تعطيل المصادقة الثنائية بنجاح.');
+      if (onAuthUserUpdated && data?.user) onAuthUserUpdated(data.user as User);
+      else onUpdateProfile({ twoFactorEnabled: false });
+    } catch {
+      setTwoFactorErr('تعذر الاتصال بالخادم.');
+    } finally {
+      setIs2FALoading(false);
+    }
+  };
+
+  const handleSaveSecurityLock = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLockErr(null);
+    setLockMsg(null);
+    if (!lockPin && !lockPattern) {
+      setLockErr('يرجى إدخال رمز PIN (4-8 أرقام) أو نمط أمان (4 نقاط على الأقل).');
+      return;
+    }
+    setIsLockSaving(true);
+    try {
+      const payload: Record<string, string> = { password: lockPassword };
+      if (lockPin.trim()) payload.pinCode = lockPin.trim();
+      if (lockPattern.trim()) payload.patternPath = lockPattern.trim();
+      const res = await fetch('/api/auth/update-profile', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data?.success === false) {
+        setLockErr(data?.message || 'تعذر حفظ قفل الأمان. تحقق من كلمة المرور وصيغة الرمز/النمط.');
+        return;
+      }
+      setLockPin('');
+      setLockPattern('');
+      setLockPassword('');
+      setLockMsg('تم حفظ إعدادات قفل الأمان بنجاح على الخادم.');
+      if (onAuthUserUpdated && data?.user) onAuthUserUpdated(data.user as User);
+    } catch {
+      setLockErr('تعذر الاتصال بالخادم.');
+    } finally {
+      setIsLockSaving(false);
+    }
   };
 
   const handleSendEmailOtp = async () => {
@@ -587,29 +1195,25 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     setIsSendingOtp(true);
     setEmailOtpError(null);
     setOtpServerMsg(null);
-    setEmailVerifyOtpCooldown(60);
-
-    const generatedCode = Math.floor(100000 + Math.random() * 900000).toString();
-    setSentOtpCode(generatedCode);
-    const targetEmail = (currentUser.email || email || '').trim();
+    setEmailVerifyDevOtp(null);
 
     try {
-      const response = await fetch('/api/email/send-otp', {
+      const response = await fetch('/api/auth/email/send-verify-otp', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          email: targetEmail,
-          otpCode: generatedCode,
-          username: displayName.trim() || currentUser.displayName
-        })
+        credentials: 'include',
+        body: JSON.stringify({})
       });
 
       const data = await response.json().catch(() => ({}));
-      if (data && data.success === false) {
-        setEmailOtpError(data.message || 'تعذر إرسال رمز التحقق إلى بريدك الإلكتروني. يرجى التأكد من إعدادات البريد.');
+      if (!response.ok || (data && data.success === false)) {
+        if (data?.remainingSeconds) setEmailVerifyOtpCooldown(Number(data.remainingSeconds) || 60);
+        setEmailOtpError(data?.message || 'تعذر إرسال رمز التحقق إلى بريدك الإلكتروني.');
         setOtpServerMsg(null);
-      } else if (data && data.message) {
-        setOtpServerMsg(data.message);
+      } else {
+        setEmailVerifyOtpCooldown(Number(data?.cooldownSeconds) || 60);
+        setEmailVerifyDevOtp(typeof data?.devPreviewCode === 'string' ? data.devPreviewCode : null);
+        if (data?.message) setOtpServerMsg(data.message);
         setEmailOtpError(null);
       }
     } catch (err: any) {
@@ -622,20 +1226,42 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     }
   };
 
-  const handleVerifyEmailOtp = () => {
+  const handleVerifyEmailOtp = async () => {
+    setEmailOtpError(null);
     const trimmed = emailOtp.trim();
-    if (!sentOtpCode || trimmed !== sentOtpCode) {
-      setEmailOtpError('رمز التحقق غير صحيح أو منتهي الصلاحية. يرجى كتابة الرمز المكون من 6 أرقام المرسل إلى بريدك الإلكتروني.');
+    if (!trimmed) {
+      setEmailOtpError('يرجى إدخال رمز التحقق المكون من 6 أرقام.');
       return;
     }
-    setIsEmailVerifiedState(true);
-    onUpdateProfile({ isEmailVerified: true });
-    setEmailVerifySuccess(true);
-    setTimeout(() => {
-      setShowEmailVerifyModal(false);
-      setEmailVerifySuccess(false);
-      setEmailOtp('');
-    }, 1500);
+    try {
+      const res = await fetch('/api/auth/email/confirm-verify-otp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ otpCode: trimmed })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data?.success === false || !data?.user) {
+        setEmailOtpError(data?.message || 'رمز التحقق غير صحيح أو منتهي الصلاحية.');
+        return;
+      }
+
+      setIsEmailVerifiedState(true);
+      setEmailVerifyDevOtp(null);
+      if (onAuthUserUpdated) {
+        onAuthUserUpdated(data.user as User);
+      } else {
+        onUpdateProfile({ isEmailVerified: true });
+      }
+      setEmailVerifySuccess(true);
+      setTimeout(() => {
+        setShowEmailVerifyModal(false);
+        setEmailVerifySuccess(false);
+        setEmailOtp('');
+      }, 1500);
+    } catch {
+      setEmailOtpError('تعذر الاتصال بالخادم لتأكيد رمز التحقق.');
+    }
   };
 
   // Save and Validate Credit Card with strict anti-dummy validation
@@ -688,8 +1314,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       return;
     }
 
-    // Require Email OTP verification before saving/updating the card!
-    const code = Math.floor(100000 + Math.random() * 900000).toString();
+    // Require Email OTP verification before saving/updating the card! (CSPRNG)
+    const randArr = new Uint32Array(1);
+    crypto.getRandomValues(randArr);
+    const code = String(100000 + (randArr[0] % 900000));
     setSentCardOtp(code);
     setPendingCardData(newCard);
     setCardOtpAction('save');
@@ -1578,22 +2206,99 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             </p>
           </div>
 
-          <form onSubmit={handleSaveSecurity} className="space-y-4 text-xs max-w-lg">
-            {Boolean(currentUser.password) ? (
-              <div>
-                <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">كلمة المرور الحالية:</label>
-                <input
-                  type={showPassword ? 'text' : 'password'}
-                  value={oldPassword}
-                  onChange={(e) => setOldPassword(e.target.value)}
-                  placeholder="••••••••"
-                  className="w-full px-3 py-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500"
-                  required
-                />
-              </div>
+          <div className="flex rounded-xl bg-slate-100 dark:bg-slate-800 p-1 max-w-lg border border-slate-200/80 dark:border-slate-700/80">
+            <button
+              type="button"
+              onClick={() => {
+                setPwChangeMode('old_password');
+                setSecurityError(null);
+              }}
+              className={`flex-1 py-2 text-xs font-bold rounded-lg transition ${
+                pwChangeMode === 'old_password'
+                  ? 'bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              عبر كلمة المرور القديمة
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setPwChangeMode('email_otp');
+                setSecurityError(null);
+              }}
+              className={`flex-1 py-2 text-xs font-bold rounded-lg transition ${
+                pwChangeMode === 'email_otp'
+                  ? 'bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              عبر الإيميل
+            </button>
+          </div>
+
+          <form
+            onSubmit={pwChangeMode === 'old_password' ? handleSaveSecurity : handleConfirmPwChangeEmailOtp}
+            className="space-y-4 text-xs max-w-lg"
+          >
+            {pwChangeMode === 'old_password' ? (
+              Boolean(currentUser.hasPassword ?? currentUser.password) ? (
+                <div>
+                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">كلمة المرور الحالية:</label>
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    value={oldPassword}
+                    onChange={(e) => setOldPassword(e.target.value)}
+                    placeholder="••••••••"
+                    className="w-full px-3 py-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500"
+                    required
+                  />
+                </div>
+              ) : (
+                <div className="p-3 bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-900 rounded-xl text-indigo-800 dark:text-indigo-300 text-xs">
+                  ℹ️ تم تسجيل حسابك عبر <strong>Google</strong>؛ يمكنك تعيين كلمة مرور جديدة ومباشرة لحسابك دون الحاجة لكلمة مرور سابقة.
+                </div>
+              )
             ) : (
-              <div className="p-3 bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-900 rounded-xl text-indigo-800 dark:text-indigo-300 text-xs">
-                ℹ️ تم تسجيل حسابك عبر <strong>Google</strong>؛ يمكنك تعيين كلمة مرور جديدة ومباشرة لحسابك دون الحاجة لكلمة مرور سابقة.
+              <div className="space-y-3 p-3.5 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-2xl">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-slate-600 dark:text-slate-300">
+                    سيُرسل رمز التحقق إلى: <span className="font-mono font-bold">{currentUser.email}</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleSendPwChangeEmailOtp}
+                    disabled={isSendingPwResetOtp}
+                    className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-[11px] font-bold shrink-0 disabled:opacity-50"
+                  >
+                    {isSendingPwResetOtp ? 'جاري الإرسال...' : pwResetStep === 'confirm' ? 'إعادة الإرسال' : 'إرسال الرمز'}
+                  </button>
+                </div>
+                {pwResetNotice && (
+                  <p className="text-[11px] text-indigo-700 dark:text-indigo-300">{pwResetNotice}</p>
+                )}
+                {pwResetDevCode && (
+                  <div className="p-2 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 rounded-xl text-amber-800 dark:text-amber-200 text-[11px] flex items-center justify-between">
+                    <span>رمز التحقق التجريبي:</span>
+                    <span className="font-mono font-black tracking-widest select-all">{pwResetDevCode}</span>
+                  </div>
+                )}
+                {pwResetStep === 'confirm' && (
+                  <div>
+                    <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">رمز التحقق (6 أرقام):</label>
+                    <input
+                      type="text"
+                      dir="ltr"
+                      inputMode="numeric"
+                      maxLength={24}
+                      value={pwResetOtp}
+                      onChange={(e) => setPwResetOtp(e.target.value)}
+                      placeholder="000000"
+                      className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl text-center font-mono font-bold tracking-[0.3em] outline-none focus:ring-2 focus:ring-indigo-500"
+                      required
+                    />
+                  </div>
+                )}
               </div>
             )}
 
@@ -1604,7 +2309,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   type={showPassword ? 'text' : 'password'}
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
-                  placeholder="6 أحرف على الأقل"
+                  placeholder="8 أحرف على الأقل مع أرقام ورمز"
                   className="w-full px-3 py-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl outline-none focus:ring-2 focus:ring-indigo-500"
                   required
                 />
@@ -1648,6 +2353,23 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               />
             </div>
 
+            {pwRequires2FA && (
+              <div>
+                <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  رمز التحقق الثنائي (2FA) أو رمز الاسترداد:
+                </label>
+                <input
+                  type="text"
+                  dir="ltr"
+                  value={pwTotpCode}
+                  onChange={(e) => setPwTotpCode(e.target.value)}
+                  placeholder="123456"
+                  className="w-full px-3 py-2.5 bg-slate-50 dark:bg-slate-800 border border-indigo-300 dark:border-indigo-700 rounded-xl text-center font-mono outline-none focus:ring-2 focus:ring-indigo-500"
+                  required
+                />
+              </div>
+            )}
+
             {securityError && (
               <div className="p-3 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900 rounded-xl text-rose-700 dark:text-rose-300 flex items-center gap-2">
                 <AlertTriangle className="w-4 h-4 shrink-0" />
@@ -1664,12 +2386,208 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
             <button
               type="submit"
-              className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold px-6 py-2.5 rounded-xl shadow-md transition flex items-center gap-1.5"
+              disabled={pwChangeMode === 'email_otp' && pwResetStep !== 'confirm'}
+              className="bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-bold px-6 py-2.5 rounded-xl shadow-md transition flex items-center gap-1.5"
             >
               <KeyRound className="w-4 h-4" />
-              <span>{Boolean(currentUser.password) ? 'تحديث كلمة المرور' : 'تعيين كلمة المرور'}</span>
+              <span>{Boolean(currentUser.hasPassword ?? currentUser.password) ? 'تحديث كلمة المرور' : 'تعيين كلمة المرور'}</span>
             </button>
           </form>
+
+          {/* 2FA (TOTP + Backup Codes) Card */}
+          <div className="pt-6 border-t border-slate-100 dark:border-slate-800 space-y-3 max-w-lg text-xs">
+            <div className="flex items-center justify-between">
+              <h4 className="font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                <Shield className="w-4 h-4 text-indigo-500" />
+                <span>المصادقة الثنائية (2FA / TOTP)</span>
+              </h4>
+              <span className={`px-2.5 py-1 rounded-lg text-[10px] font-bold ${
+                currentUser.twoFactorEnabled
+                  ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
+              }`}>
+                {currentUser.twoFactorEnabled ? 'مفعّلة' : 'غير مفعّلة'}
+              </span>
+            </div>
+
+            {!currentUser.twoFactorEnabled ? (
+              <div className="space-y-2.5">
+                <input
+                  type="password"
+                  value={twoFactorPasswordInput}
+                  onChange={(e) => setTwoFactorPasswordInput(e.target.value)}
+                  placeholder="كلمة المرور الحالية لتهيئة 2FA"
+                  className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl outline-none"
+                />
+                {!twoFactorSetupData ? (
+                  <button
+                    type="button"
+                    onClick={handle2FASetup}
+                    disabled={is2FALoading}
+                    className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-bold disabled:opacity-50"
+                  >
+                    إعداد المصادقة الثنائية
+                  </button>
+                ) : (
+                  <div className="space-y-2 p-3 bg-indigo-50/70 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 rounded-xl">
+                    <p className="text-[11px] text-indigo-800 dark:text-indigo-200">
+                      المفتاح السري (أضفه في تطبيق المصادقة):
+                    </p>
+                    <div dir="ltr" className="font-mono font-bold text-xs bg-white dark:bg-slate-900 p-2 rounded-lg select-all break-all">
+                      {twoFactorSetupData.secret}
+                    </div>
+                    <input
+                      type="text"
+                      dir="ltr"
+                      value={twoFactorCodeInput}
+                      onChange={(e) => setTwoFactorCodeInput(e.target.value)}
+                      placeholder="أدخل رمز 6 أرقام من التطبيق"
+                      className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl font-mono text-center"
+                    />
+                    <button
+                      type="button"
+                      onClick={handle2FAEnable}
+                      disabled={is2FALoading}
+                      className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold disabled:opacity-50"
+                    >
+                      تفعيل 2FA
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    type="password"
+                    value={twoFactorPasswordInput}
+                    onChange={(e) => setTwoFactorPasswordInput(e.target.value)}
+                    placeholder="كلمة المرور الحالية"
+                    className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl outline-none"
+                  />
+                  <input
+                    type="text"
+                    dir="ltr"
+                    value={twoFactorCodeInput}
+                    onChange={(e) => setTwoFactorCodeInput(e.target.value)}
+                    placeholder="رمز 2FA أو استرداد"
+                    className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl font-mono text-center outline-none"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={handle2FADisable}
+                  disabled={is2FALoading}
+                  className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl font-bold disabled:opacity-50"
+                >
+                  تعطيل المصادقة الثنائية
+                </button>
+              </div>
+            )}
+
+            {twoFactorBackupCodes && (
+              <div className="p-3 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 rounded-xl space-y-2">
+                <p className="text-[11px] font-bold text-amber-800 dark:text-amber-200">
+                  رموز الاسترداد الاحتياطية (تظهر مرة واحدة فقط — احفظها الآن):
+                </p>
+                <div dir="ltr" className="grid grid-cols-2 gap-1.5 font-mono text-[11px]">
+                  {twoFactorBackupCodes.map((c) => (
+                    <span key={c} className="bg-white dark:bg-slate-900 px-2 py-1 rounded text-center select-all border border-amber-200/70 dark:border-amber-800/70">
+                      {c}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+            {twoFactorErr && <p className="text-[11px] text-rose-600 dark:text-rose-400">{twoFactorErr}</p>}
+            {twoFactorMsg && <p className="text-[11px] text-emerald-600 dark:text-emerald-400">{twoFactorMsg}</p>}
+          </div>
+
+          {/* Security Lock (PIN / Pattern) Card */}
+          <form onSubmit={handleSaveSecurityLock} className="pt-6 border-t border-slate-100 dark:border-slate-800 space-y-3 max-w-lg text-xs">
+            <h4 className="font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+              <Lock className="w-4 h-4 text-indigo-500" />
+              <span>قفل الأمان السريع (PIN / النمط)</span>
+            </h4>
+            <div className="grid grid-cols-2 gap-2">
+              <input
+                type="password"
+                dir="ltr"
+                inputMode="numeric"
+                value={lockPin}
+                onChange={(e) => setLockPin(e.target.value)}
+                placeholder="رمز PIN (4-8 أرقام)"
+                className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl outline-none"
+              />
+              <input
+                type="password"
+                dir="ltr"
+                value={lockPattern}
+                onChange={(e) => setLockPattern(e.target.value)}
+                placeholder="النمط مثل 0-1-2-5"
+                className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl outline-none"
+              />
+            </div>
+            <input
+              type="password"
+              value={lockPassword}
+              onChange={(e) => setLockPassword(e.target.value)}
+              placeholder="كلمة المرور الحالية للتأكيد"
+              className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl outline-none"
+              required
+            />
+            <button
+              type="submit"
+              disabled={isLockSaving}
+              className="px-4 py-2 bg-slate-800 dark:bg-slate-700 hover:bg-slate-900 text-white rounded-xl font-bold disabled:opacity-50"
+            >
+              {isLockSaving ? 'جاري الحفظ...' : 'حفظ قفل الأمان'}
+            </button>
+            {lockErr && <p className="text-[11px] text-rose-600 dark:text-rose-400">{lockErr}</p>}
+            {lockMsg && <p className="text-[11px] text-emerald-600 dark:text-emerald-400">{lockMsg}</p>}
+          </form>
+
+          {/* Active Sessions Card */}
+          <div className="pt-6 border-t border-slate-100 dark:border-slate-800 space-y-3 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <h4 className="font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                <Smartphone className="w-4 h-4 text-indigo-500" />
+                <span>الجلسات النشطة ({activeSessions.length})</span>
+              </h4>
+              <button
+                type="button"
+                onClick={handleLogoutAllDevices}
+                className="px-3 py-1.5 bg-slate-100 dark:bg-slate-800 hover:bg-rose-50 dark:hover:bg-rose-950/50 text-rose-600 dark:text-rose-400 border border-slate-200 dark:border-slate-700 rounded-xl font-bold text-[11px] flex items-center gap-1"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span>تسجيل الخروج من جميع الأجهزة</span>
+              </button>
+            </div>
+            {isSessionsLoading ? (
+              <p className="text-[11px] text-slate-400">جاري تحميل الجلسات...</p>
+            ) : activeSessions.length > 0 ? (
+              <div className="space-y-2 max-w-lg">
+                {activeSessions.map((s) => (
+                  <div key={s.id} className="p-2.5 bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-xl flex items-center justify-between gap-2">
+                    <div className="truncate">
+                      <p className="font-bold text-[11px] text-slate-800 dark:text-slate-200 truncate">
+                        {s.userAgent || 'متصفح غير معروف'}
+                      </p>
+                      <p className="text-[10px] text-slate-400 font-mono">
+                        {s.deviceId}
+                      </p>
+                    </div>
+                    {s.isCurrent && (
+                      <span className="px-2 py-0.5 bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 rounded text-[10px] font-bold shrink-0">
+                        الجلسة الحالية
+                      </span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : null}
+            {sessionsMsg && <p className="text-[11px] text-indigo-600 dark:text-indigo-400">{sessionsMsg}</p>}
+          </div>
 
           {/* Section 2: Email Verification Suite */}
           <div className="pt-6 border-t border-slate-100 dark:border-slate-800 space-y-3">
@@ -1716,6 +2634,324 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             )}
           </div>
 
+          {/* Section 3: Danger Zone — Permanent Account Deletion */}
+          <div className="pt-6 border-t border-slate-100 dark:border-slate-800">
+            <div className="p-5 bg-rose-50/70 dark:bg-rose-950/25 border border-rose-200 dark:border-rose-900/60 rounded-2xl space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <h4 className="text-sm font-bold text-rose-800 dark:text-rose-300 flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
+                    <span>منطقة الخطر — حذف الحساب نهائياً</span>
+                  </h4>
+                  <p className="text-xs text-rose-700/80 dark:text-rose-300/80 leading-relaxed max-w-xl">
+                    يمكنك حذف حسابك نهائياً في أي وقت دون أي قيود أو شروط مسبقة. لحماية حسابك، يتم التحقق عبر كلمة المرور ورمز التحقق (OTP) المرسل إلى بريدك الإلكتروني، كما يمكنك تنزيل نسخة احتياطية آمنة من بياناتك قبل التأكيد.
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  data-testid="open-delete-account-btn"
+                  onClick={handleOpenDeleteAccountModal}
+                  className="px-4 py-2.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold shadow-sm transition flex items-center justify-center gap-2 shrink-0 cursor-pointer"
+                >
+                  <Trash2 className="w-4 h-4" />
+                  <span>حذف الحساب نهائياً</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Delete Account Confirmation Modal (Password + Email OTP + Safe Backup) */}
+          {isDeleteAccountModalOpen && (
+            <div
+              className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6 bg-black/65 backdrop-blur-xs animate-fadeIn overflow-y-auto"
+              onClick={handleCloseDeleteAccountModal}
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="delete-account-modal-title"
+            >
+              <div
+                className="bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-900/70 rounded-3xl max-w-md w-full p-6 text-slate-900 dark:text-slate-100 space-y-5 shadow-2xl my-auto mx-auto relative"
+                onClick={(e) => e.stopPropagation()}
+              >
+                {/* Hidden Anti-Bot Honeypot Field */}
+                <input
+                  type="text"
+                  name="fax_number"
+                  value={deleteHoneypot}
+                  onChange={(e) => setDeleteHoneypot(e.target.value)}
+                  tabIndex={-1}
+                  autoComplete="off"
+                  aria-hidden="true"
+                  className="sr-only opacity-0 pointer-events-none h-0 w-0 absolute"
+                />
+
+                {/* Header */}
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-2xl bg-rose-100 dark:bg-rose-950/80 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+                      <Trash2 className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <h3 id="delete-account-modal-title" className="font-bold text-sm text-slate-900 dark:text-white">
+                        تأكيد حذف الحساب نهائياً
+                      </h3>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {deleteStep === 'verify'
+                          ? 'الخطوة 1 من 2: تأكيد الهوية'
+                          : 'الخطوة 2 من 2: التحقق عبر البريد (OTP)'}
+                      </p>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleCloseDeleteAccountModal}
+                    disabled={isDeletingAccount || isRequestingDeleteOtp}
+                    className="p-1.5 rounded-xl text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition disabled:opacity-40 disabled:cursor-not-allowed"
+                    aria-label="إغلاق"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {/* Safe Pre-Delete Backup Banner */}
+                <div className="flex items-center justify-between gap-3 p-3 bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-2xl">
+                  <div className="space-y-0.5">
+                    <p className="text-xs font-bold text-slate-800 dark:text-slate-200">نسخة احتياطية آمنة</p>
+                    <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                      تنزيل ملف JSON ببياناتك دون كلمة المرور أو البطاقة
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="delete-account-backup-btn"
+                    onClick={handleExportSafeBackup}
+                    disabled={isDeletingAccount}
+                    className="px-3 py-1.5 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-[11px] font-bold transition flex items-center gap-1.5 shrink-0 disabled:opacity-50"
+                  >
+                    {backupDownloaded ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-emerald-500" />
+                        <span>تم التنزيل</span>
+                      </>
+                    ) : (
+                      <>
+                        <Download className="w-3.5 h-3.5" />
+                        <span>تصدير JSON</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                {deletePreflightLoading ? (
+                  <div className="py-6 text-center text-xs text-slate-500 dark:text-slate-400 flex items-center justify-center gap-2">
+                    <RefreshCw className="w-4 h-4 animate-spin text-rose-500" />
+                    <span>جاري التحقق من إعدادات الحماية...</span>
+                  </div>
+                ) : (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const hasEmail = deletePreflight ? deletePreflight.hasEmail : Boolean(currentUser.email);
+                      if (deleteStep === 'verify' && hasEmail) {
+                        handleRequestDeleteOtp();
+                      } else {
+                        handleConfirmDeleteAccount(e);
+                      }
+                    }}
+                    className="space-y-4 text-xs"
+                  >
+                    {/* Warning text */}
+                    <div className="p-3 bg-rose-50 dark:bg-rose-950/40 border border-rose-200/80 dark:border-rose-900/60 rounded-xl text-rose-800 dark:text-rose-300 text-[11px] leading-relaxed">
+                      تحذير: سيؤدي تأكيد الحذف أولاً إلى تسجيل الخروج الإجباري من جميع الأجهزة والتبويبات المفتوحة وإبطال الجلسات فوراً، ثم إزالة حسابك نهائياً مع إتاحة اسم المستخدم والبريد الإلكتروني لإعادة التسجيل لاحقاً.
+                    </div>
+
+                    {/* Password Verification Field */}
+                    {(deletePreflight ? deletePreflight.hasPassword : Boolean(currentUser.hasPassword ?? currentUser.password)) ? (
+                      <div className="space-y-1.5">
+                        <label className="block font-bold text-slate-700 dark:text-slate-300">
+                          كلمة المرور الحالية:
+                        </label>
+                        <div className="relative">
+                          <input
+                            type={showDeletePassword ? 'text' : 'password'}
+                            data-testid="delete-account-password-input"
+                            value={deletePassword}
+                            onChange={(e) => setDeletePassword(e.target.value)}
+                            disabled={isDeletingAccount || isRequestingDeleteOtp}
+                            placeholder="أدخل كلمة المرور الحالية لتأكيد هويتك"
+                            className="w-full px-3 py-2.5 pl-10 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl outline-none focus:ring-2 focus:ring-rose-500 disabled:opacity-60"
+                            autoComplete="current-password"
+                            required
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowDeletePassword(prev => !prev)}
+                            className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                            aria-label="إظهار أو إخفاء كلمة المرور"
+                          >
+                            {showDeletePassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="p-3 bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-900/60 rounded-xl text-indigo-800 dark:text-indigo-300 text-[11px]">
+                        تم تسجيل حسابك دون كلمة مرور محلية؛ سيتم تأكيد الحذف عبر رمز التحقق (OTP) المرسل إلى بريدك الإلكتروني فقط.
+                      </div>
+                    )}
+
+                    {/* Step 2: Email OTP Input */}
+                    {deleteStep === 'otp' && (
+                      <div className="space-y-3 pt-1">
+                        {deleteNotice && (
+                          <div className="p-2.5 bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800 rounded-xl text-indigo-700 dark:text-indigo-300 text-[11px] leading-relaxed">
+                            {deleteNotice}
+                          </div>
+                        )}
+
+                        {deleteDevPreviewCode && (
+                          <div
+                            data-testid="delete-account-dev-otp"
+                            className="p-2.5 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 rounded-xl text-amber-800 dark:text-amber-200 text-[11px] flex items-center justify-between gap-2"
+                          >
+                            <span>رمز التحقق التجريبي (معاينة محلية):</span>
+                            <span className="font-mono font-black text-sm tracking-widest select-all">
+                              {deleteDevPreviewCode}
+                            </span>
+                          </div>
+                        )}
+
+                        <div className="space-y-1.5">
+                          <label className="block font-bold text-slate-700 dark:text-slate-300">
+                            رمز التحقق (6 أرقام) المرسل إلى{' '}
+                            <span dir="ltr" className="font-mono text-rose-600 dark:text-rose-400">
+                              {deletePreflight?.maskedEmail || currentUser.email}
+                            </span>
+                          </label>
+                          <input
+                            type="text"
+                            dir="ltr"
+                            inputMode="numeric"
+                            maxLength={24}
+                            data-testid="delete-account-otp-input"
+                            value={deleteOtpInput}
+                            onChange={(e) => setDeleteOtpInput(e.target.value)}
+                            disabled={isDeletingAccount}
+                            placeholder="000000"
+                            className="w-full px-3 py-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-center text-lg font-mono font-bold tracking-[0.3em] outline-none focus:ring-2 focus:ring-rose-500 disabled:opacity-60"
+                            autoComplete="one-time-code"
+                            required
+                          />
+                        </div>
+
+                        <div className="flex items-center justify-between">
+                          <button
+                            type="button"
+                            disabled={isRequestingDeleteOtp || isDeletingAccount || deleteOtpCooldown > 0}
+                            onClick={handleRequestDeleteOtp}
+                            className="text-[11px] text-rose-600 dark:text-rose-400 hover:underline font-bold flex items-center gap-1.5 disabled:opacity-50 disabled:no-underline disabled:cursor-not-allowed"
+                          >
+                            <RefreshCw className={`w-3.5 h-3.5 ${isRequestingDeleteOtp ? 'animate-spin' : ''}`} />
+                            <span>
+                              {deleteOtpCooldown > 0
+                                ? `إعادة الإرسال بعد ${deleteOtpCooldown} ثانية`
+                                : 'إعادة إرسال رمز التحقق'}
+                            </span>
+                          </button>
+                          <span className="text-[10px] text-slate-400">صالح لمدة 15 دقيقة</span>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Optional 2FA / Backup Code input when enabled */}
+                    {deleteStep === 'otp' && deleteRequires2FA && (
+                      <div className="space-y-1.5">
+                        <label className="block font-bold text-slate-700 dark:text-slate-300">
+                          رمز التحقق الثنائي (2FA) أو رمز الاسترداد:
+                        </label>
+                        <input
+                          type="text"
+                          dir="ltr"
+                          data-testid="delete-account-totp-input"
+                          value={deleteTotpCode}
+                          onChange={(e) => setDeleteTotpCode(e.target.value)}
+                          disabled={isDeletingAccount}
+                          placeholder="123456 أو ABCD-EF12"
+                          className="w-full px-3 py-2.5 bg-slate-50 dark:bg-slate-800 border border-rose-300 dark:border-rose-700 rounded-xl text-center font-mono text-xs outline-none focus:ring-2 focus:ring-rose-500 disabled:opacity-60"
+                          required
+                        />
+                      </div>
+                    )}
+
+                    {/* Error banner */}
+                    {deleteError && (
+                      <div
+                        data-testid="delete-account-error"
+                        className="p-3 bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-900 rounded-xl text-rose-700 dark:text-rose-300 text-[11px] flex items-center gap-2"
+                      >
+                        <AlertTriangle className="w-4 h-4 shrink-0" />
+                        <span>{deleteError}</span>
+                      </div>
+                    )}
+
+                    {/* Action buttons */}
+                    <div className="flex gap-2.5 pt-2">
+                      {deleteStep === 'verify' && (deletePreflight ? deletePreflight.hasEmail : Boolean(currentUser.email)) ? (
+                        <button
+                          type="submit"
+                          data-testid="request-delete-otp-btn"
+                          disabled={isRequestingDeleteOtp || isDeletingAccount}
+                          className="flex-1 bg-rose-600 hover:bg-rose-700 text-white font-bold py-2.5 rounded-xl text-xs transition shadow-sm flex items-center justify-center gap-2 disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
+                        >
+                          {isRequestingDeleteOtp ? (
+                            <>
+                              <RefreshCw className="w-4 h-4 animate-spin" />
+                              <span>جاري إرسال الرمز...</span>
+                            </>
+                          ) : (
+                            <>
+                              <Mail className="w-4 h-4" />
+                              <span>إرسال رمز التحقق عبر البريد</span>
+                            </>
+                          )}
+                        </button>
+                      ) : (
+                        <button
+                          type="submit"
+                          data-testid="confirm-delete-account-btn"
+                          disabled={isDeletingAccount || isRequestingDeleteOtp}
+                          className="flex-1 bg-rose-600 hover:bg-rose-700 text-white font-bold py-2.5 rounded-xl text-xs transition shadow-sm flex items-center justify-center gap-2 disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
+                        >
+                          {isDeletingAccount ? (
+                            <>
+                              <RefreshCw className="w-4 h-4 animate-spin" />
+                              <span>جاري الحذف...</span>
+                            </>
+                          ) : (
+                            <>
+                              <Trash2 className="w-4 h-4" />
+                              <span>حذف الحساب نهائياً</span>
+                            </>
+                          )}
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={handleCloseDeleteAccountModal}
+                        disabled={isDeletingAccount || isRequestingDeleteOtp}
+                        className="px-4 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-bold py-2.5 rounded-xl text-xs transition disabled:opacity-50 disabled:cursor-not-allowed"
+                      >
+                        إلغاء
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* Email OTP Verification Modal */}
           {showEmailVerifyModal && (
             <div 
@@ -1749,6 +2985,18 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 {otpServerMsg && (
                   <div className="p-2.5 bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 rounded-xl text-indigo-700 dark:text-indigo-300 text-[11px] leading-relaxed">
                     📧 {otpServerMsg}
+                  </div>
+                )}
+
+                {emailVerifyDevOtp && (
+                  <div
+                    data-testid="email-verify-dev-otp"
+                    className="p-2.5 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 rounded-xl text-amber-800 dark:text-amber-200 text-[11px] flex items-center justify-between gap-2"
+                  >
+                    <span>رمز التحقق التجريبي (معاينة محلية):</span>
+                    <span className="font-mono font-black text-sm tracking-widest select-all">
+                      {emailVerifyDevOtp}
+                    </span>
                   </div>
                 )}
 
@@ -2506,6 +3754,18 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   </>
                 )}
               </p>
+
+              {emailChangeDevOtp && (
+                <div
+                  data-testid="email-change-dev-otp"
+                  className="p-2.5 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 rounded-xl text-amber-800 dark:text-amber-200 text-[11px] flex items-center justify-between gap-2"
+                >
+                  <span>رمز التحقق التجريبي (معاينة محلية):</span>
+                  <span className="font-mono font-black text-sm tracking-widest select-all">
+                    {emailChangeDevOtp}
+                  </span>
+                </div>
+              )}
 
               <div>
                 <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">

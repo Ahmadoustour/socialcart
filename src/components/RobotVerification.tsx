@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { ShieldCheck, CheckCircle2, RefreshCw, Lock } from 'lucide-react';
+import { generateSecureRandomHex } from '../utils/authSecurity';
 
 interface RobotVerificationProps {
   isVerified: boolean;
@@ -16,11 +17,13 @@ export const RobotVerification: React.FC<RobotVerificationProps> = ({
 }) => {
   const [isVerifying, setIsVerifying] = useState(false);
   const [tokenTime, setTokenTime] = useState<string | null>(null);
+  const [verifyError, setVerifyError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!isVerified) {
       setIsVerifying(false);
       setTokenTime(null);
+      setVerifyError(null);
     }
   }, [isVerified]);
 
@@ -35,16 +38,23 @@ export const RobotVerification: React.FC<RobotVerificationProps> = ({
     }
 
     setIsVerifying(true);
+    setVerifyError(null);
 
-    const rawToken = `hcaptcha_${Date.now()}_${Math.random().toString(36).substring(2, 11)}`;
+    const rawToken = `hcaptcha_${Date.now()}_${generateSecureRandomHex(6)}`;
 
     try {
-      // Simulate/call server security verification with anti-spam check
       const res = await fetch('/api/security/verify-captcha', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ token: rawToken, clientTimestamp: Date.now() })
       });
+
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        setVerifyError(errData?.message || 'تعذر التحقق الأمني، يرجى المحاولة مرة أخرى.');
+        setIsVerifying(false);
+        return;
+      }
 
       const now = new Date();
       const timeStr = now.toLocaleTimeString('ar-SA', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -52,12 +62,8 @@ export const RobotVerification: React.FC<RobotVerificationProps> = ({
       setIsVerifying(false);
       onVerify(rawToken);
     } catch {
-      // Graceful fallback
-      const now = new Date();
-      const timeStr = now.toLocaleTimeString('ar-SA', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-      setTokenTime(timeStr);
+      setVerifyError('تعذر الاتصال بالخادم لإتمام التحقق الأمني.');
       setIsVerifying(false);
-      onVerify(rawToken);
     }
   };
 
@@ -126,6 +132,11 @@ export const RobotVerification: React.FC<RobotVerificationProps> = ({
           <span className="text-[8px] text-slate-400 dark:text-slate-500">سوشيال كارت</span>
         </div>
       </div>
+      {verifyError && (
+        <p className="mt-2 text-[10px] font-bold text-rose-600 dark:text-rose-400 text-right">
+          {verifyError}
+        </p>
+      )}
     </div>
   );
 };

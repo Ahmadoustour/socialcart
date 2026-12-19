@@ -42,3 +42,10 @@ jobs:
           START_SERVER: "1"
           PORT: "3100"
         run: npm run test:e2e
+
+      - name: Run Auth & Account Security Audit E2E suite (auto-cleans test data)
+        env:
+          START_SERVER: "1"
+          PORT: "3100"
+        run: npm run test:auth-audit
+

@@ -19,7 +19,7 @@ import { AccountMenuModal } from './components/AccountMenuModal';
 import { isPostLikedByUser } from './utils/likeUtils';
 
 import { auth } from './lib/firebase';
-import { onAuthStateChanged, signOut, updatePassword, updateProfile, updateEmail } from 'firebase/auth';
+import { onAuthStateChanged, signOut, updatePassword, updateProfile, updateEmail, deleteUser } from 'firebase/auth';
 import {
   fetchRemotePostsWithStatus,
   saveRemotePost,
@@ -51,6 +51,7 @@ import {
   saveRemoteOrder,
   fetchRemoteUser,
   saveRemoteUser,
+  deleteRemoteUser,
   fetchRemoteCart,
   saveRemoteCart
 } from './services/dataService';
@@ -90,6 +91,15 @@ const GUEST_USER: User = {
 const getUserStorageKey = (prefix: string, userId: string) => {
   const safeId = userId ? userId.trim().toLowerCase().replace(/[^a-z0-9_]/g, '_') : 'guest';
   return `${prefix}_${safeId}`;
+};
+
+// Strip plaintext password before persisting user objects to browser storage/state
+const sanitizeClientUser = (u: User): User => {
+  const { password, ...safe } = u;
+  if (password && safe.hasPassword === undefined) {
+    safe.hasPassword = true;
+  }
+  return safe;
 };
 
 function loadUserCart(userId: string): CartItem[] {
@@ -377,7 +387,7 @@ export default function App() {
         if (!u.sellerReviewsCount || u.sellerReviewsCount === 0) {
           u.sellerRating = 0;
         }
-        return u;
+        return sanitizeClientUser(u);
       } catch (e) {
         return GUEST_USER;
       }
@@ -698,8 +708,17 @@ export default function App() {
       if (reg) {
         const parsed = JSON.parse(reg);
         if (Array.isArray(parsed)) {
-          const cleanUsers = parsed.filter(u => u && u.username && !FAKE_USERNAMES.has(u.username.toLowerCase()));
+          const cleanUsers = parsed
+            .filter(u => u && u.username && !FAKE_USERNAMES.has(u.username.toLowerCase()))
+            .map(u => sanitizeClientUser(u));
           localStorage.setItem('socialcart_registered_users', JSON.stringify(cleanUsers));
+        }
+      }
+      const activeUserStr = localStorage.getItem('socialcart_user');
+      if (activeUserStr) {
+        const parsedActive = JSON.parse(activeUserStr);
+        if (parsedActive && 'password' in parsedActive) {
+          localStorage.setItem('socialcart_user', JSON.stringify(sanitizeClientUser(parsedActive)));
         }
       }
 
@@ -1007,11 +1026,11 @@ export default function App() {
         // Also check if server has saved profile for this specific user
         let serverUser: Partial<User> = {};
         try {
-          const res = await fetch(`/api/users/${encodeURIComponent(fbUser.uid)}`);
+          const res = await fetch(`/api/users/${encodeURIComponent(fbUser.uid)}`, { credentials: 'include' });
           if (res.ok) {
             serverUser = await res.json();
           } else if (fbUser.email) {
-            const res3 = await fetch(`/api/users/${encodeURIComponent(fbUser.email)}`);
+            const res3 = await fetch(`/api/users/${encodeURIComponent(fbUser.email)}`, { credentials: 'include' });
             if (res3.ok) serverUser = await res3.json();
           }
         } catch {}
@@ -1040,7 +1059,7 @@ export default function App() {
           avatar: existingUser.avatar || matchedReg?.avatar || serverUser.avatar || fbUser.photoURL || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80',
           bio: existingUser.bio !== undefined ? existingUser.bio : (matchedReg?.bio !== undefined ? matchedReg.bio : (serverUser.bio !== undefined ? serverUser.bio : '')),
           savedCard: resolvedCard,
-          password: existingUser.password || matchedReg?.password || serverUser.password,
+          hasPassword: existingUser.hasPassword ?? serverUser.hasPassword ?? Boolean(existingUser.password || matchedReg?.password),
           joinedDate: existingUser.joinedDate || matchedReg?.joinedDate || serverUser.joinedDate || 'سبتمبر 2026',
           isVerifiedSeller: existingUser.isVerifiedSeller ?? matchedReg?.isVerifiedSeller ?? serverUser.isVerifiedSeller ?? false,
           sellerRating: existingUser.sellerRating ?? matchedReg?.sellerRating ?? serverUser.sellerRating ?? 0,
@@ -1051,51 +1070,64 @@ export default function App() {
           twoFactorEnabled: existingUser.twoFactorEnabled ?? matchedReg?.twoFactorEnabled ?? false
         };
 
-        setCurrentUser(mergedUser);
+        const safeMerged = sanitizeClientUser(mergedUser);
+        setCurrentUser(safeMerged);
         setIsLoggedIn(true);
         localStorage.setItem('socialcart_logged_in', 'true');
-        localStorage.setItem('socialcart_user', JSON.stringify(mergedUser));
+        localStorage.setItem('socialcart_user', JSON.stringify(safeMerged));
 
         // Update in registered users list
         const regIdx = registeredUsers.findIndex(u => 
-          u.id === mergedUser.id || 
+          u.id === safeMerged.id || 
           (existingUser.email && u.email && u.email.toLowerCase() === existingUser.email.toLowerCase()) ||
-          (mergedUser.email && u.email && u.email.toLowerCase() === mergedUser.email.toLowerCase())
+          (safeMerged.email && u.email && u.email.toLowerCase() === safeMerged.email.toLowerCase())
         );
         if (regIdx >= 0) {
-          registeredUsers[regIdx] = { ...registeredUsers[regIdx], ...mergedUser };
+          registeredUsers[regIdx] = sanitizeClientUser({ ...registeredUsers[regIdx], ...safeMerged });
         } else {
-          registeredUsers.push(mergedUser);
+          registeredUsers.push(safeMerged);
         }
         localStorage.setItem('socialcart_registered_users', JSON.stringify(registeredUsers));
 
         // Persist to server and Firebase Firestore
-        saveRemoteUser(mergedUser);
+        saveRemoteUser(safeMerged);
       }
     });
     return () => unsubscribe();
   }, []);
 
-  // Sync server profile on mount if already logged in
+  // Sync server profile & enforce session revocation on mount, tab focus, and interval
   useEffect(() => {
-    const savedUserStr = localStorage.getItem('socialcart_user');
-    if (savedUserStr) {
+    const checkServerSessionStatus = () => {
+      const savedUserStr = localStorage.getItem('socialcart_user');
+      if (!savedUserStr) return;
       try {
         const u = JSON.parse(savedUserStr);
         if (u && u.id && u.id !== 'guest') {
-          fetch(`/api/users/${encodeURIComponent(u.id)}`)
-            .then(res => res.ok ? res.json() : null)
+          fetch(`/api/users/${encodeURIComponent(u.id)}`, { credentials: 'include' })
+            .then(async res => {
+              if (res.status === 401) {
+                const errData = await res.json().catch(() => ({}));
+                if (errData?.accountDeleted || errData?.sessionRevoked || errData?.forceLogout) {
+                  forceClearLocalSession(u.id, u.email, u.username, false);
+                }
+                return null;
+              }
+              return res.ok ? res.json() : null;
+            })
             .then(serverUser => {
               if (serverUser) {
                 setCurrentUser(prev => {
-                  const merged: User = {
+                  const merged: User = sanitizeClientUser({
                     ...serverUser,
                     ...prev,
-                    email: prev.email || serverUser.email || '',
+                    email: serverUser.email || prev.email || '',
+                    isEmailVerified: serverUser.isEmailVerified ?? prev.isEmailVerified ?? false,
+                    hasPassword: serverUser.hasPassword ?? prev.hasPassword,
                     displayName: prev.displayName || serverUser.displayName || '',
                     username: prev.username || serverUser.username || '',
                     savedCard: prev.savedCard !== undefined ? prev.savedCard : (serverUser.savedCard ?? null)
-                  };
+                  });
                   localStorage.setItem('socialcart_user', JSON.stringify(merged));
                   return merged;
                 });
@@ -1104,7 +1136,75 @@ export default function App() {
             .catch(() => {});
         }
       } catch {}
+    };
+
+    checkServerSessionStatus();
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        checkServerSessionStatus();
+      }
+    };
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    const interval = setInterval(checkServerSessionStatus, 30000);
+
+    return () => {
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      clearInterval(interval);
+    };
+  }, []);
+
+  // Multi-tab forced logout listener (BroadcastChannel + localStorage storage event)
+  useEffect(() => {
+    const handleForceLogoutSignal = (payload: any) => {
+      if (!payload || payload.type !== 'ACCOUNT_DELETED') return;
+      const savedUserStr = localStorage.getItem('socialcart_user');
+      let currentId = '';
+      let currentEmail = '';
+      let currentUsername = '';
+      if (savedUserStr) {
+        try {
+          const parsed = JSON.parse(savedUserStr);
+          currentId = parsed?.id || '';
+          currentEmail = (parsed?.email || '').trim().toLowerCase();
+          currentUsername = (parsed?.username || '').trim().toLowerCase();
+        } catch {}
+      }
+      const matchId = payload.userId && currentId && payload.userId === currentId;
+      const matchEmail = payload.email && currentEmail && String(payload.email).trim().toLowerCase() === currentEmail;
+      const matchUsername = payload.username && currentUsername && String(payload.username).trim().toLowerCase() === currentUsername;
+      if (matchId || matchEmail || matchUsername || !currentId) {
+        forceClearLocalSession(payload.userId, payload.email, payload.username, false);
+      }
+    };
+
+    let channel: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        channel = new BroadcastChannel('socialcart_auth_events');
+        channel.onmessage = (event) => handleForceLogoutSignal(event.data);
+      } catch {}
     }
+
+    const handleStorageEvent = (event: StorageEvent) => {
+      if (event.key === 'socialcart_force_logout_event' && event.newValue) {
+        try {
+          handleForceLogoutSignal(JSON.parse(event.newValue));
+        } catch {}
+      } else if (event.key === 'socialcart_logged_in' && event.newValue === 'false') {
+        setIsLoggedIn(false);
+        setCurrentUser(GUEST_USER);
+      }
+    };
+    window.addEventListener('storage', handleStorageEvent);
+
+    return () => {
+      if (channel) {
+        try { channel.close(); } catch {}
+      }
+      window.removeEventListener('storage', handleStorageEvent);
+    };
   }, []);
 
   // Modals
@@ -1130,17 +1230,17 @@ export default function App() {
       (u.email && user.email && u.email.toLowerCase() === user.email.toLowerCase())
     );
 
-    const mergedUser: User = existing ? {
+    const mergedUser: User = sanitizeClientUser(existing ? {
       ...existing,
       ...user,
       id: user.id || existing.id,
       email: user.email || existing.email,
       username: user.username || existing.username,
       displayName: user.displayName || existing.displayName,
-      password: user.password || existing.password,
+      hasPassword: user.hasPassword ?? existing.hasPassword ?? Boolean(user.password || existing.password),
       savedCard: user.savedCard !== undefined ? user.savedCard : (existing.savedCard ?? null),
       bio: user.bio !== undefined ? user.bio : existing.bio,
-    } : user;
+    } : user);
 
     setCurrentUser(mergedUser);
     setIsLoggedIn(true);
@@ -1149,16 +1249,16 @@ export default function App() {
 
     const idx = registeredUsers.findIndex(u => (u.id && mergedUser.id && u.id === mergedUser.id) || (u.email && mergedUser.email && u.email.toLowerCase() === mergedUser.email.toLowerCase()));
     if (idx >= 0) {
-      registeredUsers[idx] = { ...registeredUsers[idx], ...mergedUser };
+      registeredUsers[idx] = sanitizeClientUser({ ...registeredUsers[idx], ...mergedUser });
     } else {
       registeredUsers.push(mergedUser);
     }
     localStorage.setItem('socialcart_registered_users', JSON.stringify(registeredUsers));
-    saveRemoteUser(mergedUser);
   };
 
   const handleLogout = async () => {
     try {
+      await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
       await signOut(auth);
     } catch (err) {
       console.warn('Firebase signout error:', err);
@@ -1169,6 +1269,104 @@ export default function App() {
     localStorage.removeItem('socialcart_user');
     setActiveTab('feed');
     setActiveSection('social');
+  };
+
+  const forceClearLocalSession = (
+    delId?: string,
+    delEmailRaw?: string,
+    delUsernameRaw?: string,
+    broadcast = true
+  ) => {
+    const delEmail = (delEmailRaw || '').trim().toLowerCase();
+    const delUsername = (delUsernameRaw || '').trim().toLowerCase();
+
+    // Broadcast immediate forced logout to all other open tabs before clearing state
+    if (broadcast) {
+      const payload = {
+        type: 'ACCOUNT_DELETED',
+        userId: delId || '',
+        email: delEmail,
+        username: delUsername,
+        at: Date.now()
+      };
+      try {
+        if (typeof BroadcastChannel !== 'undefined') {
+          const ch = new BroadcastChannel('socialcart_auth_events');
+          ch.postMessage(payload);
+          ch.close();
+        }
+      } catch {}
+      try {
+        localStorage.setItem('socialcart_force_logout_event', JSON.stringify(payload));
+      } catch {}
+    }
+
+    // Remove deleted account from local registered users cache
+    try {
+      const regStr = localStorage.getItem('socialcart_registered_users');
+      if (regStr) {
+        const parsed: User[] = JSON.parse(regStr);
+        if (Array.isArray(parsed)) {
+          const filtered = parsed.filter(u => {
+            if (!u) return false;
+            if (delId && u.id === delId) return false;
+            if (delEmail && (u.email || '').trim().toLowerCase() === delEmail) return false;
+            if (delUsername && (u.username || '').trim().toLowerCase() === delUsername) return false;
+            return true;
+          });
+          localStorage.setItem('socialcart_registered_users', JSON.stringify(filtered));
+        }
+      }
+    } catch {}
+
+    // Reset session & per-user localStorage keys cleanly
+    previousUserIdRef.current = 'guest';
+    try {
+      localStorage.setItem('socialcart_logged_in', 'false');
+      localStorage.removeItem('socialcart_user');
+      if (delId) {
+        localStorage.removeItem(getUserStorageKey('socialcart_cart', delId));
+        localStorage.removeItem(getUserStorageKey('socialcart_orders', delId));
+        localStorage.removeItem(getUserStorageKey('socialcart_conversations', delId));
+        localStorage.removeItem(getUserStorageKey('socialcart_notifications', delId));
+        localStorage.removeItem(getUserStorageKey('socialcart_deleted_convs', delId));
+      }
+    } catch {}
+
+    setCartItems([]);
+    setOrders([]);
+    setConversations([]);
+    setNotifications([]);
+    setSelectedSocialConvId(null);
+    setSelectedMarketConvId(null);
+    setIsLoggedIn(false);
+    setCurrentUser(GUEST_USER);
+    setActiveTab('feed');
+    setActiveSection('social');
+  };
+
+  const handleAccountDeleted = async (deletedUser: User) => {
+    // 1. Delete Firestore user document (users/{userId}) when Firebase is configured
+    try {
+      await deleteRemoteUser(deletedUser.id);
+    } catch (err) {
+      console.warn('Firestore deleteRemoteUser notice:', err);
+    }
+
+    // 2. Delete Firebase Auth account & sign out
+    try {
+      if (auth.currentUser) {
+        await deleteUser(auth.currentUser).catch(err => {
+          console.warn('Firebase deleteUser notice:', err?.message || err);
+        });
+      }
+      await signOut(auth).catch(() => {});
+    } catch (err) {
+      console.warn('Firebase cleanup error on account deletion:', err);
+    }
+
+    // 3. Revoke local state & broadcast forced logout to all open tabs
+    forceClearLocalSession(deletedUser.id, deletedUser.email, deletedUser.username, true);
   };
 
   // Protected Tab Navigation Handler: prevents accessing messages, cart, purchases, profile when logged out
@@ -1193,10 +1391,11 @@ export default function App() {
   };
 
   const handleSwitchUser = (user: User) => {
-    setCurrentUser(user);
+    const safeUser = sanitizeClientUser(user);
+    setCurrentUser(safeUser);
     setIsLoggedIn(true);
     localStorage.setItem('socialcart_logged_in', 'true');
-    localStorage.setItem('socialcart_user', JSON.stringify(user));
+    localStorage.setItem('socialcart_user', JSON.stringify(safeUser));
   };
 
   // Apply dark mode class to HTML
@@ -2460,25 +2659,65 @@ export default function App() {
     );
   };
 
-  // 8. Profile Update Handler (Saves Name, Username, Bio, Password, Card, Email locally & to server)
+  // 8. Profile Update Handler (Saves non-credential profile fields locally & to server)
+  const handleAuthUserUpdated = (updatedUser: User, extra?: { newPassword?: string; newEmail?: string }) => {
+    const safeUser = sanitizeClientUser(updatedUser);
+    setCurrentUser(prev => {
+      const merged = sanitizeClientUser({ ...prev, ...safeUser });
+      localStorage.setItem('socialcart_user', JSON.stringify(merged));
+      return merged;
+    });
+
+    const registeredStr = localStorage.getItem('socialcart_registered_users');
+    let registeredUsers: User[] = [];
+    if (registeredStr) {
+      try { registeredUsers = JSON.parse(registeredStr); } catch {}
+    }
+    const idx = registeredUsers.findIndex(u =>
+      (safeUser.id && u.id === safeUser.id) ||
+      (currentUser.id && u.id === currentUser.id)
+    );
+    if (idx >= 0) {
+      registeredUsers[idx] = sanitizeClientUser({ ...registeredUsers[idx], ...safeUser });
+    } else {
+      registeredUsers.push(safeUser);
+    }
+    localStorage.setItem('socialcart_registered_users', JSON.stringify(registeredUsers));
+
+    // Sync Firebase Auth credentials best-effort without touching POST /api/users
+    if (auth.currentUser) {
+      if (extra?.newPassword) {
+        updatePassword(auth.currentUser, extra.newPassword).catch(err =>
+          console.log('Notice: Firebase password update:', err.message)
+        );
+      }
+      if (extra?.newEmail && extra.newEmail !== auth.currentUser.email) {
+        updateEmail(auth.currentUser, extra.newEmail).catch(err =>
+          console.log('Notice: Firebase email update:', err.message)
+        );
+      }
+    }
+  };
+
   const handleUpdateProfile = (updated: Partial<User>) => {
-    let nextUser: User = { ...currentUser, ...updated };
-    if ('savedCard' in updated) {
-      nextUser.savedCard = updated.savedCard ?? null;
+    const { password: _ignorePw, email: _ignoreEmail, isEmailVerified: _ignoreVerified, ...safeProfileUpdates } = updated;
+    let nextUser: User = sanitizeClientUser({ ...currentUser, ...safeProfileUpdates });
+    if ('savedCard' in safeProfileUpdates) {
+      nextUser.savedCard = safeProfileUpdates.savedCard ?? null;
     }
 
     setCurrentUser(prev => {
-      const merged = { ...prev, ...updated };
-      if ('savedCard' in updated) {
-        merged.savedCard = updated.savedCard ?? null;
+      const merged = sanitizeClientUser({ ...prev, ...safeProfileUpdates });
+      if ('savedCard' in safeProfileUpdates) {
+        merged.savedCard = safeProfileUpdates.savedCard ?? null;
       }
       return merged;
     });
 
-    // 1. Immediately persist to active user localStorage
+    // 1. Immediately persist sanitized user to active user localStorage
     localStorage.setItem('socialcart_user', JSON.stringify(nextUser));
 
-    // 2. Persist to registered users list for multi-account / relogin caching
+    // 2. Persist to registered users list for multi-account caching (no plaintext passwords)
     const registeredStr = localStorage.getItem('socialcart_registered_users');
     let registeredUsers: User[] = [];
     if (registeredStr) {
@@ -2492,37 +2731,39 @@ export default function App() {
       (nextUser.username && u.username && u.username.toLowerCase() === nextUser.username.toLowerCase())
     );
     if (idx >= 0) {
-      registeredUsers[idx] = { 
+      registeredUsers[idx] = sanitizeClientUser({ 
         ...registeredUsers[idx], 
         ...nextUser,
         savedCard: nextUser.savedCard ?? null
-      };
+      });
     } else {
       registeredUsers.push(nextUser);
     }
     localStorage.setItem('socialcart_registered_users', JSON.stringify(registeredUsers));
 
-    // 3. Persist to server REST API and Firebase Firestore
-    saveRemoteUser(nextUser);
+    // 3. Persist safe profile fields to server REST API and Firebase Firestore
+    saveRemoteUser({
+      id: nextUser.id,
+      displayName: nextUser.displayName,
+      username: nextUser.username,
+      avatar: nextUser.avatar,
+      bio: nextUser.bio,
+      savedCard: nextUser.savedCard,
+      joinedDate: nextUser.joinedDate,
+      isVerifiedSeller: nextUser.isVerifiedSeller,
+      sellerRating: nextUser.sellerRating,
+      sellerReviewsCount: nextUser.sellerReviewsCount,
+      totalSales: nextUser.totalSales,
+      trustScore: nextUser.trustScore,
+      twoFactorEnabled: nextUser.twoFactorEnabled
+    } as User);
 
-    // 4. If logged into Firebase Auth, synchronize credentials safely
-    if (auth.currentUser) {
-      if (updated.password) {
-        updatePassword(auth.currentUser, updated.password).catch(err => 
-          console.log('Notice: Firebase password update:', err.message)
-        );
-      }
-      if (updated.displayName || updated.avatar) {
-        updateProfile(auth.currentUser, {
-          displayName: updated.displayName || auth.currentUser.displayName,
-          photoURL: updated.avatar || auth.currentUser.photoURL
-        }).catch(err => console.log('Notice: Firebase profile update:', err.message));
-      }
-      if (updated.email && updated.email !== auth.currentUser.email) {
-        updateEmail(auth.currentUser, updated.email).catch(err => 
-          console.log('Notice: Firebase email update:', err.message)
-        );
-      }
+    // 4. If logged into Firebase Auth, synchronize profile fields safely
+    if (auth.currentUser && (safeProfileUpdates.displayName || safeProfileUpdates.avatar)) {
+      updateProfile(auth.currentUser, {
+        displayName: safeProfileUpdates.displayName || auth.currentUser.displayName,
+        photoURL: safeProfileUpdates.avatar || auth.currentUser.photoURL
+      }).catch(err => console.log('Notice: Firebase profile update:', err.message));
     }
 
     // 5. If avatar, displayName or username changed, synchronize authored posts & products atomically
@@ -2887,9 +3128,12 @@ export default function App() {
             <ProfileView
               currentUser={currentUser}
               onUpdateProfile={handleUpdateProfile}
+              onAuthUserUpdated={handleAuthUserUpdated}
               onLogout={handleLogout}
+              onAccountDeleted={handleAccountDeleted}
               posts={posts}
               products={products}
+              orders={orders}
               onDeletePost={handleDeletePost}
               onDeleteProduct={handleDeleteProduct}
               onOpenCreatePost={() => setIsCreatePostOpen(true)}

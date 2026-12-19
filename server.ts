@@ -1,22 +1,120 @@
 import express from "express";
 import path from "path";
 import fs from "fs";
+import crypto from "crypto";
 import Stripe from "stripe";
 import nodemailer, { type Transporter } from "nodemailer";
 import dotenv from "dotenv";
+import { registerAuthSecurityRoutes } from "./serverAuthSecurity";
 
 dotenv.config();
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 
-// Enable CORS for Vercel Serverless deployments and preview environments
+// Enforce strong SESSION_SECRET in production if configured
+if (process.env.NODE_ENV === "production" && process.env.SESSION_SECRET && process.env.SESSION_SECRET.length < 32) {
+  throw new Error("SESSION_SECRET must be at least 32 characters in production.");
+}
+const SESSION_SECRET = (process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 32)
+  ? process.env.SESSION_SECRET
+  : crypto.randomBytes(32).toString("hex");
+
+// Proxy-aware trusted client IP resolver (ignores untrusted spoofed headers)
+function getTrustedClientIp(req: express.Request): string {
+  const trustProxyMode = String(process.env.TRUST_PROXY || "").trim().toLowerCase();
+  const isVercelEnv = Boolean(process.env.VERCEL);
+  const trustCloudflare = process.env.TRUST_CLOUDFLARE_PROXY === "true" || trustProxyMode === "cloudflare";
+
+  if (isVercelEnv && req.headers["x-vercel-forwarded-for"]) {
+    return String(req.headers["x-vercel-forwarded-for"]).split(",")[0].trim();
+  }
+  if (trustCloudflare && req.headers["cf-connecting-ip"]) {
+    return String(req.headers["cf-connecting-ip"]).split(",")[0].trim();
+  }
+  if (trustProxyMode === "nginx" && req.headers["x-real-ip"]) {
+    return String(req.headers["x-real-ip"]).split(",")[0].trim();
+  }
+  if (trustProxyMode === "true" || isVercelEnv) {
+    const xff = req.headers["x-forwarded-for"];
+    if (xff) return String(xff).split(",")[0].trim();
+  }
+  return String(req.socket?.remoteAddress || "127.0.0.1").trim();
+}
+
+function isRequestHttps(req: express.Request): boolean {
+  return Boolean(req.secure || String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase() === "https");
+}
+
+// Strict CORS Policy (never wildcard '*' on authenticated endpoints)
+const ALLOWED_ORIGINS = new Set(
+  String(process.env.ALLOWED_ORIGINS || "")
+    .split(",")
+    .map(s => s.trim().toLowerCase())
+    .filter(Boolean)
+);
+
+function isOriginAllowed(req: express.Request, origin: string): boolean {
+  if (!origin) return true;
+  const normalized = origin.trim().toLowerCase();
+  if (ALLOWED_ORIGINS.has(normalized)) return true;
+  try {
+    const parsedOrigin = new URL(origin);
+    const reqHost = String(req.headers["x-forwarded-host"] || req.headers.host || "").split(",")[0].trim().toLowerCase();
+    if (reqHost && parsedOrigin.host.toLowerCase() === reqHost) return true;
+    // Allow localhost preview in non-production
+    if (process.env.NODE_ENV !== "production" && /^(localhost|127\.0\.0\.1)(:\d+)?$/.test(parsedOrigin.host)) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 app.use((req, res, next) => {
-  res.header("Access-Control-Allow-Origin", "*");
-  res.header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
-  res.header("Access-Control-Allow-Headers", "Origin, X-Requested-With, Content-Type, Accept, Authorization");
+  const origin = String(req.headers.origin || "");
+  if (origin && isOriginAllowed(req, origin)) {
+    res.header("Access-Control-Allow-Origin", origin);
+    res.header("Access-Control-Allow-Credentials", "true");
+    res.header("Vary", "Origin");
+  }
+  res.header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+  res.header(
+    "Access-Control-Allow-Headers",
+    "Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Handshake-Token, X-Registration-Session-Token, X-Device-Id, X-Step-Up-Token, X-Bot-Token, X-Live-Test-Secret, X-Bypass-Cooldown, X-User-Id"
+  );
+
+  // Baseline security headers on every response
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-XSS-Protection", "1; mode=block");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  if (isRequestHttps(req) || process.env.NODE_ENV === "production") {
+    res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  }
+
+  // Strict CSP allowing Cloudflare Turnstile (without unsafe-inline in script-src on API/prod)
+  const isApiPath = req.path.startsWith("/api/") || req.path.startsWith("/auth/");
+  if (isApiPath) {
+    res.setHeader("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'");
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
+  } else if (process.env.NODE_ENV === "production") {
+    res.setHeader(
+      "Content-Security-Policy",
+      "default-src 'self'; script-src 'self' https://challenges.cloudflare.com https://apis.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' https: data: blob:; media-src 'self' https: data: blob:; connect-src 'self' https: wss:; frame-src 'self' https://challenges.cloudflare.com https://*.firebaseapp.com https://js.stripe.com; object-src 'none'; base-uri 'self'"
+    );
+  } else {
+    // Dev HTML: still emit strict CSP header while keeping Turnstile origin explicit
+    res.setHeader(
+      "Content-Security-Policy",
+      "default-src 'self' 'unsafe-inline' https: data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://challenges.cloudflare.com https://apis.google.com; frame-src 'self' https://challenges.cloudflare.com https://*.firebaseapp.com https://js.stripe.com; connect-src 'self' https: http: ws: wss:; img-src 'self' https: data: blob:; object-src 'none'; base-uri 'self'"
+    );
+  }
+
   if (req.method === "OPTIONS") {
-    return res.status(200).end();
+    return res.status(origin && !isOriginAllowed(req, origin) ? 403 : 204).end();
   }
   next();
 });
@@ -44,7 +142,61 @@ app.use((req, res, next) => {
   next();
 });
 
-// Support pre-parsed, raw, or stream bodies without hanging on Vercel
+// =======================================================
+// WAF LAYER: Block Scanner User-Agents & Malicious URL Payloads
+// =======================================================
+const WAF_SCANNER_UAS = [
+  "sqlmap", "nikto", "acunetix", "masscan", "wpscan", "dirbuster", "havij", "pangolin"
+];
+const WAF_URL_PATTERNS: RegExp[] = [
+  /\$\{\s*jndi\s*:/i,
+  /\.\.[/\\]\.\.[/\\]/,
+  /(\bunion\b[\s+%20]+\bselect\b|\bselect\b[\s+%20]+.+[\s+%20]+\bfrom\b|\bdrop\b[\s+%20]+\btable\b)/i,
+  /('|%27)\s*(or|and)\s*('|\d)/i,
+  /<\s*script\b/i,
+  /\bexec\s*\(/i,
+  /\b\/etc\/passwd\b/i
+];
+
+app.use((req, res, next) => {
+  const ua = String(req.headers["user-agent"] || "").toLowerCase();
+  if (ua && WAF_SCANNER_UAS.some(sig => ua.includes(sig))) {
+    return res.status(403).json({
+      success: false,
+      isBot: true,
+      wafBlocked: true,
+      message: "تم حظر الطلب بواسطة جدار الحماية (WAF)."
+    });
+  }
+  let decodedUrl = String(req.originalUrl || req.url || "");
+  try {
+    decodedUrl = decodeURIComponent(decodedUrl);
+  } catch {
+    // keep raw
+  }
+  if (WAF_URL_PATTERNS.some(rx => rx.test(decodedUrl) || rx.test(String(req.originalUrl || "")))) {
+    return res.status(403).json({
+      success: false,
+      isBot: true,
+      wafBlocked: true,
+      message: "تم حظر الطلب بواسطة جدار الحماية (WAF) لاحتوائه على نمط غير آمن."
+    });
+  }
+  next();
+});
+
+// Body Size Limits: 1MB on standard auth/API routes (413), 5MB on LARGE_BODY_ROUTE_PATHS
+const LARGE_BODY_ROUTE_PATHS = new Set([
+  "/api/auth/update-profile",
+  "/api/posts",
+  "/api/products",
+  "/api/conversations"
+]);
+const json1MbParser = express.json({ limit: "1mb" });
+const urlencoded1MbParser = express.urlencoded({ extended: true, limit: "1mb" });
+const json5MbParser = express.json({ limit: "5mb" });
+const urlencoded5MbParser = express.urlencoded({ extended: true, limit: "5mb" });
+
 app.use((req: any, res, next) => {
   if (req.body !== undefined && req.body !== null) {
     if (typeof req.body === "string") {
@@ -66,14 +218,36 @@ app.use((req: any, res, next) => {
     return next();
   }
 
-  express.json({ limit: "50mb" })(req, res, (err) => {
+  const reqPath = String(req.path || "").split("?")[0];
+  const isLargeRoute = LARGE_BODY_ROUTE_PATHS.has(reqPath) || reqPath.startsWith("/api/posts/") || reqPath.startsWith("/api/products/") || reqPath.startsWith("/api/conversations/");
+  const jsonParser = isLargeRoute ? json5MbParser : json1MbParser;
+  const urlParser = isLargeRoute ? urlencoded5MbParser : urlencoded1MbParser;
+
+  jsonParser(req, res, (err: any) => {
     if (err) {
-      console.warn("JSON parse warning:", err.message);
+      if (err.type === "entity.too.large" || err.status === 413) {
+        return res.status(413).json({
+          success: false,
+          error: "PAYLOAD_TOO_LARGE",
+          message: isLargeRoute ? "حجم الطلب يتجاوز الحد الأقصى المسموح به (5 ميجابايت)." : "حجم الطلب يتجاوز الحد الأقصى المسموح به (1 ميجابايت)."
+        });
+      }
       req.body = req.body || {};
-      return next();
+      return res.status(400).json({
+        success: false,
+        error: "INVALID_JSON",
+        message: "تنسيق البيانات المرسلة غير صالح."
+      });
     }
-    express.urlencoded({ extended: true, limit: "50mb" })(req, res, (err2) => {
+    urlParser(req, res, (err2: any) => {
       if (err2) {
+        if (err2.type === "entity.too.large" || err2.status === 413) {
+          return res.status(413).json({
+            success: false,
+            error: "PAYLOAD_TOO_LARGE",
+            message: "حجم البيانات يتجاوز الحد الأقصى المسموح به."
+          });
+        }
         req.body = req.body || {};
       }
       next();
@@ -82,7 +256,7 @@ app.use((req: any, res, next) => {
 });
 
 // =======================================================
-// SECURITY LAYER: Input Sanitization & Anti-XSS Middleware
+// SECURITY LAYER: Input Sanitization, Prototype-Pollution Guard & Anti-XSS
 // =======================================================
 function sanitizeStringValue(input: string): string {
   if (typeof input !== "string") return input;
@@ -98,20 +272,37 @@ function sanitizeStringValue(input: string): string {
   return s;
 }
 
-function sanitizeObjectDeep<T>(data: T): T {
+// All 28 sensitive authentication & cryptographic fields preserved verbatim (case-insensitive)
+const LITERAL_SECRET_FIELDS = new Set([
+  "password", "oldpassword", "newpassword", "confirmpassword", "currentpassword",
+  "passwordhash", "pincode", "pin", "patternpath", "token", "stepuptoken",
+  "bottoken", "handshaketoken", "refreshtoken", "signature", "secret",
+  "twofactorsecret", "pendingtwofactorsecret", "totpcode", "cookie", "hash",
+  "credentialid", "biometriccredentialid", "webauthncredentialid", "publickey",
+  "publickeyspki", "webauthnpublickey", "challenge"
+]);
+
+const FORBIDDEN_POLLUTION_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function sanitizeObjectDeep<T>(data: T, keyName?: string): T {
   if (data === null || data === undefined) return data;
   if (typeof data === "string") {
+    if (keyName && LITERAL_SECRET_FIELDS.has(keyName.toLowerCase())) {
+      return data.replace(/\0/g, "") as any;
+    }
     return sanitizeStringValue(data) as any;
   }
   if (Array.isArray(data)) {
-    return data.map(item => sanitizeObjectDeep(item)) as any;
+    return data.map(item => sanitizeObjectDeep(item, keyName)) as any;
   }
   if (typeof data === "object") {
-    const cleaned: any = {};
-    for (const [key, value] of Object.entries(data)) {
-      cleaned[sanitizeStringValue(key)] = sanitizeObjectDeep(value);
+    const cleaned: Record<string, any> = Object.create(null);
+    for (const [key, value] of Object.entries(data as Record<string, any>)) {
+      if (FORBIDDEN_POLLUTION_KEYS.has(key)) continue;
+      const cleanKey = LITERAL_SECRET_FIELDS.has(key.toLowerCase()) ? key : sanitizeStringValue(key);
+      cleaned[cleanKey] = sanitizeObjectDeep(value, cleanKey);
     }
-    return cleaned;
+    return { ...cleaned } as T;
   }
   return data;
 }
@@ -147,29 +338,32 @@ setInterval(() => {
   }
 }, 3 * 60 * 1000);
 
-function rateLimit(options: { windowMs: number; max: number; message?: string }) {
-  const { windowMs, max, message } = options;
+function getRateLimitIdentity(req: express.Request): string {
+  // Always key by authenticated session token hash OR trusted IP — NEVER spoofable x-device-id
+  const rawAuth = String(req.headers.authorization || "");
+  if (rawAuth.toLowerCase().startsWith("bearer ") && rawAuth.length > 10) {
+    return `tok:${crypto.createHash("sha256").update(rawAuth.slice(7).trim()).digest("hex").slice(0, 24)}`;
+  }
+  return `ip:${getTrustedClientIp(req)}`;
+}
+
+function rateLimit(options: { windowMs: number; max: number; message?: string; scopePrefix?: string }) {
+  const { windowMs, max, message, scopePrefix } = options;
   return (req: express.Request, res: express.Response, next: express.NextFunction) => {
-    // Skip rate limiting for static assets and health checks
     if (req.path === "/api/health" || req.path === "/health") {
       return next();
     }
 
-    const ip = (
-      (req.headers["x-forwarded-for"] as string)?.split(",")[0] ||
-      req.socket.remoteAddress ||
-      "127.0.0.1"
-    ).trim();
-
-    const scope = req.baseUrl || (req.path.startsWith("/api/email") ? "/api/email" : req.path.startsWith("/api/payment") ? "/api/payment" : "/api");
-    const key = `${ip}:${scope}`;
+    const identity = getRateLimitIdentity(req);
+    const scope = scopePrefix || req.baseUrl || (req.path.startsWith("/api/email") ? "/api/email" : req.path.startsWith("/api/payment") ? "/api/payment" : "/api");
+    const key = `${identity}:${scope}`;
     const now = Date.now();
 
     const record = rateLimitStore.get(key);
     if (!record || now > record.resetAt) {
       rateLimitStore.set(key, { count: 1, resetAt: now + windowMs });
       res.setHeader("X-RateLimit-Limit", max);
-      res.setHeader("X-RateLimit-Remaining", max - 1);
+      res.setHeader("X-RateLimit-Remaining", Math.max(0, max - 1));
       res.setHeader("X-RateLimit-Reset", Math.ceil((now + windowMs) / 1000));
       return next();
     }
@@ -181,10 +375,11 @@ function rateLimit(options: { windowMs: number; max: number; message?: string })
     res.setHeader("X-RateLimit-Reset", Math.ceil(record.resetAt / 1000));
 
     if (record.count > max) {
-      const retryAfter = Math.ceil((record.resetAt - now) / 1000);
-      res.setHeader("Retry-After", retryAfter);
+      const retryAfter = Math.max(1, Math.ceil((record.resetAt - now) / 1000));
+      res.setHeader("Retry-After", String(retryAfter));
       return res.status(429).json({
         success: false,
+        rateLimitExceeded: true,
         error: "rate_limit_exceeded",
         message: message || `تم تجاوز معدل الطلبات المسموح به. يرجى الانتظار ${retryAfter} ثانية والمحاولة مرة أخرى.`,
         retryAfter
@@ -204,18 +399,21 @@ const sensitiveApiLimiter = rateLimit({
 app.use("/api/email", sensitiveApiLimiter);
 app.use("/api/payment", sensitiveApiLimiter);
 
-// Security scan limiter (generous to allow high-volume posting without blocking legitimate users)
+// Security scan limiter
 const securityScanLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: 2000,
+  scopePrefix: "/api/security",
   message: "تم تجاوز معدل فحص الأمان مؤقتاً. يرجى الانتظار قليلاً."
 });
 app.use("/api/security", securityScanLimiter);
 
-// General API rate limiter (5000 requests per minute per IP)
+// Unified global API rate limiter (GLOBAL_RATE_LIMIT_MAX_REQUESTS env var, default 450/min)
+const GLOBAL_RATE_LIMIT_MAX_REQUESTS = Math.max(10, Number(process.env.GLOBAL_RATE_LIMIT_MAX_REQUESTS) || 450);
 const generalApiLimiter = rateLimit({
   windowMs: 60 * 1000,
-  max: 5000,
+  max: GLOBAL_RATE_LIMIT_MAX_REQUESTS,
+  scopePrefix: "/api",
   message: "تم تجاوز حد الطلبات العام للمنصة مؤقتاً. يرجى الانتظار دقيقة واحدة."
 });
 app.use("/api", generalApiLimiter);
@@ -237,6 +435,10 @@ const USERS_FILE = path.join(DATA_DIR, "users.json");
 const ORDERS_FILE = path.join(DATA_DIR, "orders.json");
 const CONVERSATIONS_FILE = path.join(DATA_DIR, "conversations.json");
 const CARTS_FILE = path.join(DATA_DIR, "carts.json");
+const REVOKED_USERS_FILE = path.join(DATA_DIR, "revoked_users.json");
+const SESSIONS_FILE = path.join(DATA_DIR, "sessions.json");
+const REVOKED_TOKENS_FILE = path.join(DATA_DIR, "revoked_tokens.json");
+const AUTH_SECURITY_STATE_FILE = path.join(DATA_DIR, "auth_security_state.json");
 
 function readJsonFile<T>(filePath: string, defaultValue: T): T {
   try {
@@ -712,9 +914,11 @@ app.post(["/api/email/send-otp", "/email/send-otp"], async (req, res) => {
     }
     lastOtpSentTimes.set(recipientKey, now);
 
-    const code = otpCode || Math.floor(100000 + Math.random() * 900000).toString();
+    const code = otpCode || String(crypto.randomInt(100000, 1000000));
 
-    console.log(`📨 [Email Verification Dispatch] To: ${email} | Code: ${code}`);
+    if (process.env.NODE_ENV !== "production") {
+      console.log(`📨 [Email Verification Dispatch] To: ${email}`);
+    }
 
     const result = await sendSystemEmail({
       to: email,
@@ -881,7 +1085,9 @@ app.post(["/api/email/security-alert", "/email/security-alert"], async (req, res
       </div>
     `;
 
-    console.log(`🛡️ [Security Alert Email Dispatch] To: ${email} | Action: ${actionType} | Subject: ${subject} | OTP: ${otpCode || 'N/A'}`);
+    if (process.env.NODE_ENV !== "production") {
+      console.log(`🛡️ [Security Alert Email Dispatch] To: ${email} | Action: ${actionType}`);
+    }
 
     const result = await sendSystemEmail({
       to: email,
@@ -1577,6 +1783,1694 @@ app.delete("/api/products/:productId/reviews/:reviewId", (req, res) => {
   }
 });
 
+// =======================================================
+// 7.5 Account Deletion & Zero-Zombie Security Layer
+// =======================================================
+const HONEYPOT_FIELD_NAMES = [
+  "fax_number",
+  "company_fax_number",
+  "hp_website",
+  "security_check_url",
+  "user_fax_code"
+];
+
+function hasNonEmptyValue(val: unknown): boolean {
+  if (val === undefined || val === null) return false;
+  return String(val).trim().length > 0;
+}
+
+function isHoneypotTriggered(body: any): boolean {
+  if (!body || typeof body !== "object") return false;
+  for (const field of HONEYPOT_FIELD_NAMES) {
+    if (hasNonEmptyValue(body[field])) return true;
+  }
+  if (Array.isArray(body.accounts)) {
+    for (const acc of body.accounts) {
+      if (acc && typeof acc === "object") {
+        for (const field of HONEYPOT_FIELD_NAMES) {
+          if (hasNonEmptyValue(acc[field])) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function canonicalizeEmail(email: string): string {
+  const clean = String(email || "").trim().toLowerCase();
+  const atIdx = clean.lastIndexOf("@");
+  if (atIdx <= 0) return clean;
+  let local = clean.slice(0, atIdx);
+  let domain = clean.slice(atIdx + 1);
+  if (domain === "googlemail.com") domain = "gmail.com";
+  if (domain === "gmail.com") {
+    const plusIdx = local.indexOf("+");
+    if (plusIdx >= 0) local = local.slice(0, plusIdx);
+    local = local.replace(/\./g, "");
+  }
+  return `${local}@${domain}`;
+}
+
+function maskEmailAddress(email: string): string {
+  const clean = String(email || "").trim();
+  const atIdx = clean.indexOf("@");
+  if (atIdx <= 1) return clean ? `***${clean.slice(atIdx)}` : "";
+  const local = clean.slice(0, atIdx);
+  const domain = clean.slice(atIdx + 1);
+  const visible = local.length <= 3 ? local[0] : local.slice(0, 2);
+  return `${visible}***@${domain}`;
+}
+
+function normalizeOtpDigits(raw: unknown): string {
+  if (raw === undefined || raw === null) return "";
+  let s = String(raw);
+  // Remove zero-width, BiDi marks, BOM, spaces, dashes
+  s = s.replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF\s\-_]/g, "");
+  // Convert Arabic-Indic (٠-٩), Eastern Arabic/Persian (۰-۹), Fullwidth (０-９) digits to ASCII
+  s = s.replace(/[\u0660-\u0669]/g, ch => String(ch.charCodeAt(0) - 0x0660));
+  s = s.replace(/[\u06F0-\u06F9]/g, ch => String(ch.charCodeAt(0) - 0x06F0));
+  s = s.replace(/[\uFF10-\uFF19]/g, ch => String(ch.charCodeAt(0) - 0xFF10));
+  return s.replace(/\D/g, "");
+}
+
+function isEmailProviderConfigured(): boolean {
+  if (process.env.RESEND_API_KEY?.trim()) return true;
+  const { user, pass } = resolveGmailCredentials();
+  return Boolean(user && pass);
+}
+
+function timingSafeStringEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(String(a), "utf8");
+  const bufB = Buffer.from(String(b), "utf8");
+  if (bufA.length !== bufB.length) {
+    // Perform dummy comparison of equal length to keep timing balanced
+    const padded = Buffer.alloc(bufA.length);
+    crypto.timingSafeEqual(bufA, padded);
+    return false;
+  }
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function verifyLiteralPasswordTimingSafe(input: unknown, stored: unknown): boolean {
+  if (typeof input !== "string" || typeof stored !== "string" || stored.length === 0) {
+    return false;
+  }
+  // Literal exact match (NO .trim()!)
+  if (stored.startsWith("scrypt$")) {
+    const parts = stored.split("$");
+    if (parts.length !== 3) return false;
+    try {
+      const salt = parts[1];
+      const expectedHex = parts[2];
+      const derived = crypto.scryptSync(input, salt, expectedHex.length / 2).toString("hex");
+      return timingSafeStringEqual(derived, expectedHex);
+    } catch {
+      return false;
+    }
+  }
+  return timingSafeStringEqual(input, stored);
+}
+
+interface ThrottleRecord {
+  failures: number;
+  lockLevel: number;
+  lockedUntil: number;
+  lastAttemptAt: number;
+}
+
+const THROTTLE_MAX_FAILURES = 5;
+const THROTTLE_IDLE_RESET_MS = 30 * 60 * 1000;
+const authThrottleStore = new Map<string, ThrottleRecord>();
+
+function computeLockDurationSeconds(lockLevel: number): number {
+  const exp = Math.max(0, lockLevel - 1);
+  return Math.min(1800, 60 * Math.pow(2, exp));
+}
+
+function checkThrottleKeys(keys: string[]): { locked: boolean; retryAfter: number } {
+  const now = Date.now();
+  let maxRetry = 0;
+  for (const key of keys) {
+    if (!key) continue;
+    const rec = authThrottleStore.get(key);
+    if (!rec) continue;
+    if (rec.lockedUntil > now) {
+      const rem = Math.max(1, Math.ceil((rec.lockedUntil - now) / 1000));
+      if (rem > maxRetry) maxRetry = rem;
+    } else if (now - rec.lastAttemptAt > THROTTLE_IDLE_RESET_MS) {
+      authThrottleStore.delete(key);
+    }
+  }
+  return { locked: maxRetry > 0, retryAfter: maxRetry };
+}
+
+function recordThrottleFailureKeys(keys: string[], maxFailures = THROTTLE_MAX_FAILURES): { locked: boolean; retryAfter: number; failures: number } {
+  const now = Date.now();
+  let maxRetry = 0;
+  let maxFailuresSeen = 0;
+  for (const key of keys) {
+    if (!key) continue;
+    let rec = authThrottleStore.get(key);
+    if (!rec || (rec.lockedUntil <= now && now - rec.lastAttemptAt > THROTTLE_IDLE_RESET_MS)) {
+      rec = { failures: 0, lockLevel: 0, lockedUntil: 0, lastAttemptAt: now };
+    }
+    rec.failures += 1;
+    rec.lastAttemptAt = now;
+    if (rec.failures > maxFailuresSeen) maxFailuresSeen = rec.failures;
+
+    if (rec.failures >= maxFailures) {
+      rec.lockLevel += 1;
+      const secs = computeLockDurationSeconds(rec.lockLevel);
+      rec.lockedUntil = now + secs * 1000;
+      if (secs > maxRetry) maxRetry = secs;
+    }
+    authThrottleStore.set(key, rec);
+  }
+  return { locked: maxRetry > 0, retryAfter: maxRetry, failures: maxFailuresSeen };
+}
+
+function clearThrottleKeys(keys: string[]) {
+  for (const key of keys) {
+    if (key) authThrottleStore.delete(key);
+  }
+}
+
+interface DeleteOtpRateRecord {
+  timestamps: number[];
+  lastSentAt: number;
+}
+
+const deleteOtpRateStore = new Map<string, DeleteOtpRateRecord>();
+const DELETE_OTP_TTL_MS = 15 * 60 * 1000;
+
+function checkDeleteOtpResendLimit(keys: string[]): { allowed: boolean; remainingSeconds: number; reason?: string } {
+  const now = Date.now();
+  const oneHourAgo = now - 60 * 60 * 1000;
+  const oneDayAgo = now - 24 * 60 * 60 * 1000;
+
+  let mergedTimestamps: number[] = [];
+  let latestSent = 0;
+  for (const key of keys) {
+    const rec = deleteOtpRateStore.get(key);
+    if (!rec) continue;
+    mergedTimestamps.push(...rec.timestamps.filter(ts => ts > oneDayAgo));
+    if (rec.lastSentAt > latestSent) latestSent = rec.lastSentAt;
+  }
+
+  // Deduplicate timestamps across unified keys (exact ms match)
+  const uniqueTimestamps = Array.from(new Set(mergedTimestamps)).sort((a, b) => a - b);
+
+  // 1. Daily limit: 8 per 24h
+  if (uniqueTimestamps.length >= 8) {
+    const oldest = uniqueTimestamps[0];
+    const remainingSeconds = Math.max(1, Math.ceil((oldest + 24 * 60 * 60 * 1000 - now) / 1000));
+    return { allowed: false, remainingSeconds, reason: "DAILY_LIMIT" };
+  }
+
+  // 2. Hourly limit: 5 per hour
+  const lastHour = uniqueTimestamps.filter(ts => ts > oneHourAgo);
+  if (lastHour.length >= 5) {
+    const oldestHour = lastHour[0];
+    const remainingSeconds = Math.max(1, Math.ceil((oldestHour + 60 * 60 * 1000 - now) / 1000));
+    return { allowed: false, remainingSeconds, reason: "HOURLY_LIMIT" };
+  }
+
+  // 3. Progressive cooldown: 60s (1st/2nd), 180s (3rd), 300s (4th+)
+  if (latestSent > 0) {
+    const sendCount = lastHour.length;
+    const requiredCooldown = sendCount >= 3 ? 300 : sendCount === 2 ? 180 : 60;
+    const elapsedSec = (now - latestSent) / 1000;
+    if (elapsedSec < requiredCooldown) {
+      const remainingSeconds = Math.max(1, Math.ceil(requiredCooldown - elapsedSec));
+      return { allowed: false, remainingSeconds, reason: "COOLDOWN" };
+    }
+  }
+
+  return { allowed: true, remainingSeconds: 0 };
+}
+
+function recordDeleteOtpSent(keys: string[]) {
+  const now = Date.now();
+  const oneDayAgo = now - 24 * 60 * 60 * 1000;
+  for (const key of keys) {
+    if (!key) continue;
+    const rec = deleteOtpRateStore.get(key) || { timestamps: [], lastSentAt: 0 };
+    rec.timestamps = rec.timestamps.filter(ts => ts > oneDayAgo);
+    rec.timestamps.push(now);
+    rec.lastSentAt = now;
+    deleteOtpRateStore.set(key, rec);
+  }
+}
+
+interface PendingDeleteOtp {
+  code: string;
+  userId: string;
+  email: string;
+  canonicalEmail: string;
+  expiresAt: number;
+  createdAt: number;
+  attempts: number;
+}
+
+// =======================================================
+// 7.4 Server-Side Sessions, scrypt Hashing & Sanitization
+// =======================================================
+const SESSION_COOKIE_NAME = "sc_session";
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const DISPOSABLE_EMAIL_DOMAINS = new Set([
+  "mailinator.com", "tempmail.com", "10minutemail.com", "guerrillamail.com",
+  "throwaway.email", "yopmail.com", "sharklasers.com", "trashmail.com"
+]);
+const RESERVED_USERNAMES = new Set([
+  "admin", "administrator", "root", "system", "support", "help", "security",
+  "socialcart", "api", "auth", "null", "undefined", "guest", "owner", "mod"
+]);
+
+interface SessionEntry {
+  userId: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+const initialSessionsObj = readJsonFile<Record<string, SessionEntry>>(SESSIONS_FILE, {});
+const sessionsStore = new Map<string, SessionEntry>(
+  Object.entries(initialSessionsObj && typeof initialSessionsObj === "object" ? initialSessionsObj : {})
+);
+
+function persistSessionsStore() {
+  const now = Date.now();
+  const obj: Record<string, SessionEntry> = {};
+  for (const [k, v] of sessionsStore.entries()) {
+    if (v && v.expiresAt > now) {
+      obj[k] = v;
+    } else {
+      sessionsStore.delete(k);
+    }
+  }
+  writeJsonFile(SESSIONS_FILE, obj);
+}
+
+function hashTokenSha256(rawToken: string): string {
+  return crypto.createHash("sha256").update(String(rawToken)).digest("hex");
+}
+
+function hashPasswordScrypt(plain: string): string {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const derived = crypto.scryptSync(plain, salt, 64).toString("hex");
+  return `scrypt$${salt}$${derived}`;
+}
+
+function stripSensitiveUserFields(user: any) {
+  if (!user || typeof user !== "object") return user;
+  const hasPassword = Boolean(user.password || user.hasPassword);
+  const { password, activeSessions, sessionRevokedAt, ...safeUser } = user;
+  return {
+    ...safeUser,
+    hasPassword
+  };
+}
+
+function parseCookies(req: express.Request): Record<string, string> {
+  const raw = req.headers.cookie;
+  const out: Record<string, string> = {};
+  if (!raw || typeof raw !== "string") return out;
+  for (const part of raw.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    try {
+      out[key] = decodeURIComponent(val);
+    } catch {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function extractRawSessionToken(req: express.Request): string {
+  const authHeader = req.headers.authorization;
+  if (authHeader && typeof authHeader === "string" && authHeader.toLowerCase().startsWith("bearer ")) {
+    const bearer = authHeader.slice(7).trim();
+    if (bearer) return bearer;
+  }
+  const cookies = parseCookies(req);
+  return cookies[SESSION_COOKIE_NAME] || "";
+}
+
+function setSessionCookieHeader(req: express.Request, res: express.Response, rawToken: string) {
+  const isSecure = req.secure || req.headers["x-forwarded-proto"] === "https" || process.env.NODE_ENV === "production";
+  const maxAge = Math.floor(SESSION_TTL_MS / 1000);
+  const attrs = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}`,
+    `Path=/`,
+    `Max-Age=${maxAge}`,
+    `HttpOnly`,
+    `SameSite=Lax`
+  ];
+  if (isSecure) attrs.push("Secure");
+  res.setHeader("Set-Cookie", attrs.join("; "));
+}
+
+function clearSessionCookie(res: express.Response) {
+  res.setHeader("Set-Cookie", `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax`);
+}
+
+function issueSessionCookie(req: express.Request, res: express.Response, userId: string): string {
+  const rawToken = crypto.randomBytes(32).toString("base64url");
+  const tokenHash = hashTokenSha256(rawToken);
+  const now = Date.now();
+  sessionsStore.set(tokenHash, {
+    userId,
+    createdAt: now,
+    expiresAt: now + SESSION_TTL_MS
+  });
+  persistSessionsStore();
+  setSessionCookieHeader(req, res, rawToken);
+  return tokenHash;
+}
+
+function revokeSessionToken(rawToken: string) {
+  if (!rawToken) return;
+  const tokenHash = hashTokenSha256(rawToken);
+  if (sessionsStore.delete(tokenHash)) {
+    persistSessionsStore();
+  }
+}
+
+function revokeAllSessionsForUser(userId: string, exceptTokenHash?: string) {
+  if (!userId) return;
+  let changed = false;
+  for (const [tokenHash, entry] of sessionsStore.entries()) {
+    if (entry.userId === userId && tokenHash !== exceptTokenHash) {
+      sessionsStore.delete(tokenHash);
+      changed = true;
+    }
+  }
+  if (changed) persistSessionsStore();
+}
+
+function getAuthenticatedSession(req: express.Request, users: any[]): { user?: any; tokenHash?: string; revoked?: boolean; accountDeleted?: boolean } {
+  const rawToken = extractRawSessionToken(req);
+  if (!rawToken) return {};
+  const tokenHash = hashTokenSha256(rawToken);
+  const entry = sessionsStore.get(tokenHash);
+  if (!entry) return { revoked: true };
+  if (Date.now() > entry.expiresAt) {
+    sessionsStore.delete(tokenHash);
+    persistSessionsStore();
+    return { revoked: true };
+  }
+  if (revokedDeletedUserIds.has(entry.userId)) {
+    sessionsStore.delete(tokenHash);
+    persistSessionsStore();
+    return { revoked: true, accountDeleted: true };
+  }
+  const user = users.find(u => u && u.id === entry.userId);
+  if (!user) {
+    return { revoked: true, accountDeleted: true };
+  }
+  return { user, tokenHash };
+}
+
+function setAuthSecurityHeaders(res: express.Response) {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Cache-Control", "no-store");
+}
+
+app.use(["/api/auth", "/api/users"], (_req, res, next) => {
+  setAuthSecurityHeaders(res);
+  next();
+});
+
+// Unified short-lived OTP store for Email Verification & Email Change
+interface PendingScopedOtp {
+  code: string;
+  userId: string;
+  email: string;
+  pendingNewEmail?: string;
+  expiresAt: number;
+  attempts: number;
+}
+const pendingEmailVerifyOtps = new Map<string, PendingScopedOtp>();
+const pendingEmailChangeOtps = new Map<string, PendingScopedOtp>();
+const activeRegisterLocks = new Set<string>();
+
+const pendingDeleteOtps = new Map<string, PendingDeleteOtp>();
+const activeAccountDeletionLocks = new Set<string>();
+const initialRevokedIds = readJsonFile<string[]>(REVOKED_USERS_FILE, []);
+const revokedDeletedUserIds = new Set<string>(Array.isArray(initialRevokedIds) ? initialRevokedIds.filter(Boolean) : []);
+
+function persistRevokedUserId(uid: string) {
+  const cleanUid = String(uid || "").trim();
+  if (!cleanUid) return;
+  revokedDeletedUserIds.add(cleanUid);
+  writeJsonFile(REVOKED_USERS_FILE, Array.from(revokedDeletedUserIds));
+}
+
+function revokeAllUserSessionsBeforeDelete(user: any) {
+  const uid = String(user?.id || "").trim();
+  if (uid) {
+    // 1. Immediately mark the account ID as revoked on disk & memory
+    // and wipe every active server session token belonging to this user.
+    persistRevokedUserId(uid);
+    revokeAllSessionsForUser(uid);
+  }
+  // 2. Clear active session fields on the user record if present
+  const users = readJsonFile<any[]>(USERS_FILE, []);
+  const idx = users.findIndex(u => u && uid && u.id === uid);
+  if (idx >= 0) {
+    users[idx] = {
+      ...users[idx],
+      activeSessions: [],
+      sessionRevokedAt: new Date().toISOString()
+    };
+    writeJsonFile(USERS_FILE, users);
+  }
+  // 3. Invalidate all pending OTPs immediately
+  clearPendingDeleteOtpForUser(user);
+  if (uid) {
+    pendingEmailVerifyOtps.delete(uid);
+    pendingEmailChangeOtps.delete(uid);
+  }
+}
+
+// Periodic cleanup of expired delete OTPs and stale throttles
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of pendingDeleteOtps.entries()) {
+    if (now > v.expiresAt) pendingDeleteOtps.delete(k);
+  }
+  for (const [k, v] of authThrottleStore.entries()) {
+    if (v.lockedUntil <= now && now - v.lastAttemptAt > THROTTLE_IDLE_RESET_MS) {
+      authThrottleStore.delete(k);
+    }
+  }
+}, 5 * 60 * 1000);
+
+function getDeleteOtpKeysForUser(user: any): string[] {
+  const keys = new Set<string>();
+  if (user?.id) keys.add(`del_uid:${String(user.id).trim()}`);
+  if (user?.username) keys.add(`del_uname:${String(user.username).trim().toLowerCase().replace(/\s+/g, "")}`);
+  if (user?.email) {
+    const cleanEmail = String(user.email).trim().toLowerCase();
+    keys.add(`del_email:${cleanEmail}`);
+    keys.add(`del_cemail:${canonicalizeEmail(cleanEmail)}`);
+  }
+  return Array.from(keys);
+}
+
+function getDeleteOtpRateKeysForUser(user: any): string[] {
+  const keys = new Set<string>();
+  if (user?.id) keys.add(`del:${String(user.id).trim()}`);
+  if (user?.email) {
+    const canon = canonicalizeEmail(String(user.email));
+    keys.add(`del:${canon}`);
+  }
+  return Array.from(keys);
+}
+
+function getDeleteOtpThrottleKeysForUser(user: any): string[] {
+  const keys = new Set<string>();
+  if (user?.id) keys.add(`del_otp_user:${String(user.id).trim()}`);
+  if (user?.email) {
+    const canon = canonicalizeEmail(String(user.email));
+    if (canon) keys.add(`del_otp_email:${canon}`);
+  }
+  return Array.from(keys);
+}
+
+function findPendingDeleteOtpForUser(user: any): PendingDeleteOtp | null {
+  for (const key of getDeleteOtpKeysForUser(user)) {
+    const entry = pendingDeleteOtps.get(key);
+    if (entry && entry.userId === user.id) {
+      return entry;
+    }
+  }
+  return null;
+}
+
+function clearPendingDeleteOtpForUser(user: any) {
+  for (const key of getDeleteOtpKeysForUser(user)) {
+    pendingDeleteOtps.delete(key);
+  }
+}
+
+function resolveStrictTargetUser(body: any, users: any[]): { user?: any; status?: number; error?: string; message?: string } {
+  const rawUserId = typeof body?.userId === "string" ? body.userId.trim() : (typeof body?.id === "string" ? body.id.trim() : "");
+  const rawUsername = typeof body?.username === "string" ? body.username.trim().toLowerCase().replace(/\s+/g, "") : "";
+  const rawEmail = typeof body?.email === "string" ? body.email.trim().toLowerCase() : "";
+
+  if (!rawUserId && !rawUsername && !rawEmail) {
+    return {
+      status: 400,
+      error: "IDENTIFIER_REQUIRED",
+      message: "يرجى تحديد الحساب المطلوب حذفه."
+    };
+  }
+
+  if (rawUserId && revokedDeletedUserIds.has(rawUserId)) {
+    return {
+      status: 404,
+      error: "USER_NOT_FOUND",
+      message: "الحساب غير موجود أو تم حذفه مسبقاً."
+    };
+  }
+
+  const matches: any[] = [];
+  if (rawUserId) {
+    const byId = users.find(u => u && u.id === rawUserId);
+    if (!byId) {
+      return { status: 404, error: "USER_NOT_FOUND", message: "الحساب غير موجود." };
+    }
+    matches.push(byId);
+  }
+  if (rawUsername) {
+    const byUsername = users.find(u => u && u.username && String(u.username).trim().toLowerCase().replace(/\s+/g, "") === rawUsername);
+    if (!byUsername) {
+      if (matches.length > 0) {
+        return { status: 403, error: "IDENTIFIER_MISMATCH", message: "المعرّفات المرسلة غير متطابقة مع نفس الحساب." };
+      }
+      return { status: 404, error: "USER_NOT_FOUND", message: "الحساب غير موجود." };
+    }
+    matches.push(byUsername);
+  }
+  if (rawEmail) {
+    const canon = canonicalizeEmail(rawEmail);
+    const byEmail = users.find(u => u && u.email && (String(u.email).trim().toLowerCase() === rawEmail || canonicalizeEmail(u.email) === canon));
+    if (!byEmail) {
+      if (matches.length > 0) {
+        return { status: 403, error: "IDENTIFIER_MISMATCH", message: "المعرّفات المرسلة غير متطابقة مع نفس الحساب." };
+      }
+      return { status: 404, error: "USER_NOT_FOUND", message: "الحساب غير موجود." };
+    }
+    matches.push(byEmail);
+  }
+
+  const first = matches[0];
+  if (matches.some(m => m.id !== first.id)) {
+    return {
+      status: 403,
+      error: "IDENTIFIER_MISMATCH",
+      message: "تم رفض الطلب بسبب تعارض المعرّفات بين أكثر من حساب."
+    };
+  }
+
+  if (first.id && revokedDeletedUserIds.has(first.id)) {
+    return {
+      status: 404,
+      error: "USER_NOT_FOUND",
+      message: "الحساب غير موجود أو تم حذفه مسبقاً."
+    };
+  }
+
+  return { user: first };
+}
+
+function cleanupDeletedUserFromServer(user: any) {
+  const uid = String(user.id || "").trim();
+  const uname = String(user.username || "").trim().toLowerCase().replace(/\s+/g, "");
+  const cleanEmail = String(user.email || "").trim().toLowerCase();
+  const canonEmail = cleanEmail ? canonicalizeEmail(cleanEmail) : "";
+
+  if (uid) revokedDeletedUserIds.add(uid);
+
+  // 1. Remove user from USERS_FILE (matching id, username, email, or canonical Gmail)
+  const users = readJsonFile<any[]>(USERS_FILE, []);
+  const remainingUsers = users.filter(u => {
+    if (!u) return false;
+    if (uid && u.id === uid) return false;
+    if (uname && u.username && String(u.username).trim().toLowerCase().replace(/\s+/g, "") === uname) return false;
+    if (cleanEmail && u.email) {
+      const ue = String(u.email).trim().toLowerCase();
+      if (ue === cleanEmail || (canonEmail && canonicalizeEmail(ue) === canonEmail)) return false;
+    }
+    return true;
+  });
+  writeJsonFile(USERS_FILE, remainingUsers);
+
+  // 2. Remove user's cart from CARTS_FILE
+  const carts = readJsonFile<Record<string, any>>(CARTS_FILE, {});
+  const safeId = uid.toLowerCase().replace(/[^a-z0-9_]/g, "_");
+  let cartsChanged = false;
+  for (const key of Object.keys(carts)) {
+    const kl = key.toLowerCase();
+    if ((uid && key === uid) || (safeId && kl === safeId) || (uname && kl === uname) || (cleanEmail && kl === cleanEmail)) {
+      delete carts[key];
+      cartsChanged = true;
+    }
+  }
+  if (cartsChanged) writeJsonFile(CARTS_FILE, carts);
+
+  // 3. Clear all pending OTPs, rate limits, and throttles for this user
+  clearPendingDeleteOtpForUser(user);
+  for (const k of getDeleteOtpRateKeysForUser(user)) {
+    deleteOtpRateStore.delete(k);
+  }
+  clearThrottleKeys([
+    ...getDeleteOtpThrottleKeysForUser(user),
+    uid ? `delotp_pwd_user:${uid}` : "",
+    uid ? `delacc_pwd_user:${uid}` : ""
+  ]);
+  if (cleanEmail) lastOtpSentTimes.delete(cleanEmail);
+  if (canonEmail) lastOtpSentTimes.delete(canonEmail);
+}
+
+function buildDeleteAccountOtpEmailHtml(displayName: string, code: string): string {
+  const safeName = sanitizeStringValue(displayName || "عزيزنا المستخدم").replace(/[<>]/g, "");
+  return `
+    <div dir="rtl" style="font-family: system-ui, -apple-system, 'Segoe UI', Tahoma, Arial, sans-serif; background:#f8fafc; padding:24px; color:#0f172a;">
+      <div style="max-width:480px; margin:0 auto; background:#ffffff; border:1px solid #fee2e2; border-radius:20px; padding:28px;">
+        <h2 style="margin:0 0 8px; color:#be123c; font-size:20px;">تأكيد حذف حسابك في سوشيال كارت</h2>
+        <p style="margin:0 0 16px; color:#475569; font-size:14px; line-height:1.7;">
+          مرحباً ${safeName}،<br/>
+          تلقينا طلباً لحذف حسابك نهائياً. يرجى استخدام رمز التحقق التالي لإتمام العملية (صالح لمدة 15 دقيقة):
+        </p>
+        <div style="background:#fff1f2; border:1px dashed #fb7185; border-radius:14px; padding:18px; text-align:center; margin:18px 0;">
+          <span style="font-family:monospace; font-size:32px; font-weight:800; letter-spacing:8px; color:#be123c;">${code}</span>
+        </div>
+        <p style="margin:0; color:#64748b; font-size:12px; line-height:1.6;">
+          إذا لم تطلب حذف حسابك، يمكنك تجاهل هذه الرسالة وتغيير كلمة المرور فوراً لحماية حسابك.
+        </p>
+      </div>
+    </div>
+  `;
+}
+
+// 7.5.1 Preflight Check (No artificial restrictions: posts/products/orders never block deletion)
+app.post("/api/auth/delete-account/preflight", (req, res) => {
+  if (isHoneypotTriggered(req.body)) {
+    return res.status(403).json({
+      success: false,
+      isBot: true,
+      message: "تم حظر الطلب لاشتباه نشاط آلي."
+    });
+  }
+
+  const users = readJsonFile<any[]>(USERS_FILE, []);
+  const resolved = resolveStrictTargetUser(req.body, users);
+  if (!resolved.user) {
+    return res.status(resolved.status || 400).json({
+      success: false,
+      error: resolved.error,
+      message: resolved.message
+    });
+  }
+
+  const user = resolved.user;
+  const hasPassword = Boolean(user.password);
+  const hasEmail = Boolean(user.email && String(user.email).trim().includes("@"));
+  const hasVerifiedEmail = hasEmail && user.isEmailVerified !== false;
+  const requiresEmailOtp = hasVerifiedEmail;
+
+  return res.json({
+    success: true,
+    canDelete: true,
+    reasons: [],
+    hasPassword,
+    hasEmail,
+    hasVerifiedEmail,
+    requiresEmailOtp,
+    twoFactorEnabled: false,
+    maskedEmail: hasEmail ? maskEmailAddress(user.email) : ""
+  });
+});
+
+// 7.5.2 Request Email OTP for Account Deletion
+app.post("/api/auth/delete-account/request-otp", async (req, res) => {
+  if (isHoneypotTriggered(req.body)) {
+    return res.status(403).json({
+      success: false,
+      isBot: true,
+      message: "تم حظر الطلب لاشتباه نشاط آلي."
+    });
+  }
+
+  const users = readJsonFile<any[]>(USERS_FILE, []);
+  const resolved = resolveStrictTargetUser(req.body, users);
+  if (!resolved.user) {
+    return res.status(resolved.status || 400).json({
+      success: false,
+      error: resolved.error,
+      message: resolved.message
+    });
+  }
+
+  const user = resolved.user;
+  const pwdThrottleKey = [`delotp_pwd_user:${user.id}`];
+
+  // Check per-user password attempt lockout across IPs
+  const pwdThrottle = checkThrottleKeys(pwdThrottleKey);
+  if (pwdThrottle.locked) {
+    res.setHeader("Retry-After", String(pwdThrottle.retryAfter));
+    return res.status(429).json({
+      success: false,
+      rateLimitExceeded: true,
+      retryAfter: pwdThrottle.retryAfter,
+      message: `تم إيقاف طلب الرمز مؤقتاً بسبب محاولات خاطئة متكررة. يرجى الانتظار ${pwdThrottle.retryAfter} ثانية.`
+    });
+  }
+
+  // Verify literal password if account has one
+  if (user.password) {
+    const submittedPassword = req.body?.password;
+    if (!verifyLiteralPasswordTimingSafe(submittedPassword, user.password)) {
+      const failState = recordThrottleFailureKeys(pwdThrottleKey);
+      if (failState.locked) {
+        res.setHeader("Retry-After", String(failState.retryAfter));
+        return res.status(429).json({
+          success: false,
+          rateLimitExceeded: true,
+          retryAfter: failState.retryAfter,
+          message: `تم قفل طلب الرمز مؤقتاً بسبب 5 محاولات خاطئة. يرجى الانتظار ${failState.retryAfter} ثانية.`
+        });
+      }
+      return res.status(401).json({
+        success: false,
+        invalidPassword: true,
+        remainingAttempts: Math.max(0, THROTTLE_MAX_FAILURES - failState.failures),
+        message: "كلمة المرور الحالية غير صحيحة."
+      });
+    }
+    clearThrottleKeys(pwdThrottleKey);
+  }
+
+  // Ensure account has a valid email to send OTP to
+  const targetEmail = String(user.email || "").trim().toLowerCase();
+  if (!targetEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(targetEmail)) {
+    return res.status(400).json({
+      success: false,
+      emailMissing: true,
+      message: "لا يوجد بريد إلكتروني صالح مرتبط بهذا الحساب."
+    });
+  }
+
+  // Check OTP resend cooldown & hourly/daily caps (shared per canonical Gmail)
+  const rateKeys = getDeleteOtpRateKeysForUser(user);
+  const rateCheck = checkDeleteOtpResendLimit(rateKeys);
+  if (!rateCheck.allowed) {
+    res.setHeader("Retry-After", String(rateCheck.remainingSeconds));
+    return res.status(429).json({
+      success: false,
+      rateLimitExceeded: true,
+      remainingSeconds: rateCheck.remainingSeconds,
+      retryAfter: rateCheck.remainingSeconds,
+      reason: rateCheck.reason,
+      message:
+        rateCheck.reason === "DAILY_LIMIT"
+          ? `تم الوصول للحد اليومي لرموز الحذف. يرجى المحاولة بعد ${rateCheck.remainingSeconds} ثانية.`
+          : rateCheck.reason === "HOURLY_LIMIT"
+            ? `تم الوصول للحد الساعي لرموز الحذف. يرجى الانتظار ${rateCheck.remainingSeconds} ثانية.`
+            : `يرجى الانتظار ${rateCheck.remainingSeconds} ثانية قبل إعادة إرسال رمز جديد.`
+    });
+  }
+
+  // Generate CSPRNG 6-digit OTP and store under unified keys (15-min TTL)
+  const code = String(crypto.randomInt(100000, 1000000));
+  const canonEmail = canonicalizeEmail(targetEmail);
+  const entry: PendingDeleteOtp = {
+    code,
+    userId: user.id,
+    email: targetEmail,
+    canonicalEmail: canonEmail,
+    createdAt: Date.now(),
+    expiresAt: Date.now() + DELETE_OTP_TTL_MS,
+    attempts: 0
+  };
+
+  for (const key of getDeleteOtpKeysForUser(user)) {
+    pendingDeleteOtps.set(key, entry);
+  }
+  recordDeleteOtpSent(rateKeys);
+
+  // Determine next cooldown for UI timer
+  const sentCountAfter = (deleteOtpRateStore.get(rateKeys[0])?.timestamps || []).filter(ts => ts > Date.now() - 60 * 60 * 1000).length;
+  const nextCooldownSeconds = sentCountAfter >= 3 ? 300 : sentCountAfter === 2 ? 180 : 60;
+
+  // Send email via configured provider (Resend / Gmail SMTP)
+  if (isEmailProviderConfigured()) {
+    try {
+      const emailResult = await sendSystemEmail({
+        to: targetEmail,
+        subject: "رمز تأكيد حذف حسابك — سوشيال كارت",
+        html: buildDeleteAccountOtpEmailHtml(user.displayName || user.username || "", code)
+      });
+
+      if (!emailResult.success) {
+        const msg = String(emailResult.message || "");
+        const isTimeout = /timeout|مهلة|ETIMEDOUT|ESOCKET|ECONNRESET/i.test(msg);
+        return res.status(isTimeout ? 504 : 502).json({
+          success: false,
+          smtpError: true,
+          timeout: isTimeout,
+          message: isTimeout
+            ? "انتهت مهلة الاتصال بخادم البريد الإلكتروني. يرجى المحاولة مرة أخرى."
+            : "تعذر إرسال رمز التحقق إلى بريدك الإلكتروني حالياً."
+        });
+      }
+
+      return res.json({
+        success: true,
+        deliveryStatus: emailResult.deliveryStatus,
+        maskedEmail: maskEmailAddress(targetEmail),
+        expiresInSeconds: Math.floor(DELETE_OTP_TTL_MS / 1000),
+        cooldownSeconds: nextCooldownSeconds,
+        message: `تم إرسال رمز التحقق إلى بريدك الإلكتروني (${maskEmailAddress(targetEmail)}).`
+      });
+    } catch (err: any) {
+      const errMsg = String(err?.code || err?.message || "");
+      const isTimeout = /ETIMEDOUT|ESOCKET|ECONNRESET|timeout|مهلة/i.test(errMsg);
+      return res.status(isTimeout ? 504 : 502).json({
+        success: false,
+        smtpError: true,
+        timeout: isTimeout,
+        message: isTimeout
+          ? "انتهت مهلة الاتصال بخادم البريد الإلكتروني. يرجى المحاولة مرة أخرى."
+          : "حدث خطأ أثناء إرسال رمز التحقق عبر البريد الإلكتروني."
+      });
+    }
+  }
+
+  // Never leak OTP code in production environments
+  if (process.env.NODE_ENV === "production") {
+    clearPendingDeleteOtpForUser(user);
+    return res.status(503).json({
+      success: false,
+      smtpError: true,
+      deliveryStatus: "key_missing",
+      message: "خدمة البريد الإلكتروني غير مهيأة حالياً لإرسال رمز التحقق."
+    });
+  }
+
+  // Development / local preview without SMTP configured: enforce real server OTP + return preview code
+  return res.json({
+    success: true,
+    deliveryStatus: "preview",
+    maskedEmail: maskEmailAddress(targetEmail),
+    expiresInSeconds: Math.floor(DELETE_OTP_TTL_MS / 1000),
+    cooldownSeconds: nextCooldownSeconds,
+    devPreviewCode: code,
+    message: "لم تُضبط خدمة البريد في بيئة المعاينة المحلية؛ تم إصدار رمز تحقق تجريبي لإتمام الاختبار."
+  });
+});
+
+// 7.5.3 Execute Permanent Account Deletion (No artificial restrictions)
+const handleDeleteAccountRequest: express.RequestHandler = (req, res) => {
+  if (isHoneypotTriggered(req.body)) {
+    return res.status(403).json({
+      success: false,
+      isBot: true,
+      message: "تم حظر الطلب لاشتباه نشاط آلي."
+    });
+  }
+
+  const users = readJsonFile<any[]>(USERS_FILE, []);
+  const resolved = resolveStrictTargetUser(req.body, users);
+  if (!resolved.user) {
+    return res.status(resolved.status || 400).json({
+      success: false,
+      error: resolved.error,
+      message: resolved.message
+    });
+  }
+
+  const user = resolved.user;
+  const lockKey = String(user.id);
+
+  // Concurrency Lock: reject simultaneous double-delete attempts
+  if (activeAccountDeletionLocks.has(lockKey)) {
+    return res.status(409).json({
+      success: false,
+      inProgress: true,
+      message: "عملية حذف هذا الحساب قيد التنفيذ بالفعل، يرجى الانتظار."
+    });
+  }
+
+  activeAccountDeletionLocks.add(lockKey);
+  try {
+    // 1. Password check & per-user throttle (separate scope from request-otp)
+    const pwdThrottleKeys = [`delacc_pwd_user:${user.id}`];
+    if (user.password) {
+      const pwdThrottle = checkThrottleKeys(pwdThrottleKeys);
+      if (pwdThrottle.locked) {
+        res.setHeader("Retry-After", String(pwdThrottle.retryAfter));
+        return res.status(429).json({
+          success: false,
+          rateLimitExceeded: true,
+          retryAfter: pwdThrottle.retryAfter,
+          message: `تم قفل محاولات حذف الحساب مؤقتاً. يرجى الانتظار ${pwdThrottle.retryAfter} ثانية.`
+        });
+      }
+
+      const submittedPassword = req.body?.password;
+      if (!verifyLiteralPasswordTimingSafe(submittedPassword, user.password)) {
+        const failState = recordThrottleFailureKeys(pwdThrottleKeys);
+        if (failState.locked) {
+          res.setHeader("Retry-After", String(failState.retryAfter));
+          return res.status(429).json({
+            success: false,
+            rateLimitExceeded: true,
+            retryAfter: failState.retryAfter,
+            message: `تم قفل محاولات حذف الحساب مؤقتاً بسبب 5 كلمات مرور خاطئة. يرجى الانتظار ${failState.retryAfter} ثانية.`
+          });
+        }
+        return res.status(401).json({
+          success: false,
+          invalidPassword: true,
+          remainingAttempts: Math.max(0, THROTTLE_MAX_FAILURES - failState.failures),
+          message: "كلمة المرور غير صحيحة."
+        });
+      }
+      clearThrottleKeys(pwdThrottleKeys);
+    }
+
+    // 2. Email OTP check (required if email exists & verified OR if a deletion OTP is pending)
+    const pendingOtp = findPendingDeleteOtpForUser(user);
+    const hasEmail = Boolean(user.email && String(user.email).trim().includes("@"));
+    const requiresEmailOtp = hasEmail && (user.isEmailVerified !== false || Boolean(pendingOtp));
+
+    if (requiresEmailOtp) {
+      const otpThrottleKeys = getDeleteOtpThrottleKeysForUser(user);
+      const otpThrottle = checkThrottleKeys(otpThrottleKeys);
+      if (otpThrottle.locked) {
+        res.setHeader("Retry-After", String(otpThrottle.retryAfter));
+        return res.status(429).json({
+          success: false,
+          otpLocked: true,
+          rateLimitExceeded: true,
+          retryAfter: otpThrottle.retryAfter,
+          message: `تم قفل التحقق بالرمز مؤقتاً بسبب محاولات خاطئة متكررة. يرجى الانتظار ${otpThrottle.retryAfter} ثانية.`
+        });
+      }
+
+      const rawOtp = req.body?.otpCode ?? req.body?.otp;
+      if (rawOtp === undefined || rawOtp === null || String(rawOtp).trim() === "") {
+        return res.status(400).json({
+          success: false,
+          otpRequired: true,
+          message: "يرجى إدخال رمز التحقق المرسل إلى بريدك الإلكتروني."
+        });
+      }
+
+      const normalizedOtp = normalizeOtpDigits(rawOtp);
+      if (!pendingOtp) {
+        return res.status(400).json({
+          success: false,
+          otpMissing: true,
+          message: "لم يتم طلب رمز تحقق بعد. يرجى طلب رمز التحقق أولاً."
+        });
+      }
+
+      if (Date.now() > pendingOtp.expiresAt) {
+        clearPendingDeleteOtpForUser(user);
+        return res.status(400).json({
+          success: false,
+          otpExpired: true,
+          message: "انتهت صلاحية رمز التحقق. يرجى طلب رمز جديد."
+        });
+      }
+
+      if (normalizedOtp.length !== 6 || !timingSafeStringEqual(normalizedOtp, pendingOtp.code)) {
+        pendingOtp.attempts += 1;
+        const failState = recordThrottleFailureKeys(otpThrottleKeys, THROTTLE_MAX_FAILURES);
+        if (failState.locked || pendingOtp.attempts >= THROTTLE_MAX_FAILURES) {
+          clearPendingDeleteOtpForUser(user);
+          const retry = Math.max(failState.retryAfter || 60, 60);
+          res.setHeader("Retry-After", String(retry));
+          return res.status(429).json({
+            success: false,
+            otpLocked: true,
+            rateLimitExceeded: true,
+            retryAfter: retry,
+            message: `تم قفل رمز التحقق بعد 5 محاولات خاطئة. يرجى الانتظار ${retry} ثانية قبل طلب رمز جديد.`
+          });
+        }
+        return res.status(401).json({
+          success: false,
+          invalidOtp: true,
+          remainingAttempts: Math.max(0, THROTTLE_MAX_FAILURES - failState.failures),
+          message: "رمز التحقق غير صحيح. يرجى التأكد والمحاولة مرة أخرى."
+        });
+      }
+
+      clearThrottleKeys(otpThrottleKeys);
+    }
+
+    // 3. Step 1: Explicitly revoke ALL active sessions & persist revocation tombstone BEFORE deletion
+    revokeAllUserSessionsBeforeDelete(user);
+    clearSessionCookie(res);
+
+    // 4. Step 2: Zero-Zombie Permanent Deletion (no blocking on existing posts/products/orders)
+    cleanupDeletedUserFromServer(user);
+
+    return res.json({
+      success: true,
+      deletedUserId: user.id,
+      allSessionsRevoked: true,
+      forceLogout: true,
+      message: "تم تسجيل الخروج من جميع الأجهزة وحذف حسابك نهائياً وبنجاح."
+    });
+  } catch (error: any) {
+    return res.status(500).json({
+      success: false,
+      message: error?.message || "حدث خطأ غير متوقع أثناء حذف الحساب."
+    });
+  } finally {
+    activeAccountDeletionLocks.delete(lockKey);
+  }
+};
+
+app.post("/api/auth/delete-account", handleDeleteAccountRequest);
+app.delete("/api/auth/delete-account", handleDeleteAccountRequest);
+
+// =======================================================
+// 7.6 Full Server-Side Authentication & Account Security APIs
+// =======================================================
+function isDisposableEmail(email: string): boolean {
+  const domain = String(email || "").split("@")[1]?.toLowerCase() || "";
+  return DISPOSABLE_EMAIL_DOMAINS.has(domain);
+}
+
+function isValidEmailFormat(email: string): boolean {
+  const clean = String(email || "").trim().toLowerCase();
+  return clean.length >= 6 && clean.length <= 128 && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(clean);
+}
+
+function isValidUsernameFormat(username: string): boolean {
+  const clean = String(username || "").trim().toLowerCase();
+  if (clean.length < 3 || clean.length > 32) return false;
+  if (!/^[a-z0-9_.-]+$/.test(clean)) return false;
+  if (clean.startsWith(".") || clean.endsWith(".") || clean.includes("..")) return false;
+  return true;
+}
+
+function buildGenericOtpEmailHtml(title: string, displayName: string, bodyText: string, code: string): string {
+  const safeName = sanitizeStringValue(displayName || "عزيزنا المستخدم").replace(/[<>]/g, "");
+  const safeTitle = sanitizeStringValue(title).replace(/[<>]/g, "");
+  const safeBody = sanitizeStringValue(bodyText).replace(/[<>]/g, "");
+  return `
+    <div dir="rtl" style="font-family: system-ui, -apple-system, 'Segoe UI', Tahoma, Arial, sans-serif; background:#f8fafc; padding:24px; color:#0f172a;">
+      <div style="max-width:480px; margin:0 auto; background:#ffffff; border:1px solid #e2e8f0; border-radius:20px; padding:28px;">
+        <h2 style="margin:0 0 8px; color:#4f46e5; font-size:20px;">${safeTitle}</h2>
+        <p style="margin:0 0 16px; color:#475569; font-size:14px; line-height:1.7;">
+          مرحباً ${safeName}،<br/>${safeBody}
+        </p>
+        <div style="background:#eef2ff; border:1px dashed #818cf8; border-radius:14px; padding:18px; text-align:center; margin:18px 0;">
+          <span style="font-family:monospace; font-size:32px; font-weight:800; letter-spacing:8px; color:#3730a3;">${code}</span>
+        </div>
+        <p style="margin:0; color:#64748b; font-size:12px;">صالح لمدة 15 دقيقة. إذا لم تطلب هذا الإجراء، يرجى تجاهل الرسالة وتغيير كلمة المرور.</p>
+      </div>
+    </div>
+  `;
+}
+
+// 7.6.1 Register (server-authoritative ID, scrypt hashing, canonical uniqueness, HttpOnly session)
+app.post("/api/auth/register", (req, res) => {
+  if (isHoneypotTriggered(req.body)) {
+    return res.status(403).json({ success: false, isBot: true, message: "تم حظر الطلب لاشتباه نشاط آلي." });
+  }
+
+  const displayName = String(req.body?.displayName || "").trim();
+  const cleanUsername = String(req.body?.username || "").trim().toLowerCase().replace(/\s+/g, "");
+  const cleanEmail = String(req.body?.email || "").trim().toLowerCase();
+  const password = typeof req.body?.password === "string" ? req.body.password : "";
+
+  if (displayName.length < 2 || displayName.length > 50) {
+    return res.status(400).json({ success: false, message: "الاسم الظاهر يجب أن يكون بين حرفين و50 حرفاً." });
+  }
+  if (!isValidUsernameFormat(cleanUsername) || RESERVED_USERNAMES.has(cleanUsername)) {
+    return res.status(400).json({
+      success: false,
+      message: RESERVED_USERNAMES.has(cleanUsername)
+        ? "اسم المستخدم هذا محجوز للنظام، يرجى اختيار اسم آخر."
+        : "صيغة اسم المستخدم غير صالحة (3-32 حرفاً إنجليزياً أو أرقاماً)."
+    });
+  }
+  if (!isValidEmailFormat(cleanEmail) || isDisposableEmail(cleanEmail)) {
+    return res.status(400).json({
+      success: false,
+      message: isDisposableEmail(cleanEmail)
+        ? "نطاقات البريد المؤقت غير مسموح بها."
+        : "صيغة البريد الإلكتروني غير صالحة."
+    });
+  }
+  if (password.length < 6 || password.length > 64) {
+    return res.status(400).json({ success: false, message: "كلمة المرور يجب أن تكون بين 6 و64 حرفاً." });
+  }
+
+  const canonEmail = canonicalizeEmail(cleanEmail);
+  const lockU = `reg_u:${cleanUsername}`;
+  const lockE = `reg_e:${canonEmail}`;
+  if (activeRegisterLocks.has(lockU) || activeRegisterLocks.has(lockE)) {
+    return res.status(409).json({ success: false, message: "عملية التسجيل لهذا الحساب قيد التنفيذ بالفعل." });
+  }
+
+  activeRegisterLocks.add(lockU);
+  activeRegisterLocks.add(lockE);
+  try {
+    const users = readJsonFile<any[]>(USERS_FILE, []);
+    if (users.some(u => u?.email && canonicalizeEmail(u.email) === canonEmail)) {
+      return res.status(409).json({
+        success: false,
+        error: "EMAIL_EXISTS",
+        message: "هذا البريد الإلكتروني مسجل مسبقاً بحساب آخر. يرجى تسجيل الدخول بدلاً من إنشاء حساب جديد."
+      });
+    }
+    if (users.some(u => u?.username && String(u.username).trim().toLowerCase().replace(/\s+/g, "") === cleanUsername)) {
+      return res.status(409).json({
+        success: false,
+        error: "USERNAME_EXISTS",
+        message: "اسم المستخدم هذا محجوز بالفعل لمستخدم آخر. يرجى اختيار اسم مستخدم متاح."
+      });
+    }
+
+    const newUser = {
+      id: `usr_${crypto.randomUUID()}`,
+      username: cleanUsername,
+      displayName,
+      email: cleanEmail,
+      avatar: "https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80",
+      bio: "عضو جديد في منصة سوشيال كارت.",
+      joinedDate: "سبتمبر 2026",
+      isVerifiedSeller: false,
+      sellerRating: 0,
+      sellerReviewsCount: 0,
+      totalSales: 0,
+      trustScore: 100,
+      password: hashPasswordScrypt(password),
+      isEmailVerified: false,
+      twoFactorEnabled: false,
+      createdAt: new Date().toISOString()
+    };
+
+    users.push(newUser);
+    writeJsonFile(USERS_FILE, users);
+    issueSessionCookie(req, res, newUser.id);
+
+    return res.status(201).json({
+      success: true,
+      user: stripSensitiveUserFields(newUser)
+    });
+  } finally {
+    activeRegisterLocks.delete(lockU);
+    activeRegisterLocks.delete(lockE);
+  }
+});
+
+// 7.6.2 Login (server-verified literal password, scrypt auto-upgrade, lockout, HttpOnly cookie)
+app.post("/api/auth/login", (req, res) => {
+  if (isHoneypotTriggered(req.body)) {
+    return res.status(403).json({ success: false, isBot: true, message: "تم حظر الطلب لاشتباه نشاط آلي." });
+  }
+
+  const rawIdentifier = String(req.body?.identifier || req.body?.email || req.body?.username || "").trim();
+  const password = typeof req.body?.password === "string" ? req.body.password : "";
+
+  if (!rawIdentifier || !password) {
+    return res.status(400).json({ success: false, message: "يرجى إدخال البريد الإلكتروني أو اسم المستخدم وكلمة المرور." });
+  }
+
+  const ip = ((req.headers["x-forwarded-for"] as string)?.split(",")[0] || req.socket.remoteAddress || "127.0.0.1").trim();
+  const cleanIdent = rawIdentifier.toLowerCase();
+  const isEmail = cleanIdent.includes("@");
+  const canonIdent = isEmail ? canonicalizeEmail(cleanIdent) : cleanIdent.replace(/\s+/g, "");
+
+  const throttleKeys = [`login_ident:${canonIdent}`, `login_ip:${ip}`];
+  const lockCheck = checkThrottleKeys(throttleKeys);
+  if (lockCheck.locked) {
+    res.setHeader("Retry-After", String(lockCheck.retryAfter));
+    return res.status(429).json({
+      success: false,
+      rateLimitExceeded: true,
+      retryAfter: lockCheck.retryAfter,
+      message: `تم قفل تسجيل الدخول مؤقتاً بسبب محاولات خاطئة متكررة. يرجى الانتظار ${lockCheck.retryAfter} ثانية.`
+    });
+  }
+
+  const users = readJsonFile<any[]>(USERS_FILE, []);
+  const userIdx = users.findIndex(u => {
+    if (!u) return false;
+    if (isEmail) {
+      return u.email && canonicalizeEmail(u.email) === canonIdent;
+    }
+    return u.username && String(u.username).trim().toLowerCase().replace(/\s+/g, "") === canonIdent;
+  });
+
+  const user = userIdx >= 0 ? users[userIdx] : null;
+  const passwordMatches = user && user.password ? verifyLiteralPasswordTimingSafe(password, user.password) : false;
+
+  if (!user || !passwordMatches) {
+    const failState = recordThrottleFailureKeys(throttleKeys);
+    if (failState.locked) {
+      res.setHeader("Retry-After", String(failState.retryAfter));
+      return res.status(429).json({
+        success: false,
+        rateLimitExceeded: true,
+        retryAfter: failState.retryAfter,
+        message: `تم قفل تسجيل الدخول مؤقتاً بعد 5 محاولات خاطئة متتالية. يرجى الانتظار ${failState.retryAfter} ثانية.`
+      });
+    }
+    return res.status(401).json({
+      success: false,
+      remainingAttempts: Math.max(0, THROTTLE_MAX_FAILURES - failState.failures),
+      message: `بيانات تسجيل الدخول غير صحيحة. متبقي لديك (${Math.max(0, THROTTLE_MAX_FAILURES - failState.failures)}) محاولات.`
+    });
+  }
+
+  clearThrottleKeys(throttleKeys);
+
+  // Automatically upgrade legacy plaintext password to scrypt hash on successful login
+  if (typeof user.password === "string" && !user.password.startsWith("scrypt$")) {
+    users[userIdx] = {
+      ...user,
+      password: hashPasswordScrypt(password),
+      updatedAt: new Date().toISOString()
+    };
+    writeJsonFile(USERS_FILE, users);
+  }
+
+  issueSessionCookie(req, res, user.id);
+  return res.json({
+    success: true,
+    user: stripSensitiveUserFields(users[userIdx])
+  });
+});
+
+// 7.6.3 Current Session & Logout Endpoints
+app.get("/api/auth/me", (req, res) => {
+  const users = readJsonFile<any[]>(USERS_FILE, []);
+  const session = getAuthenticatedSession(req, users);
+  if (session.accountDeleted) {
+    clearSessionCookie(res);
+    return res.status(401).json({
+      authenticated: false,
+      accountDeleted: true,
+      sessionRevoked: true,
+      forceLogout: true,
+      message: "تم حذف هذا الحساب وإبطال جميع جلساته."
+    });
+  }
+  if (!session.user) {
+    return res.status(401).json({
+      authenticated: false,
+      sessionRevoked: Boolean(session.revoked)
+    });
+  }
+  return res.json({
+    authenticated: true,
+    user: stripSensitiveUserFields(session.user)
+  });
+});
+
+app.post("/api/auth/logout", (req, res) => {
+  const rawToken = extractRawSessionToken(req);
+  if (rawToken) revokeSessionToken(rawToken);
+  clearSessionCookie(res);
+  return res.json({ success: true });
+});
+
+app.post("/api/auth/logout-all", (req, res) => {
+  const users = readJsonFile<any[]>(USERS_FILE, []);
+  const session = getAuthenticatedSession(req, users);
+  if (!session.user) {
+    clearSessionCookie(res);
+    return res.status(401).json({ success: false, message: "يرجى تسجيل الدخول أولاً." });
+  }
+  revokeAllSessionsForUser(session.user.id);
+  clearSessionCookie(res);
+  return res.json({ success: true, allSessionsRevoked: true });
+});
+
+// 7.6.4 Server-Side Change Password (verifies old password, hashes with scrypt, rotates sessions)
+app.post("/api/auth/change-password", (req, res) => {
+  if (isHoneypotTriggered(req.body)) {
+    return res.status(403).json({ success: false, isBot: true, message: "تم حظر الطلب لاشتباه نشاط آلي." });
+  }
+
+  const users = readJsonFile<any[]>(USERS_FILE, []);
+  const session = getAuthenticatedSession(req, users);
+  if (!session.user) {
+    return res.status(401).json({
+      success: false,
+      sessionRevoked: Boolean(session.revoked),
+      accountDeleted: Boolean(session.accountDeleted),
+      message: "يرجى تسجيل الدخول لتغيير كلمة المرور."
+    });
+  }
+
+  const requestedUserId = typeof req.body?.userId === "string" ? req.body.userId.trim() : "";
+  if (requestedUserId && requestedUserId !== session.user.id) {
+    return res.status(403).json({ success: false, message: "غير مصرح بتغيير كلمة مرور حساب آخر." });
+  }
+
+  const userIdx = users.findIndex(u => u && u.id === session.user.id);
+  if (userIdx < 0) return res.status(404).json({ success: false, message: "الحساب غير موجود." });
+  const user = users[userIdx];
+
+  const oldPassword = typeof req.body?.oldPassword === "string" ? req.body.oldPassword : "";
+  const newPassword = typeof req.body?.newPassword === "string" ? req.body.newPassword : "";
+  const confirmPassword = typeof req.body?.confirmPassword === "string" ? req.body.confirmPassword : newPassword;
+
+  const pwdThrottleKeys = [`changepw_old_user:${user.id}`];
+  const lockCheck = checkThrottleKeys(pwdThrottleKeys);
+  if (lockCheck.locked) {
+    res.setHeader("Retry-After", String(lockCheck.retryAfter));
+    return res.status(429).json({
+      success: false,
+      rateLimitExceeded: true,
+      retryAfter: lockCheck.retryAfter,
+      message: `تم إيقاف تغيير كلمة المرور مؤقتاً بسبب محاولات خاطئة متكررة. يرجى الانتظار ${lockCheck.retryAfter} ثانية.`
+    });
+  }
+
+  if (user.password) {
+    if (!verifyLiteralPasswordTimingSafe(oldPassword, user.password)) {
+      const failState = recordThrottleFailureKeys(pwdThrottleKeys);
+      if (failState.locked) {
+        res.setHeader("Retry-After", String(failState.retryAfter));
+        return res.status(429).json({
+          success: false,
+          rateLimitExceeded: true,
+          retryAfter: failState.retryAfter,
+          message: `تم قفل تغيير كلمة المرور مؤقتاً. يرجى الانتظار ${failState.retryAfter} ثانية.`
+        });
+      }
+      return res.status(401).json({
+        success: false,
+        message: "كلمة المرور الحالية غير صحيحة! يرجى إدخال كلمة المرور السابقة لتأكيد هويتك."
+      });
+    }
+    clearThrottleKeys(pwdThrottleKeys);
+  }
+
+  if (newPassword.length < 6 || newPassword.length > 64) {
+    return res.status(400).json({ success: false, message: "كلمة المرور الجديدة يجب أن تكون 6 أحرف على الأقل." });
+  }
+  if (user.password && newPassword === oldPassword) {
+    return res.status(400).json({ success: false, message: "كلمة المرور الجديدة لا يمكن أن تكون مطابقة لكلمة المرور الحالية." });
+  }
+  if (newPassword !== confirmPassword) {
+    return res.status(400).json({ success: false, message: "كلمة المرور وتأكيدها غير متطابقين." });
+  }
+
+  users[userIdx] = {
+    ...user,
+    password: hashPasswordScrypt(newPassword),
+    updatedAt: new Date().toISOString()
+  };
+  writeJsonFile(USERS_FILE, users);
+
+  // Rotate sessions: revoke all other devices, issue fresh cookie for current session
+  revokeAllSessionsForUser(user.id);
+  issueSessionCookie(req, res, user.id);
+
+  return res.json({
+    success: true,
+    sessionsRotated: true,
+    user: stripSensitiveUserFields(users[userIdx]),
+    message: "تم حفظ كلمة المرور بنجاح!"
+  });
+});
+
+// 7.6.5 Server-Side Email Verification OTP
+app.post("/api/auth/email/send-verify-otp", async (req, res) => {
+  if (isHoneypotTriggered(req.body)) {
+    return res.status(403).json({ success: false, isBot: true, message: "تم حظر الطلب لاشتباه نشاط آلي." });
+  }
+
+  const users = readJsonFile<any[]>(USERS_FILE, []);
+  const session = getAuthenticatedSession(req, users);
+  if (!session.user) {
+    return res.status(401).json({ success: false, message: "يرجى تسجيل الدخول أولاً." });
+  }
+
+  const user = session.user;
+  const targetEmail = String(user.email || "").trim().toLowerCase();
+  if (!isValidEmailFormat(targetEmail)) {
+    return res.status(400).json({ success: false, message: "لا يوجد بريد إلكتروني صالح مرتبط بحسابك." });
+  }
+
+  const rateKeys = [`verify:${user.id}`, `verify:${canonicalizeEmail(targetEmail)}`];
+  const rateCheck = checkDeleteOtpResendLimit(rateKeys);
+  if (!rateCheck.allowed) {
+    res.setHeader("Retry-After", String(rateCheck.remainingSeconds));
+    return res.status(429).json({
+      success: false,
+      rateLimitExceeded: true,
+      remainingSeconds: rateCheck.remainingSeconds,
+      message: `يرجى الانتظار ${rateCheck.remainingSeconds} ثانية قبل إعادة إرسال رمز جديد.`
+    });
+  }
+
+  const code = String(crypto.randomInt(100000, 1000000));
+  pendingEmailVerifyOtps.set(user.id, {
+    code,
+    userId: user.id,
+    email: targetEmail,
+    expiresAt: Date.now() + DELETE_OTP_TTL_MS,
+    attempts: 0
+  });
+  recordDeleteOtpSent(rateKeys);
+
+  if (isEmailProviderConfigured()) {
+    const emailRes = await sendSystemEmail({
+      to: targetEmail,
+      subject: "رمز توثيق البريد الإلكتروني — سوشيال كارت",
+      html: buildGenericOtpEmailHtml("توثيق بريدك الإلكتروني", user.displayName || user.username, "استخدم الرمز التالي لتفعيل وتوثيق بريدك الإلكتروني:", code)
+    });
+    if (!emailRes.success) {
+      return res.status(502).json({ success: false, smtpError: true, message: emailRes.message || "تعذر إرسال رمز التحقق." });
+    }
+    return res.json({
+      success: true,
+      cooldownSeconds: 60,
+      message: `تم إرسال رمز التحقق إلى بريدك الإلكتروني (${maskEmailAddress(targetEmail)}).`
+    });
+  }
+
+  if (process.env.NODE_ENV === "production") {
+    pendingEmailVerifyOtps.delete(user.id);
+    return res.status(503).json({ success: false, smtpError: true, message: "خدمة البريد الإلكتروني غير مهيأة حالياً." });
+  }
+
+  return res.json({
+    success: true,
+    cooldownSeconds: 60,
+    deliveryStatus: "preview",
+    devPreviewCode: code,
+    message: "لم تُضبط خدمة البريد في المعاينة المحلية؛ تم إصدار رمز تجريبي للتفعيل."
+  });
+});
+
+app.post("/api/auth/email/confirm-verify-otp", (req, res) => {
+  const users = readJsonFile<any[]>(USERS_FILE, []);
+  const session = getAuthenticatedSession(req, users);
+  if (!session.user) {
+    return res.status(401).json({ success: false, message: "يرجى تسجيل الدخول أولاً." });
+  }
+
+  const user = session.user;
+  const throttleKeys = [`verify_otp_user:${user.id}`];
+  const lockCheck = checkThrottleKeys(throttleKeys);
+  if (lockCheck.locked) {
+    res.setHeader("Retry-After", String(lockCheck.retryAfter));
+    return res.status(429).json({ success: false, rateLimitExceeded: true, retryAfter: lockCheck.retryAfter, message: `تم قفل التحقق مؤقتاً. يرجى الانتظار ${lockCheck.retryAfter} ثانية.` });
+  }
+
+  const pending = pendingEmailVerifyOtps.get(user.id);
+  const rawOtp = req.body?.otpCode ?? req.body?.otp;
+  if (!rawOtp || !String(rawOtp).trim()) {
+    return res.status(400).json({ success: false, otpRequired: true, message: "يرجى إدخال رمز التحقق." });
+  }
+  if (!pending) {
+    return res.status(400).json({ success: false, otpMissing: true, message: "يرجى طلب رمز تحقق جديد أولاً." });
+  }
+  if (Date.now() > pending.expiresAt) {
+    pendingEmailVerifyOtps.delete(user.id);
+    return res.status(400).json({ success: false, otpExpired: true, message: "انتهت صلاحية رمز التحقق." });
+  }
+
+  const normalized = normalizeOtpDigits(rawOtp);
+  if (normalized.length !== 6 || !timingSafeStringEqual(normalized, pending.code)) {
+    pending.attempts += 1;
+    const failState = recordThrottleFailureKeys(throttleKeys);
+    if (failState.locked || pending.attempts >= THROTTLE_MAX_FAILURES) {
+      pendingEmailVerifyOtps.delete(user.id);
+      return res.status(429).json({ success: false, otpLocked: true, retryAfter: Math.max(failState.retryAfter, 60), message: "تم قفل الرمز بعد 5 محاولات خاطئة." });
+    }
+    return res.status(401).json({ success: false, invalidOtp: true, message: "رمز التحقق غير صحيح." });
+  }
+
+  pendingEmailVerifyOtps.delete(user.id);
+  clearThrottleKeys(throttleKeys);
+
+  const idx = users.findIndex(u => u && u.id === user.id);
+  if (idx < 0) return res.status(404).json({ success: false, message: "الحساب غير موجود." });
+  users[idx] = { ...users[idx], isEmailVerified: true, updatedAt: new Date().toISOString() };
+  writeJsonFile(USERS_FILE, users);
+
+  return res.json({
+    success: true,
+    user: stripSensitiveUserFields(users[idx]),
+    message: "تم توثيق البريد الإلكتروني بنجاح!"
+  });
+});
+
+// 7.6.6 Server-Side Change Email OTP (authorizes via old email, verifies uniqueness canonically)
+app.post("/api/auth/change-email/request-otp", async (req, res) => {
+  if (isHoneypotTriggered(req.body)) {
+    return res.status(403).json({ success: false, isBot: true, message: "تم حظر الطلب لاشتباه نشاط آلي." });
+  }
+
+  const users = readJsonFile<any[]>(USERS_FILE, []);
+  const session = getAuthenticatedSession(req, users);
+  if (!session.user) {
+    return res.status(401).json({ success: false, message: "يرجى تسجيل الدخول لتغيير البريد الإلكتروني." });
+  }
+
+  const user = session.user;
+  const newEmail = String(req.body?.newEmail || "").trim().toLowerCase();
+  if (!isValidEmailFormat(newEmail) || isDisposableEmail(newEmail)) {
+    return res.status(400).json({ success: false, message: "صيغة البريد الإلكتروني الجديد غير صالحة أو غير مسموح بها." });
+  }
+
+  const currentEmail = String(user.email || "").trim().toLowerCase();
+  if (currentEmail && newEmail === currentEmail) {
+    return res.status(400).json({ success: false, message: "البريد الإلكتروني الجديد مطابق لبريدك الحالي." });
+  }
+
+  const canonNew = canonicalizeEmail(newEmail);
+  if (users.some(u => u && u.id !== user.id && u.email && canonicalizeEmail(u.email) === canonNew)) {
+    return res.status(409).json({ success: false, error: "EMAIL_EXISTS", message: "هذا البريد الإلكتروني مستخدم بالفعل بحساب آخر." });
+  }
+
+  const targetEmail = currentEmail || newEmail;
+  const rateKeys = [`chgemail:${user.id}`, `chgemail:${canonicalizeEmail(targetEmail)}`];
+  const rateCheck = checkDeleteOtpResendLimit(rateKeys);
+  if (!rateCheck.allowed) {
+    res.setHeader("Retry-After", String(rateCheck.remainingSeconds));
+    return res.status(429).json({
+      success: false,
+      rateLimitExceeded: true,
+      remainingSeconds: rateCheck.remainingSeconds,
+      message: `يرجى الانتظار ${rateCheck.remainingSeconds} ثانية قبل إعادة إرسال رمز جديد.`
+    });
+  }
+
+  const code = String(crypto.randomInt(100000, 1000000));
+  pendingEmailChangeOtps.set(user.id, {
+    code,
+    userId: user.id,
+    email: targetEmail,
+    pendingNewEmail: newEmail,
+    expiresAt: Date.now() + DELETE_OTP_TTL_MS,
+    attempts: 0
+  });
+  recordDeleteOtpSent(rateKeys);
+
+  if (isEmailProviderConfigured()) {
+    const emailRes = await sendSystemEmail({
+      to: targetEmail,
+      subject: "رمز تأكيد تغيير البريد الإلكتروني — سوشيال كارت",
+      html: buildGenericOtpEmailHtml(
+        "تأكيد تغيير البريد الإلكتروني",
+        user.displayName || user.username,
+        `تم طلب تغيير بريدك الإلكتروني إلى (${newEmail}). يرجى إدخال رمز التفويض التالي لإتمام التغيير:`,
+        code
+      )
+    });
+    if (!emailRes.success) {
+      return res.status(502).json({ success: false, smtpError: true, message: emailRes.message || "تعذر إرسال رمز التحقق." });
+    }
+    return res.json({
+      success: true,
+      cooldownSeconds: 60,
+      maskedTarget: maskEmailAddress(targetEmail),
+      message: `تم إرسال رمز التحقق الأمني إلى بريدك الحالي (${maskEmailAddress(targetEmail)}).`
+    });
+  }
+
+  if (process.env.NODE_ENV === "production") {
+    pendingEmailChangeOtps.delete(user.id);
+    return res.status(503).json({ success: false, smtpError: true, message: "خدمة البريد الإلكتروني غير مهيأة حالياً." });
+  }
+
+  return res.json({
+    success: true,
+    cooldownSeconds: 60,
+    maskedTarget: maskEmailAddress(targetEmail),
+    deliveryStatus: "preview",
+    devPreviewCode: code,
+    message: "لم تُضبط خدمة البريد في المعاينة المحلية؛ تم إصدار رمز تجريبي لإتمام تغيير البريد."
+  });
+});
+
+app.post("/api/auth/change-email/confirm", (req, res) => {
+  const users = readJsonFile<any[]>(USERS_FILE, []);
+  const session = getAuthenticatedSession(req, users);
+  if (!session.user) {
+    return res.status(401).json({ success: false, message: "يرجى تسجيل الدخول أولاً." });
+  }
+
+  const user = session.user;
+  const throttleKeys = [`chgemail_otp_user:${user.id}`];
+  const lockCheck = checkThrottleKeys(throttleKeys);
+  if (lockCheck.locked) {
+    res.setHeader("Retry-After", String(lockCheck.retryAfter));
+    return res.status(429).json({ success: false, rateLimitExceeded: true, retryAfter: lockCheck.retryAfter, message: `تم قفل التحقق مؤقتاً. يرجى الانتظار ${lockCheck.retryAfter} ثانية.` });
+  }
+
+  const pending = pendingEmailChangeOtps.get(user.id);
+  const rawOtp = req.body?.otpCode ?? req.body?.otp;
+  if (!rawOtp || !String(rawOtp).trim()) {
+    return res.status(400).json({ success: false, otpRequired: true, message: "يرجى إدخال رمز التحقق." });
+  }
+  if (!pending || !pending.pendingNewEmail) {
+    return res.status(400).json({ success: false, otpMissing: true, message: "يرجى طلب رمز تغيير البريد أولاً." });
+  }
+  if (Date.now() > pending.expiresAt) {
+    pendingEmailChangeOtps.delete(user.id);
+    return res.status(400).json({ success: false, otpExpired: true, message: "انتهت صلاحية رمز التحقق." });
+  }
+
+  const normalized = normalizeOtpDigits(rawOtp);
+  if (normalized.length !== 6 || !timingSafeStringEqual(normalized, pending.code)) {
+    pending.attempts += 1;
+    const failState = recordThrottleFailureKeys(throttleKeys);
+    if (failState.locked || pending.attempts >= THROTTLE_MAX_FAILURES) {
+      pendingEmailChangeOtps.delete(user.id);
+      return res.status(429).json({ success: false, otpLocked: true, retryAfter: Math.max(failState.retryAfter, 60), message: "تم قفل الرمز بعد 5 محاولات خاطئة." });
+    }
+    return res.status(401).json({ success: false, invalidOtp: true, message: "رمز التحقق غير صحيح." });
+  }
+
+  const newEmail = pending.pendingNewEmail;
+  const canonNew = canonicalizeEmail(newEmail);
+  if (users.some(u => u && u.id !== user.id && u.email && canonicalizeEmail(u.email) === canonNew)) {
+    pendingEmailChangeOtps.delete(user.id);
+    return res.status(409).json({ success: false, error: "EMAIL_EXISTS", message: "هذا البريد الإلكتروني مستخدم بالفعل بحساب آخر." });
+  }
+
+  pendingEmailChangeOtps.delete(user.id);
+  clearThrottleKeys(throttleKeys);
+
+  const idx = users.findIndex(u => u && u.id === user.id);
+  if (idx < 0) return res.status(404).json({ success: false, message: "الحساب غير موجود." });
+  users[idx] = {
+    ...users[idx],
+    email: newEmail,
+    isEmailVerified: true,
+    updatedAt: new Date().toISOString()
+  };
+  writeJsonFile(USERS_FILE, users);
+
+  return res.json({
+    success: true,
+    user: stripSensitiveUserFields(users[idx]),
+    message: "تم تغيير البريد الإلكتروني وتوثيقه بنجاح!"
+  });
+});
+
 // 8. User Persistence APIs & Uniqueness Validation
 app.get(["/api/auth/check-unique", "/api/users/check-unique"], (req, res) => {
   const { username, email, excludeId } = req.query;
@@ -1596,10 +3490,11 @@ app.get(["/api/auth/check-unique", "/api/users/check-unique"], (req, res) => {
 
   if (email && typeof email === 'string') {
     const cleanE = email.trim().toLowerCase();
+    const canonE = canonicalizeEmail(cleanE);
     emailTaken = users.some(u => 
       (!excludeId || u.id !== excludeId) && 
       u.email && 
-      u.email.trim().toLowerCase() === cleanE
+      (u.email.trim().toLowerCase() === cleanE || canonicalizeEmail(u.email) === canonE)
     );
   }
 
@@ -1629,14 +3524,26 @@ app.post("/api/security/verify-captcha", (req, res) => {
 
 app.get("/api/users", (req, res) => {
   const users = readJsonFile<any[]>(USERS_FILE, []);
-  const cleanUsers = users.filter(u => u && !SERVER_FAKE_USERNAMES.has(u.username?.toLowerCase()) && !u.id?.startsWith('demo_'));
+  const cleanUsers = users
+    .filter(u => u && !SERVER_FAKE_USERNAMES.has(u.username?.toLowerCase()) && !u.id?.startsWith('demo_'))
+    .map(stripSensitiveUserFields);
   res.json(cleanUsers);
 });
 
 app.get("/api/users/:identifier", (req, res) => {
   const { identifier } = req.params;
+  const decoded = decodeURIComponent(identifier).trim();
+  if (revokedDeletedUserIds.has(identifier) || revokedDeletedUserIds.has(decoded)) {
+    return res.status(401).json({
+      error: "ACCOUNT_DELETED",
+      accountDeleted: true,
+      sessionRevoked: true,
+      forceLogout: true,
+      message: "تم حذف هذا الحساب وإبطال جميع جلساته."
+    });
+  }
   const users = readJsonFile<any[]>(USERS_FILE, []);
-  const cleanId = decodeURIComponent(identifier).toLowerCase();
+  const cleanId = decoded.toLowerCase();
   const user = users.find(u => 
     u.id === identifier || 
     (u.email && u.email.toLowerCase() === cleanId) || 
@@ -1645,7 +3552,7 @@ app.get("/api/users/:identifier", (req, res) => {
   if (!user) {
     return res.status(404).json({ error: "User not found" });
   }
-  res.json(user);
+  res.json(stripSensitiveUserFields(user));
 });
 
 app.post("/api/users", (req, res) => {
@@ -1654,13 +3561,47 @@ app.post("/api/users", (req, res) => {
     if (!user || (!user.id && !user.email && !user.username)) {
       return res.status(400).json({ error: "Invalid user data provided" });
     }
+    const incomingId = typeof user.id === "string" ? user.id.trim() : "";
+    if (incomingId && revokedDeletedUserIds.has(incomingId)) {
+      return res.status(401).json({
+        error: "ACCOUNT_DELETED",
+        accountDeleted: true,
+        sessionRevoked: true,
+        forceLogout: true,
+        message: "تم حذف هذا الحساب وإبطال جميع جلساته ولا يمكن إعادة تفعيله بنفس المعرّف."
+      });
+    }
     const users = readJsonFile<any[]>(USERS_FILE, []);
     
     // Exact match for UPDATE by user.id
     const existingIndex = users.findIndex(u => user.id && u.id === user.id);
 
     if (existingIndex >= 0) {
-      // Updating existing user: check if new username or email conflicts with someone else
+      const existing = users[existingIndex];
+
+      // Block direct unverified mutations of email, password, or isEmailVerified via generic profile endpoint
+      const incomingEmail = user.email ? String(user.email).trim().toLowerCase() : "";
+      const existingEmail = existing.email ? String(existing.email).trim().toLowerCase() : "";
+      if (incomingEmail && existingEmail && incomingEmail !== existingEmail) {
+        return res.status(403).json({
+          error: "USE_DEDICATED_AUTH_ROUTE",
+          message: "يرجى تغيير البريد الإلكتروني عبر مسار التحقق الأمني (OTP)."
+        });
+      }
+      if (typeof user.password === "string" && user.password.length > 0) {
+        return res.status(403).json({
+          error: "USE_DEDICATED_AUTH_ROUTE",
+          message: "يرجى تغيير كلمة المرور عبر مسار الأمان المخصص."
+        });
+      }
+      if (user.isEmailVerified === true && existing.isEmailVerified !== true) {
+        return res.status(403).json({
+          error: "USE_DEDICATED_AUTH_ROUTE",
+          message: "يرجى توثيق البريد الإلكتروني عبر رمز التحقق (OTP)."
+        });
+      }
+
+      // Updating existing user: check if new username conflicts with someone else
       if (user.username) {
         const cleanU = user.username.trim().toLowerCase().replace(/\s+/g, '');
         const conflict = users.some(u => u.id !== user.id && u.username && u.username.trim().toLowerCase().replace(/\s+/g, '') === cleanU);
@@ -1669,32 +3610,24 @@ app.post("/api/users", (req, res) => {
         }
       }
 
-      if (user.email) {
-        const cleanE = user.email.trim().toLowerCase();
-        const conflict = users.some(u => u.id !== user.id && u.email && u.email.trim().toLowerCase() === cleanE);
-        if (conflict) {
-          return res.status(409).json({ error: "EMAIL_EXISTS", message: "البريد الإلكتروني مستخدم بالفعل بحساب آخر" });
-        }
-      }
-
       users[existingIndex] = {
-        ...users[existingIndex],
-        ...user,
-        username: user.username ? user.username.trim().toLowerCase().replace(/\s+/g, '') : users[existingIndex].username,
-        email: user.email ? user.email.trim().toLowerCase() : users[existingIndex].email,
-        savedCard: ('savedCard' in user) ? user.savedCard : users[existingIndex].savedCard,
-        password: user.password !== undefined ? user.password : users[existingIndex].password,
-        bio: user.bio !== undefined ? user.bio : users[existingIndex].bio,
+        ...existing,
+        displayName: user.displayName !== undefined ? user.displayName : existing.displayName,
+        username: user.username ? user.username.trim().toLowerCase().replace(/\s+/g, '') : existing.username,
+        avatar: user.avatar !== undefined ? user.avatar : existing.avatar,
+        savedCard: ('savedCard' in user) ? user.savedCard : existing.savedCard,
+        bio: user.bio !== undefined ? user.bio : existing.bio,
         updatedAt: new Date().toISOString()
       };
       writeJsonFile(USERS_FILE, users);
-      return res.json(users[existingIndex]);
+      return res.json(stripSensitiveUserFields(users[existingIndex]));
     } else {
-      // Creating NEW user (Sign up): STRICT check for duplicate email or username
+      // Creating NEW user (API compatibility & Firebase Google signup): STRICT canonical uniqueness + scrypt hashing
       const cleanU = (user.username || '').trim().toLowerCase().replace(/\s+/g, '');
       const cleanE = (user.email || '').trim().toLowerCase();
+      const canonE = cleanE ? canonicalizeEmail(cleanE) : '';
 
-      if (cleanE && users.some(u => u.email && u.email.trim().toLowerCase() === cleanE)) {
+      if (cleanE && users.some(u => u.email && (u.email.trim().toLowerCase() === cleanE || canonicalizeEmail(u.email) === canonE))) {
         return res.status(409).json({
           error: "EMAIL_EXISTS",
           message: "هذا البريد الإلكتروني مسجل مسبقاً بحساب آخر. يرجى تسجيل الدخول بدلاً من إنشاء حساب جديد."
@@ -1708,15 +3641,18 @@ app.post("/api/users", (req, res) => {
         });
       }
 
+      const rawPassword = typeof user.password === "string" && user.password.length > 0 ? user.password : undefined;
       const newUser = {
         ...user,
+        id: incomingId || `usr_${crypto.randomUUID()}`,
         username: cleanU,
         email: cleanE,
+        password: rawPassword ? (rawPassword.startsWith("scrypt$") ? rawPassword : hashPasswordScrypt(rawPassword)) : undefined,
         createdAt: user.createdAt || new Date().toISOString()
       };
       users.push(newUser);
       writeJsonFile(USERS_FILE, users);
-      return res.status(201).json(newUser);
+      return res.status(201).json(stripSensitiveUserFields(newUser));
     }
   } catch (error: any) {
     res.status(500).json({ error: error.message || "Failed to persist user" });
@@ -2093,16 +4029,21 @@ app.delete(["/api/conversations/:id", "/conversations/:id"], (req, res) => {
   }
 });
 
-// Global Error Handler to guarantee JSON responses and prevent uncaught 500 HTML responses
+// Global Error Handler to guarantee safe JSON responses without leaking internal stack traces/paths
 app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
-  console.error("Unhandled Server Error:", err);
+  console.error("Unhandled Server Error:", err?.message || err);
   if (res.headersSent) {
     return next(err);
   }
-  res.status(200).json({
+  const statusCode = Number(err?.status || err?.statusCode) || 500;
+  const safeStatus = statusCode >= 400 && statusCode < 600 ? statusCode : 500;
+  const isProd = process.env.NODE_ENV === "production";
+  res.status(safeStatus).json({
     success: false,
-    error: err.message || "Internal server error",
-    message: `خطأ أثناء المعالجة: ${err.message || "يرجى التحقق من إعدادات Vercel"}`
+    error: safeStatus >= 500 && isProd ? "INTERNAL_SERVER_ERROR" : (err?.code || "REQUEST_ERROR"),
+    message: safeStatus >= 500
+      ? "حدث خطأ داخلي في الخادم. يرجى المحاولة لاحقاً."
+      : (err?.message || "تعذر إتمام الطلب.")
   });
 });
 

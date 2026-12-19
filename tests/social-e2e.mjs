@@ -1577,7 +1577,40 @@ async function cleanupTestData(trackers) {
     console.warn('[Cleanup] carts.json cleanup warning:', err.message);
   }
 
-  console.log('[Cleanup] Surgical test cleanup across all 6 data/*.json files completed.');
+  try {
+    const sessionsFile = path.join(DATA_DIR, 'sessions.json');
+    if (fs.existsSync(sessionsFile)) {
+      const sessionsObj = JSON.parse(fs.readFileSync(sessionsFile, 'utf8'));
+      if (sessionsObj && typeof sessionsObj === 'object' && !Array.isArray(sessionsObj)) {
+        let changed = false;
+        for (const [tokenHash, session] of Object.entries(sessionsObj)) {
+          const uid = String(session?.userId || '').trim().toLowerCase();
+          if (!uid || deletedUserIds.has(uid) || !remainingRealUserIds.has(uid)) {
+            delete sessionsObj[tokenHash];
+            changed = true;
+          }
+        }
+        if (changed) {
+          fs.writeFileSync(sessionsFile, JSON.stringify(sessionsObj, null, 2));
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[Cleanup] sessions.json cleanup warning:', err.message);
+  }
+
+  for (const secFile of ['revoked_tokens.json', 'auth_security_state.json']) {
+    try {
+      const fullPath = path.join(DATA_DIR, secFile);
+      if (fs.existsSync(fullPath)) {
+        fs.unlinkSync(fullPath);
+      }
+    } catch (err) {
+      console.warn(`[Cleanup] ${secFile} cleanup warning:`, err.message);
+    }
+  }
+
+  console.log('[Cleanup] Surgical test cleanup across all data/*.json files completed.');
 }
 
 async function runSecurityAndUniquenessSuite(browser, trackers, errors, runId) {
