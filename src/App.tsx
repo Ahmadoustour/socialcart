@@ -1113,6 +1113,10 @@ export default function App() {
                 }
                 return null;
               }
+              if (res.status === 404) {
+                forceClearLocalSession(u.id, u.email, u.username, false);
+                return null;
+              }
               return res.ok ? res.json() : null;
             })
             .then(serverUser => {

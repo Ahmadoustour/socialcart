@@ -618,6 +618,25 @@ async function main() {
       'وجود حقل مصيدة البوت المخفي (fax_number) في نموذج الدخول والتسجيل',
       `عدد حقول المصيدة المكتشفة=${hasHoneypot}`);
 
+    // 1.12-ui: Poisoned localStorage user data ignored when loading (server is sole authority)
+    const ctxPoison = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const pagePoison = await ctxPoison.newPage();
+    await pagePoison.addInitScript(() => {
+      try {
+        localStorage.setItem('socialcart_logged_in', 'true');
+        localStorage.setItem('socialcart_user', JSON.stringify({ id: 'usr_spoof', username: 'spoof_admin', displayName: 'Spoof Admin', email: 'spoof@example.com' }));
+        localStorage.setItem('socialcart_users', JSON.stringify([{ id: 'usr_spoof', username: 'spoof_admin', email: 'spoof@example.com' }]));
+      } catch {}
+    });
+    await pagePoison.goto(BASE, { waitUntil: 'networkidle' });
+    await pagePoison.waitForTimeout(700);
+    const spoofLoggedIn = await pagePoison.evaluate(() => localStorage.getItem('socialcart_logged_in'));
+    const spoofProfileVisible = await pagePoison.locator('[data-testid="nav-tab-profile"]').first().isVisible().catch(() => false);
+    record('1.12-ui', 1, (spoofLoggedIn === 'false' && !spoofProfileVisible) ? 'PASS' : 'FAIL',
+      'تجاهل ومسح بيانات المستخدم المزوّرة في localStorage والاعتماد الحصري على الخادم',
+      `spoofLoggedIn=${spoofLoggedIn}, spoofProfileVisible=${spoofProfileVisible}`);
+    await ctxPoison.close();
+
     // Protected tabs blocked when logged out
     await page.goto(BASE, { waitUntil: 'networkidle' });
     const profileTabVisibleLoggedOut = await page.locator('[data-testid="nav-tab-profile"]').first().isVisible().catch(() => false);
@@ -651,6 +670,10 @@ async function main() {
     await page.getByText(/غير صحيحة/).first().waitFor({ timeout: 5000 });
     record('2.3-ui', 2, 'PASS', 'حساسية حالة الأحرف في كلمة السر عند الدخول', 'رُفضت كلمة السر بأحرف صغيرة');
 
+    // 2.8-ui: Poisoned localStorage cleared/overwritten by authentic server user upon login
+    await page.evaluate(() => {
+      localStorage.setItem('socialcart_users', JSON.stringify([{ id: 'fake_99', username: 'fake_user', email: 'fake@example.com' }]));
+    });
     // Valid login by username (with exact special-char password)
     await page.locator('input[placeholder*="name@example.com"]').fill(u1.username);
     await page.locator('input[placeholder="••••••••"]').first().fill(u1.password);
@@ -659,10 +682,14 @@ async function main() {
     await page.waitForTimeout(500);
     const loggedInFlag = await page.evaluate(() => localStorage.getItem('socialcart_logged_in'));
     const storedUserRaw = await page.evaluate(() => localStorage.getItem('socialcart_user'));
-    const storesPlainPwLocal = storedUserRaw ? JSON.parse(storedUserRaw).password === u1.password : false;
+    const storedUserObj = storedUserRaw ? JSON.parse(storedUserRaw) : null;
+    const storesPlainPwLocal = storedUserObj ? storedUserObj.password === u1.password : false;
     record('2.1-ui', 2, loggedInFlag === 'true' ? 'PASS' : 'FAIL',
       'تسجيل الدخول باسم المستخدم وكلمة سر برموز خاصة عبر الواجهة',
       `socialcart_logged_in=${loggedInFlag}`);
+    record('2.8-ui', 2, storedUserObj?.username === u1.username && storedUserObj?.id !== 'fake_99' ? 'PASS' : 'FAIL',
+      'اعتماد هوية الخادم وتجاهل سجل المستخدمين المحلي المسمّم عند تسجيل الدخول',
+      `username=${storedUserObj?.username}, id=${storedUserObj?.id}`);
     record('2.19', 2, !storesPlainPwLocal ? 'PASS' : 'FAIL',
       'عدم تخزين كلمة السر النصية داخل localStorage',
       storesPlainPwLocal ? 'تم العثور على password نصياً داخل socialcart_user' : 'غير موجودة');
@@ -683,6 +710,13 @@ async function main() {
     record('7.ui', 7, hasDeleteBtn ? 'PASS' : 'FAIL',
       'وجود زر/واجهة حذف الحساب في الملف الشخصي (قسم الأمان)',
       hasDeleteBtn ? 'موجود ومتاح في تبويب الأمان وكلمة المرور' : 'غير موجود في ProfileView');
+
+    // 5.12-ui: Exact Arabic password-change tab labels
+    const hasOldPwTab = await page.getByRole('button', { name: 'عبر كلمة المرور القديمة', exact: true }).isVisible().catch(() => false);
+    const hasEmailTab = await page.getByRole('button', { name: 'عبر الإيميل', exact: true }).isVisible().catch(() => false);
+    record('5.12-ui', 5, (hasOldPwTab && hasEmailTab) ? 'PASS' : 'FAIL',
+      'مطابقة تسميات تبويبات تغيير كلمة السر في الواجهة العربية',
+      `oldPwTab=${hasOldPwTab}, emailTab=${hasEmailTab}`);
 
     // Section 5 UI: Change Password tab
     await page.getByRole('button', { name: /الأمان وكلمة المرور/ }).click();
@@ -731,17 +765,28 @@ async function main() {
       'فتح نافذة OTP وعدم تغيير البريد قبل التأكيد',
       `otpModal=${otpModalVisible}, البريد في الخادم=${serverEmailAfterReq.json?.email}`);
 
-    // Close modal & test Logout
+    // Close modal & test Logout (3.3-ui: isolate other account cart key on logout)
     await page.keyboard.press('Escape').catch(() => {});
     await page.goto(BASE, { waitUntil: 'networkidle' });
+    await page.evaluate(() => {
+      localStorage.setItem('socialcart_cart_other_account', JSON.stringify([{ testKeep: true }]));
+    });
     await page.locator('[data-testid="nav-tab-profile"]').first().click();
     await page.getByRole('button', { name: /تسجيل الخروج/ }).first().click();
     await page.waitForTimeout(400);
     const loggedOutFlag = await page.evaluate(() => localStorage.getItem('socialcart_logged_in'));
     const userAfterLogout = await page.evaluate(() => localStorage.getItem('socialcart_user'));
+    const otherCartPreserved = await page.evaluate(() => {
+      const raw = localStorage.getItem('socialcart_cart_other_account');
+      localStorage.removeItem('socialcart_cart_other_account');
+      return Boolean(raw && raw.includes('testKeep'));
+    });
     record('3.1-ui', 3, loggedOutFlag === 'false' && !userAfterLogout ? 'PASS' : 'FAIL',
       'تسجيل الخروج ومسح جلسة المستخدم المحلي',
       `socialcart_logged_in=${loggedOutFlag}, socialcart_user=${userAfterLogout}`);
+    record('3.3-ui', 3, otherCartPreserved ? 'PASS' : 'FAIL',
+      'مسح بيانات الجلسة النشطة فقط عند الخروج مع إبقاء سلة الحسابات الأخرى معزولة',
+      `otherCartPreserved=${otherCartPreserved}`);
 
     // Reload after logout stays logged out
     await page.reload({ waitUntil: 'networkidle' });
@@ -793,6 +838,15 @@ async function main() {
     await pageFp.getByRole('button', { name: /تسجيل الدخول/ }).first().click();
     await pageFp.locator('input[placeholder*="name@example.com"]').fill(u1.email);
     await pageFp.locator('[data-testid="forgot-password-btn"]').click();
+    // 5.22-ui: Invalid email displays proper Arabic validation error, never "الحساب موجود بالفعل"
+    await pageFp.locator('[data-testid="forgot-reset-email-input"]').fill('a@b');
+    await pageFp.locator('[data-testid="forgot-reset-send-btn"]').click();
+    await pageFp.waitForTimeout(250);
+    const fpBodyText = await pageFp.locator('body').innerText();
+    const fpValidErr = fpBodyText.includes('يرجى إدخال بريد إلكتروني صحيح') && !fpBodyText.includes('الحساب موجود بالفعل');
+    record('5.22-ui', 5, fpValidErr ? 'PASS' : 'FAIL',
+      'سلامة رسالة التحقق العربية في استعادة كلمة السر وعدم ترجمتها خطأً كحساب موجود',
+      `validErr=${fpValidErr}`);
     await pageFp.locator('[data-testid="forgot-reset-email-input"]').fill(u1.email);
     await pageFp.locator('[data-testid="forgot-reset-send-btn"]').click();
     await pageFp.locator('[data-testid="forgot-reset-otp-input"]').waitFor({ timeout: 5000 }).catch(() => {});
@@ -825,7 +879,49 @@ async function main() {
     await page.locator('[data-testid="request-delete-otp-btn"]').click();
     await page.locator('[data-testid="delete-account-otp-input"]').waitFor({ timeout: 5000 });
     const devOtpText = await page.locator('[data-testid="delete-account-dev-otp"]').locator('span.font-mono').innerText();
+    // 1.42-ui / 1.43-ui: Single OTP resend countdown timer, disabled button, ticks down accurately
+    const timerMatches = page.locator('text=/إعادة الإرسال بعد \\d+ ثانية/');
+    const timerCount = await timerMatches.count();
+    const timerText1 = timerCount > 0 ? await timerMatches.first().innerText() : '';
+    const sec1 = Number((timerText1.match(/(\d+)/) || [])[1] || 0);
+    const resendBtnDisabled = timerCount > 0 ? await page.locator('button:has-text("إعادة الإرسال بعد")').first().isDisabled().catch(() => false) : false;
+    await page.waitForTimeout(1500);
+    const timerText2 = await timerMatches.first().innerText().catch(() => '');
+    const sec2 = Number((timerText2.match(/(\d+)/) || [])[1] || 0);
+    const serverCdRes = await probeEndpoint('POST', '/api/auth/delete-account/request-otp', {
+      userId: u1.id, username: u1.username, email: u1.email, password: newPw
+    });
+    record('1.42-ui/1.43-ui', 1,
+      (timerCount === 1 && resendBtnDisabled && sec1 > 0 && sec2 > 0 && sec2 < sec1 && serverCdRes.status === 429) ? 'PASS' : 'FAIL',
+      'عدّاد إعادة إرسال OTP واحد فقط ومعطّل ويتناقص فعلياً مع استمرار القفل في الخادم',
+      `count=${timerCount}, disabled=${resendBtnDisabled}, sec=${sec1}->${sec2}, srvCd=${serverCdRes.status}`);
+
     await page.locator('[data-testid="delete-account-otp-input"]').fill(devOtpText.trim());
+
+    // 7.31-ui: Two-tab delete-account resilience under 429 & offline abort before real deletion
+    let routeMode = '429';
+    await page.route('**/api/auth/delete-account', async (route) => {
+      if (routeMode === '429') {
+        await route.fulfill({ status: 429, contentType: 'application/json', body: JSON.stringify({ success: false, rateLimitExceeded: true, retryAfter: 15, message: 'تم تجاوز الحد مؤقتاً.' }) });
+      } else if (routeMode === 'abort') {
+        await route.abort('internetdisconnected');
+      } else {
+        await route.continue();
+      }
+    });
+    await page.locator('[data-testid="confirm-delete-account-btn"]').click();
+    await page.locator('[data-testid="delete-account-error"]').waitFor({ timeout: 5000 }).catch(() => {});
+    const aliveAfter429 = (await probeEndpoint('GET', `/api/users/${encodeURIComponent(u1.username)}`)).status === 200;
+    routeMode = 'abort';
+    await page.locator('[data-testid="confirm-delete-account-btn"]').click();
+    await page.waitForTimeout(400);
+    const errAfterAbort = await page.locator('[data-testid="delete-account-error"]').isVisible().catch(() => false);
+    const aliveAfterAbort = (await probeEndpoint('GET', `/api/users/${encodeURIComponent(u1.username)}`)).status === 200;
+    await page.unroute('**/api/auth/delete-account');
+    record('7.31-ui', 7, (aliveAfter429 && errAfterAbort && aliveAfterAbort) ? 'PASS' : 'FAIL',
+      'صمود واجهة حذف الحساب أمام 429 وانقطاع الشبكة دون حذف جزئي قبل التأكيد النهائي',
+      `alive429=${aliveAfter429}, errAbort=${errAfterAbort}, aliveAbort=${aliveAfterAbort}`);
+
     await page.locator('[data-testid="confirm-delete-account-btn"]').click();
     await page.waitForTimeout(900);
 
@@ -992,6 +1088,35 @@ async function main() {
       pageErrors.length === 0 ? '0 pageerrors' : pageErrors.join('; '));
 
     await ctx.close();
+
+    // 2.27-ui: Temporary 502 HTML gateway response on /api/users/:id does not crash app or leak raw HTML
+    const ctx502 = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const page502 = await ctx502.newPage();
+    const errs502 = [];
+    page502.on('pageerror', e => {
+      if (!String(e?.message || '').includes('WebSocket')) errs502.push(e.message);
+    });
+    await page502.addInitScript(() => {
+      try {
+        localStorage.setItem('socialcart_logged_in', 'true');
+        localStorage.setItem('socialcart_user', JSON.stringify({ id: 'usr_502_probe', username: 'probe502', displayName: 'Probe', email: 'probe502@example.com' }));
+      } catch {}
+    });
+    let hit502Once = false;
+    await page502.route('**/api/users/**', async (route) => {
+      if (!hit502Once && route.request().url().includes('usr_502_probe')) {
+        hit502Once = true;
+        await route.fulfill({ status: 502, contentType: 'text/html', body: '<html><body><h1>502 Bad Gateway</h1></body></html>' });
+      } else {
+        await route.continue();
+      }
+    });
+    await page502.goto(BASE, { waitUntil: 'networkidle' });
+    const text502 = await page502.locator('body').innerText().catch(() => '');
+    record('2.27-ui', 2, (hit502Once && errs502.length === 0 && !text502.includes('502 Bad Gateway') && text502.trim().length > 0) ? 'PASS' : 'FAIL',
+      'معالجة رد 502 HTML مؤقت بأمان دون تعطّل الواجهة أو عرض HTML خام',
+      `hit502=${hit502Once}, errs=${errs502.length}, leakedHtml=${text502.includes('502 Bad Gateway')}`);
+    await ctx502.close();
   } finally {
     await browser.close();
     await cleanupTestData();
@@ -1008,6 +1133,9 @@ async function main() {
   };
 
   console.log(JSON.stringify({ summary, results }, null, 2));
+  if (summary.fail > 0) {
+    process.exit(1);
+  }
 }
 
 main().catch(err => {

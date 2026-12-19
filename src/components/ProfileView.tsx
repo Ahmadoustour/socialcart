@@ -286,6 +286,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [emailChangeOtpError, setEmailChangeOtpError] = useState<string | null>(null);
   const [emailChangeOtpNotice, setEmailChangeOtpNotice] = useState<string | null>(null);
   const [isSendingEmailChangeOtp, setIsSendingEmailChangeOtp] = useState(false);
+  const [emailChangeRequiresPassword, setEmailChangeRequiresPassword] = useState(false);
+  const [emailChangePassword, setEmailChangePassword] = useState('');
 
   // Card Action OTP Verification Flow (Save / Remove)
   const [isCardOtpModalOpen, setIsCardOtpModalOpen] = useState(false);
@@ -728,6 +730,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       setEmailChangeDevOtp(null);
       setEmailChangeOtpError(null);
       setEmailChangeOtpNotice(null);
+      setEmailChangeRequiresPassword(false);
+      setEmailChangePassword('');
       setIsEmailChangeModalOpen(true);
 
       fetch('/api/auth/change-email/request-otp', {
@@ -740,9 +744,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           const data = await res.json().catch(() => ({}));
           if (!res.ok || data?.success === false) {
             if (data?.remainingSeconds) setEmailChangeOtpCooldown(Number(data.remainingSeconds) || 60);
+            if (data?.requiresPassword) setEmailChangeRequiresPassword(true);
             setEmailChangeOtpError(data?.message || 'تعذر إرسال رمز التحقق إلى بريدك الإلكتروني.');
             setEmailChangeOtpNotice(null);
           } else {
+            setEmailChangeRequiresPassword(false);
             setEmailChangeOtpCooldown(Number(data?.cooldownSeconds) || 60);
             setEmailChangeDevOtp(typeof data?.devPreviewCode === 'string' ? data.devPreviewCode : null);
             setEmailChangeOtpNotice(data?.message || 'تم إرسال رمز التحقق إلى بريدك الإلكتروني.');
@@ -796,12 +802,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       const oldEmail = currentUser.email;
       const updatedUser = data.user as User;
 
+      const nextEmailVerified = Boolean(updatedUser.isEmailVerified);
       if (onAuthUserUpdated) {
         onAuthUserUpdated(updatedUser, { newEmail: updatedUser.email });
       } else {
         onUpdateProfile({
           email: updatedUser.email,
-          isEmailVerified: true
+          isEmailVerified: nextEmailVerified
         });
       }
 
@@ -824,9 +831,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         }).catch(() => {});
       }
 
-      setIsEmailVerifiedState(true);
+      setIsEmailVerifiedState(nextEmailVerified);
       setIsEmailChangeModalOpen(false);
       setEmailChangeDevOtp(null);
+      setEmailChangeRequiresPassword(false);
+      setEmailChangePassword('');
       setEmail(updatedUser.email);
       setInfoSuccess(true);
       setTimeout(() => setInfoSuccess(false), 3500);
@@ -844,18 +853,22 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     setIsSendingEmailChangeOtp(true);
     setEmailChangeOtpError(null);
     try {
+      const body: Record<string, string> = { newEmail: pendingNewEmail };
+      if (emailChangePassword) body.password = emailChangePassword;
       const res = await fetch('/api/auth/change-email/request-otp', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
-        body: JSON.stringify({ newEmail: pendingNewEmail })
+        body: JSON.stringify(body)
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data?.success === false) {
         if (data?.remainingSeconds) setEmailChangeOtpCooldown(Number(data.remainingSeconds) || 60);
+        if (data?.requiresPassword) setEmailChangeRequiresPassword(true);
         setEmailChangeOtpError(data?.message || 'تعذر إعادة إرسال رمز التحقق.');
         setEmailChangeOtpNotice(null);
       } else {
+        setEmailChangeRequiresPassword(false);
         setEmailChangeOtpCooldown(Number(data?.cooldownSeconds) || 60);
         setEmailChangeDevOtp(typeof data?.devPreviewCode === 'string' ? data.devPreviewCode : null);
         setEmailChangeOtpNotice(data?.message || 'تمت إعادة إرسال رمز التحقق الأمني بنجاح.');
@@ -1097,7 +1110,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
-        body: JSON.stringify({ totpCode: twoFactorCodeInput.trim() })
+        body: JSON.stringify({
+          password: twoFactorPasswordInput || undefined,
+          totpCode: twoFactorCodeInput.trim()
+        })
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data?.success === false) {
@@ -3043,11 +3059,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                         : 'إعادة إرسال الرمز'}
                     </span>
                   </button>
-                  {emailVerifyOtpCooldown > 0 && (
-                    <span className="text-[11px] text-slate-400 font-mono">
-                      {emailVerifyOtpCooldown}s
-                    </span>
-                  )}
                 </div>
 
                 <div className="flex gap-2 pt-2">
@@ -3744,7 +3755,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               </div>
 
               <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                {currentUser.email ? (
+                {currentUser.email && isEmailVerifiedState ? (
                   <>
                     لحماية حسابك من الاختراق والاستيلاء غير المصرح به، تم إرسال رمز التحقق (OTP) المكوّن من 6 أرقام إلى بريدك الإلكتروني الحالي والمسجل لدينا <strong className="text-indigo-600 dark:text-indigo-400 font-mono">{currentUser.email}</strong> لتأكيد ملكيتك للحساب والموافقة على التحويل إلى البريد الجديد:
                   </>
@@ -3754,6 +3765,24 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   </>
                 )}
               </p>
+
+              {emailChangeRequiresPassword && (
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                    كلمة المرور الحالية (مطلوبة لتغيير البريد غير الموثق):
+                  </label>
+                  <input
+                    type="password"
+                    value={emailChangePassword}
+                    onChange={(e) => {
+                      setEmailChangePassword(e.target.value);
+                      setEmailChangeOtpError(null);
+                    }}
+                    placeholder="أدخل كلمة المرور الحالية ثم اضغط إعادة الإرسال"
+                    className="w-full px-4 py-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl outline-none focus:ring-2 focus:ring-indigo-500 text-xs text-slate-900 dark:text-white"
+                  />
+                </div>
+              )}
 
               {emailChangeDevOtp && (
                 <div
@@ -3813,11 +3842,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                       : 'إعادة إرسال الرمز'}
                   </span>
                 </button>
-                {emailChangeOtpCooldown > 0 && (
-                  <span className="text-[11px] text-slate-400 font-mono">
-                    {emailChangeOtpCooldown}s
-                  </span>
-                )}
               </div>
 
               <div className="flex gap-2 pt-2">
@@ -3949,11 +3973,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                       : 'إعادة إرسال الرمز'}
                   </span>
                 </button>
-                {cardOtpCooldown > 0 && (
-                  <span className="text-[11px] text-slate-400 font-mono">
-                    {cardOtpCooldown}s
-                  </span>
-                )}
               </div>
 
               <div className="flex gap-2 pt-2">

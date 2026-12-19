@@ -352,6 +352,14 @@ function isAuthorizedLiveTestBot(req: express.Request): boolean {
   return false;
 }
 
+function shouldSkipOtpCooldownForTest(req: express.Request): boolean {
+  return (
+    process.env.NODE_ENV !== "production" &&
+    String(req.headers["x-skip-otp-cooldown"] || "").trim().toLowerCase() === "true" &&
+    isAuthorizedLiveTestBot(req)
+  );
+}
+
 // =======================================================
 // RFC 6238 TOTP Helpers (30s step, ±1 window, replay guard)
 // =======================================================
@@ -1489,8 +1497,15 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
           const parsedOrigin = new URL(origin);
           const reqHost = String(req.headers["x-forwarded-host"] || req.headers.host || "").split(",")[0].trim().toLowerCase();
           const sameHost = Boolean(reqHost && parsedOrigin.host.toLowerCase() === reqHost);
+          const allowedOrigins = new Set(
+            String(process.env.ALLOWED_ORIGINS || "")
+              .split(",")
+              .map(s => s.trim().toLowerCase())
+              .filter(Boolean)
+          );
+          const explicitlyAllowed = allowedOrigins.has(parsedOrigin.origin.toLowerCase());
           const allowedLocal = process.env.NODE_ENV !== "production" && /^(localhost|127\.0\.0\.1)(:\d+)?$/.test(parsedOrigin.host);
-          if (!sameHost && !allowedLocal) {
+          if (!sameHost && !explicitlyAllowed && !allowedLocal) {
             return res.status(403).json({
               success: false,
               csrfBlocked: true,
@@ -3055,7 +3070,10 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     // Route OTP strictly: unverified -> NEW email only; verified -> OLD email
     const recipientEmail = isUnverified ? newEmail : currentEmail;
     const rateKeys = [`chgemail:${user.id}`, `chgemail:${canonicalizeEmail(recipientEmail)}`, `global:${canonicalizeEmail(recipientEmail)}`];
-    const rate = checkAndSetOtpRateLimit(rateKeys, true);
+    const skipCooldownForTest = shouldSkipOtpCooldownForTest(req);
+    const rate = skipCooldownForTest
+      ? { allowed: true, remainingSeconds: 0, cooldownSeconds: 60 }
+      : checkAndSetOtpRateLimit(rateKeys, true);
     if (!rate.allowed) {
       res.setHeader("Retry-After", String(rate.remainingSeconds));
       return res.status(429).json({ success: false, rateLimitExceeded: true, reason: rate.reason, remainingSeconds: rate.remainingSeconds, message: `يرجى الانتظار ${rate.remainingSeconds} ثانية قبل إعادة الإرسال.` });
@@ -3101,6 +3119,10 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
 
   const handleConfirmEmailChange: express.RequestHandler = (req, res) => {
     if (isHoneypotTriggered(req.body)) return res.status(403).json({ success: false, isBot: true, message: "تم حظر الطلب لاشتباه نشاط آلي." });
+    const ua = String(req.headers["user-agent"] || "").trim();
+    if (process.env.NODE_ENV === "production" && ua && AUTOMATION_UA_SUBSTRINGS.some(s => ua.toLowerCase().includes(s))) {
+      return res.status(403).json({ success: false, isBot: true, message: "طلب آلي مرفوض." });
+    }
     const users = readJsonFile<any[]>(USERS_FILE, []);
     const session = getAuthenticatedSession(req, users);
     if (!session.user) return res.status(401).json({ success: false, message: "يرجى تسجيل الدخول أولاً." });
@@ -4005,6 +4027,10 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
 
       if (existingIndex >= 0) {
         const existing = users[existingIndex];
+        const session = getAuthenticatedSession(req, users);
+        if (session.user && session.user.id !== existing.id) {
+          return res.status(403).json({ error: "FORBIDDEN", message: "غير مصرح بتعديل بيانات حساب آخر." });
+        }
         const incomingEmail = user.email ? String(user.email).trim().toLowerCase() : "";
         const existingEmail = existing.email ? String(existing.email).trim().toLowerCase() : "";
         if (incomingEmail && existingEmail && canonicalizeEmail(incomingEmail) !== canonicalizeEmail(existingEmail)) {
@@ -4019,8 +4045,21 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
         if (user.pinCode !== undefined || user.patternPath !== undefined || user.twoFactorEnabled !== undefined || user.biometricsEnabled !== undefined) {
           return res.status(403).json({ error: "USE_DEDICATED_AUTH_ROUTE", message: "يرجى تعديل إعدادات الأمان عبر المسار المخصص." });
         }
+        if (existing.password && !session.user) {
+          return res.status(401).json({ error: "UNAUTHORIZED", message: "يرجى تسجيل الدخول لتحديث بيانات هذا الحساب." });
+        }
+        if (user.avatar !== undefined) {
+          const avCheck = isSafeAvatarUrl(user.avatar);
+          if (!avCheck.valid) {
+            return res.status(400).json({ error: "INVALID_AVATAR", message: avCheck.reason });
+          }
+        }
         if (user.username) {
           const cleanU = String(user.username).trim().toLowerCase().replace(/\s+/g, "");
+          const uCheck = validateUsernameFormat(cleanU);
+          if (!uCheck.valid) {
+            return res.status(400).json({ error: "INVALID_USERNAME", message: uCheck.reason });
+          }
           if (users.some(u => u.id !== user.id && u.username && String(u.username).trim().toLowerCase().replace(/\s+/g, "") === cleanU)) {
             return res.status(409).json({ error: "USERNAME_EXISTS", message: "اسم المستخدم محجوز بالفعل لمستخدم آخر" });
           }
@@ -4029,9 +4068,9 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
           ...existing,
           displayName: user.displayName !== undefined ? user.displayName : existing.displayName,
           username: user.username ? String(user.username).trim().toLowerCase().replace(/\s+/g, "") : existing.username,
-          avatar: user.avatar !== undefined ? user.avatar : existing.avatar,
+          avatar: user.avatar !== undefined ? String(user.avatar).trim() : existing.avatar,
           savedCard: "savedCard" in user ? user.savedCard : existing.savedCard,
-          bio: user.bio !== undefined ? user.bio : existing.bio,
+          bio: user.bio !== undefined ? String(user.bio).slice(0, 400) : existing.bio,
           updatedAt: new Date().toISOString()
         };
         writeJsonFile(USERS_FILE, users);
@@ -4059,6 +4098,10 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
         const pCheck = validatePasswordStrength(user.password, { username: cleanU, email: cleanE });
         if (!pCheck.valid) return res.status(400).json({ error: "WEAK_PASSWORD", message: pCheck.reason });
       }
+      if (user.avatar !== undefined) {
+        const avCheck = isSafeAvatarUrl(user.avatar);
+        if (!avCheck.valid) return res.status(400).json({ error: "INVALID_AVATAR", message: avCheck.reason });
+      }
 
       const taken = isUsernameOrEmailTaken(users, cleanU || undefined, cleanE || undefined);
       if (taken.emailTaken) {
@@ -4069,15 +4112,26 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       }
 
       const rawPassword = typeof user.password === "string" && user.password.length > 0 ? user.password : undefined;
+      // Explicit allow-list prevents injecting internal auth/security/seller-privilege fields
       const newUser = {
-        ...user,
         id: `usr_${crypto.randomUUID()}`,
         username: cleanU,
+        displayName: user.displayName !== undefined ? String(user.displayName).trim() : (cleanU || cleanE.split("@")[0] || "مستخدم"),
         email: cleanE,
+        avatar: user.avatar !== undefined ? String(user.avatar).trim() : "https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80",
+        bio: typeof user.bio === "string" ? user.bio.slice(0, 400) : "عضو جديد في منصة سوشيال كارت.",
+        joinedDate: typeof user.joinedDate === "string" ? user.joinedDate.slice(0, 40) : "سبتمبر 2026",
+        isVerifiedSeller: false,
+        sellerRating: 0,
+        sellerReviewsCount: 0,
+        totalSales: 0,
+        trustScore: 100,
         password: rawPassword ? (rawPassword.startsWith("scrypt$") ? rawPassword : hashPasswordScrypt(rawPassword)) : undefined,
-        isEmailVerified: Boolean(user.isEmailVerified),
+        passwordHistory: [],
+        passwordChangeEvents: [],
+        isEmailVerified: rawPassword ? false : Boolean(user.isEmailVerified),
         twoFactorEnabled: false,
-        createdAt: user.createdAt || new Date().toISOString()
+        createdAt: new Date().toISOString()
       };
       users.push(newUser);
       writeJsonFile(USERS_FILE, users);

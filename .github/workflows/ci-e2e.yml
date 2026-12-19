@@ -34,6 +34,9 @@ jobs:
       - name: Build application & server
         run: npm run build
 
+      - name: Run comprehensive Auth & Account Security suite (auto-cleans test data)
+        run: npm run test:auth-full
+
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium
 
