@@ -550,20 +550,25 @@ async function main() {
         return false;
       }
     });
-    await page.keyboard.press('Escape').catch(() => {});
-    await page.waitForTimeout(150);
-    await page.getByRole('button', { name: /تسجيل الدخول/ }).first().click();
-    await page.locator('.fixed').getByRole('button', { name: /إنشاء حساب/ }).first().click();
-    await page.waitForTimeout(250);
-    const visibleWithStorageErr = await page.locator('[data-testid="anti-spam-cooldown"]').isVisible().catch(() => false);
-    await page.evaluate(() => {
-      if (window.__origGetItem) Storage.prototype.getItem = window.__origGetItem;
-      if (window.__origSetItem) Storage.prototype.setItem = window.__origSetItem;
-      delete window.__origGetItem;
-      delete window.__origSetItem;
-      localStorage.removeItem('sc_fail_user_reg_lookup');
-      localStorage.removeItem('sc_cd_anti_spam_reg_lookup');
-    }).catch(() => {});
+    let visibleWithStorageErr = false;
+    try {
+      const authOverlay = page.locator('.fixed.inset-0.z-50').first();
+      await authOverlay.locator('button.absolute.top-4.left-4').first().click();
+      await authOverlay.waitFor({ state: 'hidden', timeout: 5000 });
+      await page.getByRole('button', { name: /تسجيل الدخول/ }).first().click();
+      await page.locator('.fixed').getByRole('button', { name: /إنشاء حساب/ }).first().click();
+      await page.waitForTimeout(250);
+      visibleWithStorageErr = await page.locator('[data-testid="anti-spam-cooldown"]').isVisible().catch(() => false);
+    } finally {
+      await page.evaluate(() => {
+        if (window.__origGetItem) Storage.prototype.getItem = window.__origGetItem;
+        if (window.__origSetItem) Storage.prototype.setItem = window.__origSetItem;
+        delete window.__origGetItem;
+        delete window.__origSetItem;
+        localStorage.removeItem('sc_fail_user_reg_lookup');
+        localStorage.removeItem('sc_cd_anti_spam_reg_lookup');
+      }).catch(() => {});
+    }
     record('2.52-ui', 2, (cdStorageState.failVal === '7' && cdStorageState.remSec > 800 && hasMemoryFallback && visibleWithStorageErr) ? 'PASS' : 'FAIL',
       'استمرارية مؤقتات CooldownStorage (sc_cd_ / sc_fail_user_) والذاكرة البديلة عند تعطل localStorage',
       `fail=${cdStorageState.failVal}, remSec=${cdStorageState.remSec}, fallbackVisible=${visibleWithStorageErr}`);
