@@ -44,6 +44,7 @@ jobs:
         env:
           START_SERVER: "1"
           PORT: "3100"
+          GLOBAL_RATE_LIMIT_MAX_REQUESTS: "5000"
         run: npm run test:e2e
 
       - name: Run Auth & Account Security Audit E2E suite (auto-cleans test data)

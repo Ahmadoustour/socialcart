@@ -1920,7 +1920,13 @@ async function main() {
     const args = fs.existsSync(distServer) ? [distServer] : ['tsx', 'server.ts'];
     console.log(`[Server] Starting isolated server via ${cmd} ${args.join(' ')} on port ${PORT}...`);
     serverProc = spawn(cmd, args, {
-      env: { ...process.env, PORT: String(PORT), NODE_ENV: 'development', LIVE_TEST_BOT_SECRET: TEST_SECRET },
+      env: {
+        ...process.env,
+        PORT: String(PORT),
+        NODE_ENV: 'development',
+        LIVE_TEST_BOT_SECRET: TEST_SECRET,
+        GLOBAL_RATE_LIMIT_MAX_REQUESTS: process.env.GLOBAL_RATE_LIMIT_MAX_REQUESTS || '5000'
+      },
       stdio: 'ignore'
     });
     await waitForServerReady(BASE_URL, 30000);
