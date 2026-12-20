@@ -523,7 +523,52 @@ async function main() {
     record('1.13-ui', 1, spamPassed ? 'PASS' : 'FAIL',
       'عدّاد مكافحة السبام (6 محاولات مفتوحة، 7 تقفل 900ث، وتستمر بعد إعادة الفتح)',
       `states=${lockStatuses.join(',')}, persisted=${persistedAfterReopen}, msg="${cdBeforeReopen}"`);
-    // Clear spam lock so remaining registration tests proceed normally
+
+    // 2.52-ui: CooldownStorage sc_cd_ & sc_fail_user_ persistence + in-memory fallback when localStorage throws
+    const cdStorageState = await page.evaluate(() => {
+      const failVal = localStorage.getItem('sc_fail_user_reg_lookup');
+      const expVal = Number(localStorage.getItem('sc_cd_anti_spam_reg_lookup') || 0);
+      const remSec = Math.ceil((expVal - Date.now()) / 1000);
+      return { failVal, expVal, remSec };
+    });
+    const hasMemoryFallback = await page.evaluate(() => {
+      const origGetItem = Storage.prototype.getItem;
+      const origSetItem = Storage.prototype.setItem;
+      window.__origGetItem = origGetItem;
+      window.__origSetItem = origSetItem;
+      try {
+        Storage.prototype.getItem = function (k) {
+          if (k === 'sc_cd_anti_spam_reg_lookup') throw new DOMException('Blocked', 'SecurityError');
+          return origGetItem.apply(this, arguments);
+        };
+        Storage.prototype.setItem = function (k) {
+          if (k === 'sc_cd_anti_spam_reg_lookup') throw new DOMException('Blocked', 'SecurityError');
+          return origSetItem.apply(this, arguments);
+        };
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    await page.keyboard.press('Escape').catch(() => {});
+    await page.waitForTimeout(150);
+    await page.getByRole('button', { name: /تسجيل الدخول/ }).first().click();
+    await page.locator('.fixed').getByRole('button', { name: /إنشاء حساب/ }).first().click();
+    await page.waitForTimeout(250);
+    const visibleWithStorageErr = await page.locator('[data-testid="anti-spam-cooldown"]').isVisible().catch(() => false);
+    await page.evaluate(() => {
+      if (window.__origGetItem) Storage.prototype.getItem = window.__origGetItem;
+      if (window.__origSetItem) Storage.prototype.setItem = window.__origSetItem;
+      delete window.__origGetItem;
+      delete window.__origSetItem;
+      localStorage.removeItem('sc_fail_user_reg_lookup');
+      localStorage.removeItem('sc_cd_anti_spam_reg_lookup');
+    }).catch(() => {});
+    record('2.52-ui', 2, (cdStorageState.failVal === '7' && cdStorageState.remSec > 800 && hasMemoryFallback && visibleWithStorageErr) ? 'PASS' : 'FAIL',
+      'استمرارية مؤقتات CooldownStorage (sc_cd_ / sc_fail_user_) والذاكرة البديلة عند تعطل localStorage',
+      `fail=${cdStorageState.failVal}, remSec=${cdStorageState.remSec}, fallbackVisible=${visibleWithStorageErr}`);
+    // Clear spam lock and reload so remaining registration tests proceed normally
+    await reloadApp(page);
     await page.evaluate(() => {
       localStorage.removeItem('sc_fail_user_reg_lookup');
       localStorage.removeItem('sc_cd_anti_spam_reg_lookup');
@@ -1371,6 +1416,8 @@ async function main() {
       if (routeMode === 'slow') {
         await new Promise(r => setTimeout(r, 700));
         await route.fulfill({ status: 429, contentType: 'application/json', body: JSON.stringify({ success: false, message: 'تم تجاوز الحد مؤقتاً.' }) });
+      } else if (routeMode === '503html') {
+        await route.fulfill({ status: 503, contentType: 'text/html', body: '<!doctype html><html><body>503 Service Unavailable</body></html>' });
       } else if (routeMode === 'abort') {
         await route.abort('internetdisconnected');
       } else {
@@ -1387,6 +1434,20 @@ async function main() {
       'منع إغلاق نافذة الحذف بـ Escape أثناء التنفيذ ومسح الخطأ عند إعادة الفتح',
       `errCleared=${errClearedOnReopen}, blockedMid=${stillOpenMidDelete}`);
 
+    // 7.11-ui: Transient 503 HTML response during delete keeps account intact and modal open
+    routeMode = '503html';
+    const del503ResP = page.waitForResponse(r => r.url().includes('/api/auth/delete-account'), { timeout: 5000 }).catch(() => null);
+    await page.locator('[data-testid="confirm-delete-account-btn"]').click();
+    await del503ResP;
+    await page.waitForTimeout(200);
+    const err503Text = await page.locator('[data-testid="delete-account-error"]').innerText().catch(() => '');
+    const err503Matches = err503Text.includes('تعذر حذف الحساب') && !err503Text.includes('تم تجاوز الحد');
+    const stillOpenAfter503 = await page.locator('[data-testid="delete-account-otp-input"]').isVisible().catch(() => false);
+    const aliveAfter503 = (await probeEndpoint('GET', `/api/users/${encodeURIComponent(u1.username)}`)).status === 200;
+    record('7.11-ui', 7, (err503Matches && stillOpenAfter503 && aliveAfter503) ? 'PASS' : 'FAIL',
+      'بقاء الحساب سليماً ونافذة الحذف مفتوحة عند فشل الحذف بخطأ خادم مؤقت (503 HTML)',
+      `err503="${err503Text}", matched=${err503Matches}, modalOpen=${stillOpenAfter503}, alive=${aliveAfter503}`);
+
     // 7.31-ui: Offline abort resilience before final real deletion
     routeMode = 'abort';
     await page.locator('[data-testid="confirm-delete-account-btn"]').click();
@@ -1397,20 +1458,111 @@ async function main() {
       'صمود واجهة حذف الحساب أمام 429 وانقطاع الشبكة دون حذف جزئي',
       `alive429=${aliveAfter429}, aliveAbort=${aliveAfterAbort}`);
 
-    // Complete real deletion & verify forced multi-tab logout (7.16 / 7.ui-flow)
-    await page.locator('[data-testid="confirm-delete-account-btn"]').click();
-    await page.waitForTimeout(900);
-    const afterDelFlag = await page.evaluate(() => localStorage.getItem('socialcart_logged_in'));
-    const afterDelUser = await page.evaluate(() => localStorage.getItem('socialcart_user'));
-    const tab2ProfileVisible = await page2.locator('[data-testid="nav-tab-profile"]').first().isVisible().catch(() => false);
-    const tab2LoggedIn = await page2.evaluate(() => localStorage.getItem('socialcart_logged_in'));
-    const u1AfterDel = await probeEndpoint('GET', `/api/users/${encodeURIComponent(u1.username)}`);
-    await reloadApp(page);
-    const afterDelReloadFlag = await page.evaluate(() => localStorage.getItem('socialcart_logged_in'));
-    await page2.close();
-    record('7.16-ui', 7, (hasDeleteBtn && afterDelFlag === 'false' && !afterDelUser && afterDelReloadFlag === 'false' && u1AfterDel.status === 404 && !tab2ProfileVisible && tab2LoggedIn === 'false') ? 'PASS' : 'FAIL',
-      'إتمام حذف الحساب عبر الواجهة مع تسجيل خروج إجباري فوري من كل التبويبات',
-      `loggedOut=${afterDelFlag}, tab2Out=${!tab2ProfileVisible}/${tab2LoggedIn}, reloadOut=${afterDelReloadFlag}, api=${u1AfterDel.status}`);
+    // Capture old u1 identity & open an ISOLATED second BrowserContext (simulating a second physical device) for 3.6/7.12
+    const oldU1Obj = await page.evaluate(() => {
+      try { return JSON.parse(localStorage.getItem('socialcart_user') || 'null'); } catch { return null; }
+    });
+    const oldU1Id = oldU1Obj?.id || '';
+    const ctxDevice2 = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    let device2OldCookieHeader = '';
+    try {
+      await enableHumanUiContext(ctxDevice2);
+      const pageDevice2 = await ctxDevice2.newPage();
+      await gotoApp(pageDevice2);
+      await pageDevice2.getByRole('button', { name: /تسجيل الدخول/ }).first().click();
+      await pageDevice2.locator('input[placeholder*="name@example.com"]').fill(u1.username);
+      await pageDevice2.locator('input[placeholder="••••••••"]').first().fill(newPw);
+      await passRobotWidget(pageDevice2);
+      await pageDevice2.locator('form button[type="submit"]').click();
+      const device2LoggedInBefore = await pageDevice2.locator('[data-testid="nav-tab-profile"]').first().waitFor({ timeout: 10000 }).then(() => true).catch(() => false);
+      // Capture Device 2's active session cookie BEFORE deletion & BEFORE validate-session clears it
+      const device2CookiesBeforeDelete = await ctxDevice2.cookies();
+      device2OldCookieHeader = device2CookiesBeforeDelete.map(c => `${c.name}=${c.value}`).join('; ');
+
+      // Complete real deletion on Device 1 & verify forced multi-tab + multi-device logout (7.16 / 3.6 / 7.12)
+      await page.bringToFront();
+      await page.locator('[data-testid="confirm-delete-account-btn"]').click();
+      await page.waitForTimeout(900);
+      const afterDelFlag = await page.evaluate(() => localStorage.getItem('socialcart_logged_in'));
+      const afterDelUser = await page.evaluate(() => localStorage.getItem('socialcart_user'));
+      const tab2ProfileVisible = await page2.locator('[data-testid="nav-tab-profile"]').first().isVisible().catch(() => false);
+      const tab2LoggedIn = await page2.evaluate(() => localStorage.getItem('socialcart_logged_in'));
+      const u1AfterDel = await probeEndpoint('GET', `/api/users/${encodeURIComponent(u1.username)}`);
+      await reloadApp(page);
+      const afterDelReloadFlag = await page.evaluate(() => localStorage.getItem('socialcart_logged_in'));
+      await page2.close();
+      record('7.16-ui', 7, (hasDeleteBtn && afterDelFlag === 'false' && !afterDelUser && afterDelReloadFlag === 'false' && u1AfterDel.status === 404 && !tab2ProfileVisible && tab2LoggedIn === 'false') ? 'PASS' : 'FAIL',
+        'إتمام حذف الحساب عبر الواجهة مع تسجيل خروج إجباري فوري من كل التبويبات',
+        `loggedOut=${afterDelFlag}, tab2Out=${!tab2ProfileVisible}/${tab2LoggedIn}, reloadOut=${afterDelReloadFlag}, api=${u1AfterDel.status}`);
+
+      // 3.6-ui / 7.12-ui: Second independent BrowserContext (Device 2) must be forcefully logged out with 401
+      const device2ValidateStatus = await pageDevice2.evaluate(async () => {
+        try {
+          const r = await fetch('/api/auth/validate-session', { method: 'POST', credentials: 'include' });
+          return r.status;
+        } catch {
+          return 0;
+        }
+      });
+      await reloadApp(pageDevice2);
+      const device2LoginBtnAfterReload = await pageDevice2.getByRole('button', { name: /تسجيل الدخول/ }).first().waitFor({ timeout: 6000 }).then(() => true).catch(() => false);
+      const device2ProfileAfterReload = await pageDevice2.locator('[data-testid="nav-tab-profile"]').first().isVisible().catch(() => false);
+      const device2UserAfterReload = await pageDevice2.evaluate(() => localStorage.getItem('socialcart_user'));
+      const device2LoggedFlagAfterReload = await pageDevice2.evaluate(() => localStorage.getItem('socialcart_logged_in'));
+      record('3.6-ui/7.12-ui', 7, (device2LoggedInBefore && Boolean(device2OldCookieHeader) && device2ValidateStatus === 401 && !device2ProfileAfterReload && device2LoginBtnAfterReload && !device2UserAfterReload && device2LoggedFlagAfterReload === 'false') ? 'PASS' : 'FAIL',
+        'تسجيل الخروج الإجباري متعدد الأجهزة وإبطال جلسة المتصفح الثاني (401) عند حذف الحساب',
+        `before=${device2LoggedInBefore}, hasCookie=${Boolean(device2OldCookieHeader)}, validateStatus=${device2ValidateStatus}, profileAfter=${device2ProfileAfterReload}, loginBtn=${device2LoginBtnAfterReload}, flag=${device2LoggedFlagAfterReload}`);
+    } finally {
+      await ctxDevice2.close();
+    }
+
+    // 7.15-ui: Re-register with the exact same email + username + displayName in the same browser -> brand new userId, zero zombie
+    if (START_SERVER) {
+      await page.route('**/api/auth/handshake', async (route) => {
+        const headers = { ...route.request().headers(), 'x-live-test-secret': TEST_SECRET };
+        await route.continue({ headers });
+      });
+      await page.route('**/api/auth/check-availability*', async (route) => {
+        const headers = { ...route.request().headers(), 'x-live-test-secret': TEST_SECRET };
+        await route.continue({ headers });
+      });
+    }
+    await page.bringToFront();
+    await gotoApp(page);
+    await page.getByRole('button', { name: /تسجيل الدخول/ }).first().click();
+    await page.locator('.fixed').getByRole('button', { name: /إنشاء حساب/ }).first().click();
+    await page.locator('input[placeholder*="عبد الله السعيد"]').fill(u1.displayName);
+    await page.locator('[data-testid="register-username-input"]').fill(u1.username);
+    await page.locator('input[type="email"]').fill(u1.email);
+    const reregPwInputs = page.locator('form input[type="password"]');
+    await reregPwInputs.nth(0).fill('ReRegStrong#789');
+    await reregPwInputs.nth(1).fill('ReRegStrong#789');
+    await passRobotWidget(page);
+    await page.locator('form button[type="submit"]').click();
+    const reregOtpVisible = await page.locator('[data-testid="register-otp-input"]').waitFor({ timeout: 10000 }).then(() => true).catch(() => false);
+    let reregNewId = '';
+    let reregReloadId = '';
+    let oldDev2CookieStillRejected = false;
+    if (reregOtpVisible) {
+      const reregDevOtp = (await page.locator('[data-testid="register-dev-otp"] span.font-mono').innerText()).trim();
+      await page.locator('[data-testid="register-otp-input"]').fill(reregDevOtp);
+      await page.locator('[data-testid="register-verify-btn"]').click();
+      await page.locator('[data-testid="nav-tab-profile"], [data-testid="nav-tab-purchases"]').first().waitFor({ timeout: 10000 }).catch(() => {});
+      reregNewId = await page.evaluate(() => {
+        try { return JSON.parse(localStorage.getItem('socialcart_user') || '{}').id || ''; } catch { return ''; }
+      });
+      await reloadApp(page);
+      reregReloadId = await page.evaluate(() => {
+        try { return JSON.parse(localStorage.getItem('socialcart_user') || '{}').id || ''; } catch { return ''; }
+      });
+      if (device2OldCookieHeader) {
+        const oldCheck = await probeEndpoint('POST', '/api/auth/validate-session', {}, { Cookie: device2OldCookieHeader });
+        oldDev2CookieStillRejected = oldCheck.status === 401;
+      }
+    }
+    record('7.15-ui', 7, (reregOtpVisible && Boolean(reregNewId) && reregNewId !== oldU1Id && reregReloadId === reregNewId && Boolean(device2OldCookieHeader) && oldDev2CookieStillRejected) ? 'PASS' : 'FAIL',
+      'إعادة التسجيل بنفس البريد واسم المستخدم بعد الحذف بمعرّف جديد تماماً وعزل الجلسة القديمة',
+      `otpVisible=${reregOtpVisible}, oldId=${oldU1Id}, newId=${reregNewId}, reloadId=${reregReloadId}, hasOldCookie=${Boolean(device2OldCookieHeader)}, oldCookie401=${oldDev2CookieStillRejected}`);
 
     record('JS-ERRORS', 0, pageErrors.length === 0 ? 'PASS' : 'FAIL',
       'خلو المتصفح من أخطاء JavaScript',
