@@ -90,6 +90,33 @@ async function getHandshakeToken(headers = {}) {
   return hs.json?.handshakeToken || '';
 }
 
+function base32ToBuffer(base32) {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  const clean = String(base32 || '').toUpperCase().replace(/[^A-Z2-7]/g, '');
+  let bits = '';
+  for (const ch of clean) {
+    const idx = alphabet.indexOf(ch);
+    if (idx >= 0) bits += idx.toString(2).padStart(5, '0');
+  }
+  const bytes = [];
+  for (let i = 0; i + 8 <= bits.length; i += 8) {
+    bytes.push(parseInt(bits.slice(i, i + 8), 2));
+  }
+  return Buffer.from(bytes);
+}
+
+function generateTotpCode(secret, stepOffset = 0) {
+  const key = base32ToBuffer(secret);
+  const counter = Math.floor(Date.now() / 1000 / 30) + stepOffset;
+  const buf = Buffer.alloc(8);
+  buf.writeUInt32BE(Math.floor(counter / 0x100000000), 0);
+  buf.writeUInt32BE(counter >>> 0, 4);
+  const hmac = crypto.createHmac('sha1', key).update(buf).digest();
+  const offset = hmac[hmac.length - 1] & 0x0f;
+  const code = ((hmac.readUInt32BE(offset) & 0x7fffffff) % 1000000).toString().padStart(6, '0');
+  return code;
+}
+
 async function enableHumanUiContext(context) {
   await context.addInitScript(() => {
     try {
@@ -121,6 +148,18 @@ async function enableHumanUiContext(context) {
   });
   if (START_SERVER) {
     await context.route('**/api/auth/register-init', async (route) => {
+      const headers = { ...route.request().headers(), 'x-live-test-secret': TEST_SECRET };
+      await route.continue({ headers });
+    });
+    await context.route('**/api/auth/register-resend-otp', async (route) => {
+      const headers = { ...route.request().headers(), 'x-live-test-secret': TEST_SECRET };
+      await route.continue({ headers });
+    });
+    await context.route('**/api/auth/change-email/request-otp', async (route) => {
+      const headers = { ...route.request().headers(), 'x-live-test-secret': TEST_SECRET, 'x-skip-otp-cooldown': 'true' };
+      await route.continue({ headers });
+    });
+    await context.route('**/api/auth/send-reset-otp', async (route) => {
       const headers = { ...route.request().headers(), 'x-live-test-secret': TEST_SECRET };
       await route.continue({ headers });
     });
@@ -339,6 +378,67 @@ async function main() {
       'الفحوصات المحلية لأداة التحقق البشري (webdriver / فارغ / نقرة مصطنعة / إرسال فوري)',
       `wd=${wdErrVisible}, empty=${emptyErr}, untrusted=${untrustedErr}, fast=${fastErr}`);
 
+    // 6.1-real-bot-ui: Unmocked real backend challenge SVG loads & wrong answer gets real 400 invalidAnswer from server
+    const ctxRealBot = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    await ctxRealBot.addInitScript(() => {
+      try { Object.defineProperty(navigator, 'webdriver', { get: () => false, configurable: true }); } catch {}
+    });
+    const pageRb = await ctxRealBot.newPage();
+    let realBotStatus = 0;
+    let realBotInvalidAnswer = false;
+    let realChallengeSvgOk = false;
+    pageRb.on('response', async (r) => {
+      if (r.url().includes('/api/auth/bot-challenge') && r.status() === 200) {
+        const j = await r.json().catch(() => ({}));
+        realChallengeSvgOk = typeof j?.svg === 'string' && j.svg.includes('<path') && !/<text/i.test(j.svg);
+      }
+      if (r.url().includes('/api/auth/verify-bot-challenge')) {
+        realBotStatus = r.status();
+        const j = await r.json().catch(() => ({}));
+        realBotInvalidAnswer = j?.invalidAnswer === true;
+      }
+    });
+    await gotoApp(pageRb);
+    await pageRb.getByRole('button', { name: /تسجيل الدخول/ }).first().click();
+    await pageRb.locator('[data-testid="bot-challenge-input"]').waitFor({ timeout: 5000 });
+    await pageRb.waitForTimeout(800);
+    await pageRb.locator('[data-testid="bot-challenge-input"]').fill('999');
+    await pageRb.locator('[data-testid="bot-challenge-verify-btn"]').click();
+    await pageRb.waitForTimeout(600);
+    await ctxRealBot.close();
+    record('6.1-real-bot-ui', 6, (realChallengeSvgOk && realBotStatus === 400 && realBotInvalidAnswer) ? 'PASS' : 'FAIL',
+      'تحقق حقيقي غير محاكى من تحدي SVG البشري ورفض الإجابة الخاطئة من الخادم بـ 400 (invalidAnswer)',
+      `svgOk=${realChallengeSvgOk}, verifyStatus=${realBotStatus}, invalidAnswer=${realBotInvalidAnswer}`);
+
+    // Pre-create & verify uEt and uFp early so the real 60s server OTP cooldown expires naturally before 5.email-tab-ui & 5.13-ui
+    const uEt = {
+      displayName: `تغيير بالايميل ${runId}`,
+      username: `audit_${runId}_uet`,
+      email: `audit.uet.${runId}@gmail.com`,
+      password: 'EmailTab#StartPw1'
+    };
+    const uFp = {
+      displayName: `استعادة ${runId}`,
+      username: `audit_${runId}_ufp`,
+      email: `audit.ufp.${runId}@gmail.com`,
+      password: 'ForgotStart#2026!'
+    };
+    await probeEndpoint('POST', '/api/users', uEt);
+    const etLoginPre = await probeEndpoint('POST', '/api/auth/login', { identifier: uEt.username, password: uEt.password });
+    const etCookiePre = (etLoginPre.res.headers.get('set-cookie') || '').split(';')[0];
+    const etVerReqPre = await probeEndpoint('POST', '/api/auth/email/send-verify-otp', {}, { Cookie: etCookiePre, 'x-live-test-secret': TEST_SECRET });
+    if (etVerReqPre.json?.devPreviewCode) {
+      await probeEndpoint('POST', '/api/auth/email/confirm-verify-otp', { otpCode: etVerReqPre.json.devPreviewCode }, { Cookie: etCookiePre });
+    }
+    await probeEndpoint('POST', '/api/users', uFp);
+    const fpLoginPreInit = await probeEndpoint('POST', '/api/auth/login', { identifier: uFp.username, password: uFp.password });
+    const fpCookiePreInit = (fpLoginPreInit.res.headers.get('set-cookie') || '').split(';')[0];
+    const fpVerReqPre = await probeEndpoint('POST', '/api/auth/email/send-verify-otp', {}, { Cookie: fpCookiePreInit, 'x-live-test-secret': TEST_SECRET });
+    if (fpVerReqPre.json?.devPreviewCode) {
+      await probeEndpoint('POST', '/api/auth/email/confirm-verify-otp', { otpCode: fpVerReqPre.json.devPreviewCode }, { Cookie: fpCookiePreInit });
+    }
+    const preVerifiedAt = Date.now();
+
     // =========================================================================
     // MAIN REAL BROWSER CONTEXT (SECTIONS 1, 2, 3, 4, 5, 7)
     // =========================================================================
@@ -503,9 +603,74 @@ async function main() {
         'تصفير عدّاد الانتظار بسلاسة ومسح مفتاحه عند انتهاء المهلة',
         `expired=${expiredCleared}, keyRemoved=${keyRemovedAfterZero}`);
 
+      // 1.43-resend-verify-ui: Register a fresh account (since closing/reopening above reset regStep to 'form'),
+      // shorten local cooldown so resend button unlocks, click resend, then complete real OTP verification & login.
+      const otpEmailUi2 = `audit.otpui2.${runId}@gmail.com`;
+      const otpUserUi2 = `audit_${runId}_otpui2`;
+      await page.locator('input[placeholder*="عبد الله"]').fill('مستخدم OTP 2');
+      await page.locator('[data-testid="register-username-input"]').fill(otpUserUi2);
+      await page.locator('input[type="email"]').fill(otpEmailUi2);
+      const regPwInputs2 = page.locator('form input[type="password"]');
+      await regPwInputs2.nth(0).fill('StrongOtp#2026');
+      await regPwInputs2.nth(1).fill('StrongOtp#2026');
+      await passRobotWidget(page);
+      await page.locator('form button[type="submit"]').click();
+      await page.locator('[data-testid="register-otp-input"]').waitFor({ timeout: 8000 });
+      const realOtpCode = await page.locator('[data-testid="register-dev-otp"] span.font-mono').innerText().catch(() => '');
+      // Let AuthModal's 1s interval drop regResendCooldown to 0 so the resend button becomes clickable
+      await page.evaluate(() => {
+        localStorage.setItem('sc_cd_reg_otp_resend', String(Date.now() + 250));
+      });
+      await page.waitForFunction(() => {
+        const btn = document.querySelector('[data-testid="register-resend-otp-btn"]');
+        return btn && !btn.disabled;
+      }, { timeout: 6000 }).catch(() => {});
+      const resendBtnEnabled = await page.locator('[data-testid="register-resend-otp-btn"]').isEnabled().catch(() => false);
+      let resendCalled = false;
+      let resendStatus = 0;
+      if (resendBtnEnabled) {
+        const resendResP = page.waitForResponse(r => r.url().includes('/api/auth/register-resend-otp'), { timeout: 6000 }).catch(() => null);
+        await page.locator('[data-testid="register-resend-otp-btn"]').click({ timeout: 4000 }).catch(() => {});
+        const resendRes = await resendResP;
+        resendCalled = Boolean(resendRes);
+        resendStatus = resendRes ? resendRes.status() : 0;
+      }
+      const resendHitCooldownOrOk = resendStatus === 200 || resendStatus === 429;
+      await page.waitForTimeout(250);
+      const codeAfterResend = (await page.locator('[data-testid="register-dev-otp"] span.font-mono').innerText().catch(() => realOtpCode)).trim();
+      if (codeAfterResend.length === 6) {
+        await page.locator('[data-testid="register-otp-input"]').fill(codeAfterResend);
+        await page.locator('[data-testid="register-verify-btn"]').click();
+        await page.locator('[data-testid="nav-tab-profile"]').first().waitFor({ timeout: 10000 }).catch(() => {});
+      }
+      const regOtpLoggedIn = await page.evaluate(() => localStorage.getItem('socialcart_logged_in') === 'true');
+      record('1.43-resend-verify-ui', 1, (resendCalled && resendHitCooldownOrOk && regOtpLoggedIn) ? 'PASS' : 'FAIL',
+        'إعادة إرسال رمز OTP وإكمال التسجيل الفعلي بالرمز عبر الواجهة حتى تسجيل الدخول',
+        `btnEnabled=${resendBtnEnabled}, resendCalled=${resendCalled}, resendStatus=${resendStatus}, loggedIn=${regOtpLoggedIn}`);
+      if (regOtpLoggedIn) {
+        await page.locator('[data-testid="nav-tab-profile"]').first().click();
+        await page.getByRole('button', { name: /تسجيل الخروج/ }).first().click();
+        await page.locator('[data-testid="confirm-logout-btn"]').click().catch(() => {});
+        await page.locator('[data-testid="logout-confirm-modal"]').waitFor({ state: 'hidden', timeout: 5000 }).catch(() => {});
+        await page.waitForTimeout(300);
+      }
+
       // Test offline block on login submit (1.52-offline)
       await ctx.setOffline(true);
-      await page.locator('.fixed').getByRole('button', { name: /تسجيل الدخول/ }).first().click();
+      // Avoid matching the sr-only honeypot input on the register form by checking the modal close button directly
+      const loginFieldVisible = await page.locator('input[placeholder*="name@example.com"]').isVisible().catch(() => false);
+      if (!loginFieldVisible) {
+        const authModalOpen = await page.locator('.fixed.inset-0 button:has(svg.lucide-x)').first().isVisible().catch(() => false);
+        if (authModalOpen) {
+          await page.locator('.fixed.inset-0').getByRole('button', { name: /تسجيل الدخول/ }).first().click().catch(async () => {
+            await page.locator('.fixed.inset-0 button:has(svg.lucide-x)').first().click().catch(() => {});
+            await page.waitForTimeout(200);
+            await page.getByRole('button', { name: /تسجيل الدخول/ }).first().click();
+          });
+        } else {
+          await page.getByRole('button', { name: /تسجيل الدخول/ }).first().click();
+        }
+      }
       await page.locator('input[placeholder*="name@example.com"]').fill(u1.username);
       await page.locator('input[placeholder="••••••••"]').first().fill(u1.password);
       await page.locator('form button[type="submit"]').click();
@@ -517,7 +682,7 @@ async function main() {
         `offlineMsg=${offlineMsg}`);
     }
 
-    // 1.12-ui: Poisoned localStorage ignored on load
+    // 1.12-ui: Poisoned localStorage (BOTH socialcart_users AND socialcart_registered_users) ignored on load
     const ctxPoison = await browser.newContext({ viewport: { width: 1280, height: 900 } });
     const pagePoison = await ctxPoison.newPage();
     await pagePoison.addInitScript(() => {
@@ -525,6 +690,7 @@ async function main() {
         localStorage.setItem('socialcart_logged_in', 'true');
         localStorage.setItem('socialcart_user', JSON.stringify({ id: 'usr_spoof', username: 'spoof_admin', displayName: 'Spoof Admin', email: 'spoof@example.com' }));
         localStorage.setItem('socialcart_users', JSON.stringify([{ id: 'usr_spoof', username: 'spoof_admin', email: 'spoof@example.com' }]));
+        localStorage.setItem('socialcart_registered_users', JSON.stringify([{ id: 'usr_spoof_reg', username: 'spoof_reg', email: 'spoofreg@example.com' }]));
       } catch {}
     });
     await gotoApp(pagePoison);
@@ -532,9 +698,30 @@ async function main() {
     const spoofLoggedIn = await pagePoison.evaluate(() => localStorage.getItem('socialcart_logged_in'));
     const spoofProfileVisible = await pagePoison.locator('[data-testid="nav-tab-profile"]').first().isVisible().catch(() => false);
     record('1.12-ui', 1, (spoofLoggedIn === 'false' && !spoofProfileVisible) ? 'PASS' : 'FAIL',
-      'تجاهل ومسح بيانات المستخدم المزوّرة في localStorage',
+      'تجاهل ومسح بيانات المستخدم المزوّرة في localStorage (شاملاً socialcart_registered_users)',
       `spoofLoggedIn=${spoofLoggedIn}, spoofProfileVisible=${spoofProfileVisible}`);
     await ctxPoison.close();
+
+    // 1.12-restricted-storage: App boots without crashing when localStorage throws SecurityError (iframe/private mode)
+    const ctxRestr = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const pageRestr = await ctxRestr.newPage();
+    const restrErrors = [];
+    pageRestr.on('pageerror', e => {
+      if (!String(e?.message || '').includes('WebSocket')) restrErrors.push(e.message);
+    });
+    await pageRestr.addInitScript(() => {
+      Object.defineProperty(window, 'localStorage', {
+        get() { throw new DOMException('Access denied', 'SecurityError'); },
+        configurable: true
+      });
+    });
+    await gotoApp(pageRestr);
+    await pageRestr.waitForTimeout(500);
+    const restrBooted = await pageRestr.locator('header').first().isVisible().catch(() => false);
+    await ctxRestr.close();
+    record('1.12-restricted-storage', 1, (restrBooted && restrErrors.length === 0) ? 'PASS' : 'FAIL',
+      'إقلاع التطبيق بسلاسة عند تقييد localStorage (وضع التصفح الخاص أو iframe)',
+      `booted=${restrBooted}, errors=${restrErrors.length}${restrErrors.length ? ', err=' + restrErrors.join(' | ') : ''}`);
 
     // 2.16-ui: Protected tabs blocked when logged out
     await gotoApp(page);
@@ -641,6 +828,255 @@ async function main() {
     record('4.11-ui', 4, (otpModalVisible && serverEmailAfterCancel.json?.email === u1.email) ? 'PASS' : 'FAIL',
       'فتح نافذة OTP وإبقاء البريد الأصلي عند الإلغاء دون تأكيد',
       `otpModal=${otpModalVisible}, serverEmail=${serverEmailAfterCancel.json?.email}`);
+
+    // Helper to log in via UI in an isolated context (keeps u1 state & cooldowns 100% clean)
+    async function uiLoginFresh(identifier, password, viewport = { width: 1280, height: 900 }) {
+      const c = await browser.newContext({ viewport });
+      await enableHumanUiContext(c);
+      const p = await c.newPage();
+      await gotoApp(p);
+      await p.getByRole('button', { name: /تسجيل الدخول/ }).first().click();
+      await p.locator('input[placeholder*="name@example.com"]').fill(identifier);
+      await p.locator('input[placeholder="••••••••"]').first().fill(password);
+      await passRobotWidget(p);
+      await p.locator('form button[type="submit"]').click();
+      await p.locator('[data-testid="nav-tab-profile"]').first().waitFor({ timeout: 10000 }).catch(() => {});
+      return { ctx: c, page: p };
+    }
+
+    // 4.username-ui + 4.email-verify-ui + 4.11b-email-change-confirm-ui + 4.14-retired-ui on dedicated account
+    const uEm = {
+      displayName: `مستخدم البريد ${runId}`,
+      username: `audit_${runId}_uem`,
+      email: `audit.uem.${runId}@gmail.com`,
+      password: 'EmailFlow#Password1'
+    };
+    await probeEndpoint('POST', '/api/users', uEm);
+    const sEm = await uiLoginFresh(uEm.username, uEm.password);
+    try {
+      await sEm.page.locator('[data-testid="nav-tab-profile"]').first().click();
+      await sEm.page.getByRole('button', { name: /المعلومات الشخصية/ }).click();
+      const updatedUsername = `audit_${runId}_uemn`;
+      await sEm.page.locator('input.font-mono').first().fill(updatedUsername);
+      const saveUserResP = sEm.page.waitForResponse(r => r.url().endsWith('/api/users') && r.request().method() === 'POST', { timeout: 6000 }).catch(() => null);
+      await sEm.page.getByRole('button', { name: /حفظ التغييرات/ }).click();
+      const saveUserRes = await saveUserResP;
+      const saveUserStatus = saveUserRes ? saveUserRes.status() : 0;
+      await sEm.page.getByText(/تم حفظ وتحديث بيانات الملف الشخصي/).first().waitFor({ timeout: 5000 }).catch(() => {});
+      const afterRenameSrv = await probeEndpoint('GET', `/api/users/${encodeURIComponent(updatedUsername)}`);
+      const renameOk = afterRenameSrv.status === 200 && afterRenameSrv.json?.username === updatedUsername;
+      if (renameOk) uEm.username = updatedUsername;
+      record('4.username-ui', 4, renameOk ? 'PASS' : 'FAIL',
+        'تغيير اسم المستخدم (@username) فعلياً عبر الواجهة وتحديثه على الخادم',
+        `postStatus=${saveUserStatus}, getStatus=${afterRenameSrv.status}, serverUser=${afterRenameSrv.json?.username}`);
+
+      // 4.email-verify-ui
+      await sEm.page.getByRole('button', { name: /الأمان وكلمة المرور/ }).click();
+      await sEm.page.waitForTimeout(250);
+      let emailVerUiOk = false;
+      const sendVerBtn = sEm.page.getByRole('button', { name: /إرسال كود التفعيل/ });
+      if (await sendVerBtn.isVisible().catch(() => false)) {
+        await sendVerBtn.click();
+        await sEm.page.locator('[data-testid="email-verify-dev-otp"]').waitFor({ timeout: 6000 }).catch(() => {});
+        const vCode = await sEm.page.locator('[data-testid="email-verify-dev-otp"] span.font-mono').innerText().catch(() => '');
+        if (vCode.trim().length === 6) {
+          await sEm.page.locator('input[placeholder*="أدخل الرمز (6 أرقام)"]').first().fill(vCode.trim());
+          await sEm.page.getByRole('button', { name: 'تأكيد وتفعيل' }).click();
+          await sEm.page.getByText(/تم توثيق البريد الإلكتروني بنجاح/).waitFor({ timeout: 6000 }).catch(() => {});
+          emailVerUiOk = await sEm.page.getByText(/موثق ومفعل/).isVisible().catch(() => false);
+        }
+      }
+      record('4.email-verify-ui', 4, emailVerUiOk ? 'PASS' : 'FAIL',
+        'توثيق البريد الإلكتروني لحساب قائم بالكامل عبر نافذة OTP في الواجهة',
+        `verified=${emailVerUiOk}`);
+
+      // 4.11b-email-change-confirm-ui
+      const uiNewEmail = `audit.uichg.${runId}@gmail.com`;
+      await sEm.page.getByRole('button', { name: /المعلومات الشخصية/ }).click();
+      await sEm.page.locator('input[type="email"]').fill(uiNewEmail);
+      await sEm.page.getByRole('button', { name: /حفظ التغييرات/ }).click();
+      await sEm.page.locator('[data-testid="email-change-dev-otp"]').waitFor({ timeout: 6000 }).catch(() => {});
+      const chgDevCode = await sEm.page.locator('[data-testid="email-change-dev-otp"] span.font-mono').innerText().catch(() => '');
+      let chgUiConfirmed = false;
+      if (chgDevCode.trim().length === 6) {
+        await sEm.page.locator('input[placeholder*="أدخل الرمز (6 أرقام)"]').last().fill(chgDevCode.trim());
+        await sEm.page.getByRole('button', { name: 'تأكيد تغيير البريد' }).click();
+        await sEm.page.waitForTimeout(800);
+        const afterChgSrv = await probeEndpoint('GET', `/api/users/${encodeURIComponent(uEm.username)}`);
+        chgUiConfirmed = afterChgSrv.status === 200 && afterChgSrv.json?.email === uiNewEmail;
+      }
+      record('4.11b-email-change-confirm-ui', 4, chgUiConfirmed ? 'PASS' : 'FAIL',
+        'إكمال تأكيد تغيير البريد الإلكتروني بإدخال رمز OTP فعلياً داخل الواجهة',
+        `confirmed=${chgUiConfirmed}, newEmail=${uiNewEmail}`);
+
+      // 4.14-retired-ui
+      const sRet = await uiLoginFresh(uEm.email, uEm.password);
+      const retiredUiRejected = await sRet.page.getByText(/غير صحيحة/).first().waitFor({ timeout: 5000 }).then(() => true).catch(() => false);
+      await sRet.ctx.close();
+      record('4.14-retired-ui', 4, (chgUiConfirmed && retiredUiRejected) ? 'PASS' : 'FAIL',
+        'رفض تسجيل الدخول بالبريد القديم المتقاعد عبر واجهة المتصفح',
+        `emailChanged=${chgUiConfirmed}, retiredRejected=${retiredUiRejected}`);
+    } finally {
+      await sEm.ctx.close();
+    }
+
+    // 5.email-tab-ui on pre-verified dedicated account uEt (wait out any remaining real 60s global OTP cooldown)
+    const etCooldownWait = Math.max(0, 61500 - (Date.now() - preVerifiedAt));
+    if (etCooldownWait > 0) await new Promise(r => setTimeout(r, etCooldownWait));
+    const sEt = await uiLoginFresh(uEt.username, uEt.password);
+    try {
+      await sEt.page.locator('[data-testid="nav-tab-profile"]').first().click();
+      await sEt.page.getByRole('button', { name: /الأمان وكلمة المرور/ }).click();
+      await sEt.page.getByRole('button', { name: 'عبر الإيميل', exact: true }).click();
+      const pwViaEmailResP = sEt.page.waitForResponse(r => r.url().includes('/api/auth/send-reset-otp'), { timeout: 6000 }).catch(() => null);
+      await sEt.page.getByRole('button', { name: 'إرسال الرمز' }).click();
+      const pwViaEmailRes = await pwViaEmailResP;
+      const pwEmailJson = pwViaEmailRes ? await pwViaEmailRes.json().catch(() => ({})) : {};
+      let emailTabPwOk = false;
+      const emailTabNewPw = 'EmailTab#NewPw2';
+      if (pwEmailJson?.devPreviewCode) {
+        await sEt.page.locator('input[placeholder="000000"]').first().fill(String(pwEmailJson.devPreviewCode));
+        await sEt.page.locator('input[placeholder*="8 أحرف على الأقل"]').fill(emailTabNewPw);
+        await sEt.page.locator('input[placeholder="أعد كتابة كلمة المرور الجديدة"]').fill(emailTabNewPw);
+        await sEt.page.getByRole('button', { name: /تحديث كلمة المرور/ }).click();
+        emailTabPwOk = await sEt.page.getByText(/تم حفظ كلمة المرور بنجاح/).first().waitFor({ timeout: 6000 }).then(() => true).catch(() => false);
+      }
+      record('5.email-tab-ui', 5, emailTabPwOk ? 'PASS' : 'FAIL',
+        'تغيير كلمة المرور عبر تبويب «عبر الإيميل» وإدخال OTP فعلياً في الواجهة',
+        `status=${pwViaEmailRes ? pwViaEmailRes.status() : 0}, otpIssued=${Boolean(pwEmailJson?.devPreviewCode)}, saved=${emailTabPwOk}`);
+    } finally {
+      await sEt.ctx.close();
+    }
+
+    // 2.28-ui: Special-char XSS password preserved verbatim via UI change-password & login (dedicated account)
+    const uSp = {
+      displayName: `رموز خاصة ${runId}`,
+      username: `audit_${runId}_usp`,
+      email: `audit.usp.${runId}@gmail.com`,
+      password: 'SpecialStart#123'
+    };
+    const xssSpecialPw = `P@ss<script>"'&9!`;
+    await probeEndpoint('POST', '/api/users', uSp);
+    const sSp = await uiLoginFresh(uSp.username, uSp.password);
+    let spSaved = false;
+    let spLoggedIn = false;
+    try {
+      await sSp.page.locator('[data-testid="nav-tab-profile"]').first().click();
+      await sSp.page.getByRole('button', { name: /الأمان وكلمة المرور/ }).click();
+      const spInputs = sSp.page.locator('form input[type="password"], form input[type="text"]');
+      await spInputs.nth(0).fill(uSp.password);
+      await spInputs.nth(1).fill(xssSpecialPw);
+      await spInputs.nth(2).fill(xssSpecialPw);
+      await sSp.page.getByRole('button', { name: /تحديث كلمة المرور/ }).click();
+      spSaved = await sSp.page.getByText(/تم حفظ كلمة المرور بنجاح/).first().waitFor({ timeout: 6000 }).then(() => true).catch(() => false);
+      if (spSaved) {
+        const sSp2 = await uiLoginFresh(uSp.username, xssSpecialPw);
+        spLoggedIn = await sSp2.page.locator('[data-testid="nav-tab-profile"]').first().isVisible().catch(() => false);
+        await sSp2.ctx.close();
+      }
+    } finally {
+      await sSp.ctx.close();
+    }
+    record('2.28-ui', 2, (spSaved && spLoggedIn) ? 'PASS' : 'FAIL',
+      'حفظ وتمرير كلمة مرور تحتوي رموز <script> الخاصة حرفياً عبر واجهة التغيير والدخول',
+      `saved=${spSaved}, loggedIn=${spLoggedIn}`);
+
+    // 8.2fa-ui + 3.sessions-logout-all-ui on dedicated account
+    const u2fa = {
+      displayName: `ثنائي ${runId}`,
+      username: `audit_${runId}_2fa`,
+      email: `audit.2fa.${runId}@gmail.com`,
+      password: 'TwoFaUi#Password1'
+    };
+    await probeEndpoint('POST', '/api/users', u2fa);
+    const s2fa = await uiLoginFresh(u2fa.username, u2fa.password);
+    let twoFaEnabledUi = false;
+    let twoFaLoginUi = false;
+    let twoFaDisabledUi = false;
+    let logoutAllMsg = false;
+    let otherLoggedOut = false;
+    try {
+      await s2fa.page.locator('[data-testid="nav-tab-profile"]').first().click();
+      await s2fa.page.getByRole('button', { name: /الأمان وكلمة المرور/ }).click();
+      await s2fa.page.locator('input[placeholder="كلمة المرور الحالية لتهيئة 2FA"]').fill(u2fa.password);
+      await s2fa.page.getByRole('button', { name: 'إعداد المصادقة الثنائية' }).click();
+      await s2fa.page.getByText(/المفتاح السري/).waitFor({ timeout: 6000 }).catch(() => {});
+      const totpSecretText = (await s2fa.page.locator('div.select-all.break-all').first().innerText().catch(() => '')).trim();
+      if (totpSecretText.length >= 16) {
+        await s2fa.page.locator('input[placeholder="أدخل رمز 6 أرقام من التطبيق"]').fill(generateTotpCode(totpSecretText));
+        await s2fa.page.getByRole('button', { name: 'تفعيل 2FA' }).click();
+        twoFaEnabledUi = await s2fa.page.getByText(/تم تفعيل المصادقة الثنائية بنجاح/).waitFor({ timeout: 6000 }).then(() => true).catch(() => false);
+        if (twoFaEnabledUi) {
+          // Read one-time backup codes rendered on enable (avoids TOTP replay rejection on same 30s window AND verifies backup codes in real UI)
+          const backupCodes = await s2fa.page.locator('div[dir="ltr"].grid.grid-cols-2.font-mono span').allInnerTexts().catch(() => []);
+          const bc1 = (backupCodes[0] || '').trim();
+          const bc2 = (backupCodes[1] || '').trim();
+          const ctx2fa = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+          await enableHumanUiContext(ctx2fa);
+          const page2fa = await ctx2fa.newPage();
+          await gotoApp(page2fa);
+          await page2fa.getByRole('button', { name: /تسجيل الدخول/ }).first().click();
+          await page2fa.locator('input[placeholder*="name@example.com"]').fill(u2fa.username);
+          await page2fa.locator('input[placeholder="••••••••"]').first().fill(u2fa.password);
+          await passRobotWidget(page2fa);
+          await page2fa.locator('form button[type="submit"]').click();
+          await page2fa.locator('[data-testid="login-totp-input"]').waitFor({ timeout: 6000 }).catch(() => {});
+          if (await page2fa.locator('[data-testid="login-totp-input"]').isVisible().catch(() => false)) {
+            await page2fa.locator('[data-testid="login-totp-input"]').fill(bc1 || generateTotpCode(totpSecretText));
+            await page2fa.locator('form button[type="submit"]').click();
+            twoFaLoginUi = await page2fa.locator('[data-testid="nav-tab-profile"]').first().waitFor({ timeout: 8000 }).then(() => true).catch(() => false);
+          }
+          // Disable 2FA while s2fa.page is still authenticated (before logout-all unmounts ProfileView)
+          await s2fa.page.locator('input[placeholder="كلمة المرور الحالية"]').first().fill(u2fa.password);
+          await s2fa.page.locator('input[placeholder="رمز 2FA أو استرداد"]').fill(bc2 || generateTotpCode(totpSecretText));
+          await s2fa.page.getByRole('button', { name: 'تعطيل المصادقة الثنائية' }).click();
+          twoFaDisabledUi = await s2fa.page.getByText(/تم تعطيل المصادقة الثنائية بنجاح/).waitFor({ timeout: 6000 }).then(() => true).catch(() => false);
+
+          // 3.sessions-logout-all-ui: Verify logout-all revokes BOTH current session and active session in page2fa
+          const logoutAllResP = s2fa.page.waitForResponse(r => r.url().includes('/api/auth/logout-all') && r.request().method() === 'POST', { timeout: 6000 }).catch(() => null);
+          await s2fa.page.getByRole('button', { name: 'تسجيل الخروج من جميع الأجهزة' }).click();
+          const logoutAllRes = await logoutAllResP;
+          await s2fa.page.waitForFunction(() => localStorage.getItem('socialcart_logged_in') === 'false', { timeout: 6000 }).catch(() => {});
+          const currentLoggedOut = await s2fa.page.evaluate(() => localStorage.getItem('socialcart_logged_in') === 'false');
+          logoutAllMsg = Boolean(logoutAllRes && logoutAllRes.status() === 200 && currentLoggedOut);
+          await reloadApp(page2fa);
+          await page2fa.waitForFunction(() => localStorage.getItem('socialcart_logged_in') === 'false', { timeout: 8000 }).catch(() => {});
+          const otherFlag = await page2fa.evaluate(() => localStorage.getItem('socialcart_logged_in'));
+          const otherMeRes = await page2fa.evaluate(async () => {
+            const r = await fetch('/api/auth/me', { credentials: 'include' });
+            return { status: r.status, body: await r.json().catch(() => ({})) };
+          }).catch(() => ({ status: 0, body: {} }));
+          otherLoggedOut = otherFlag === 'false' && otherMeRes.status === 401 && otherMeRes.body?.authenticated === false;
+          await ctx2fa.close();
+        }
+      }
+    } finally {
+      await s2fa.ctx.close();
+    }
+    record('8.2fa-ui', 8, (twoFaEnabledUi && twoFaLoginUi && twoFaDisabledUi) ? 'PASS' : 'FAIL',
+      'دورة حياة المصادقة الثنائية (2FA) ورموز الاسترداد بالواجهة: تهيئة، تفعيل، دخول، وتعطيل',
+      `enabled=${twoFaEnabledUi}, login=${twoFaLoginUi}, disabled=${twoFaDisabledUi}`);
+    record('3.sessions-logout-all-ui', 3, (logoutAllMsg && otherLoggedOut) ? 'PASS' : 'FAIL',
+      'عرض الجلسات النشطة وخروج جميع الأجهزة فعلياً (الجلسة الحالية والمتصفح الثاني) عبر الواجهة',
+      `apiAndCurrent=${logoutAllMsg}, otherLoggedOut=${otherLoggedOut}`);
+
+    // ui-mobile-accountmenu: Mobile viewport (390x844) BottomNavBar & login check
+    const ctxMob = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    await enableHumanUiContext(ctxMob);
+    const pageMob = await ctxMob.newPage();
+    await gotoApp(pageMob);
+    const mobLoginVisible = await pageMob.getByRole('button', { name: 'دخول' }).last().isVisible().catch(() => false);
+    await pageMob.getByRole('button', { name: /دخول/ }).last().click();
+    await pageMob.locator('input[placeholder*="name@example.com"]').fill(u2fa.username);
+    await pageMob.locator('input[placeholder="••••••••"]').first().fill(u2fa.password);
+    await passRobotWidget(pageMob);
+    await pageMob.locator('form button[type="submit"]').click();
+    await pageMob.getByRole('button', { name: 'الملف' }).last().waitFor({ timeout: 8000 }).catch(() => {});
+    const mobProfileTabOk = await pageMob.getByRole('button', { name: 'الملف' }).last().isVisible().catch(() => false);
+    await ctxMob.close();
+    record('ui-mobile-accountmenu', 0, (mobLoginVisible && mobProfileTabOk) ? 'PASS' : 'FAIL',
+      'التأكد من عمل شريط التنقل السفلي (BottomNavBar) وتسجيل الدخول على شاشة الجوال (390×844)',
+      `loginBtn=${mobLoginVisible}, profileTab=${mobProfileTabOk}`);
 
     // 4.13-ui: Two separate browser contexts — account 1 changes email to E2, context 2 tries E2 alias/uppercase -> 409
     const e2Email = `audit.alias.${runId}@gmail.com`;
@@ -812,27 +1248,48 @@ async function main() {
     record('2.9-ui', 2, lockedMsg ? 'PASS' : 'FAIL',
       'قفل تسجيل الدخول مؤقتاً بعد 5 محاولات خاطئة', `lockedMsg=${lockedMsg}`);
 
-    // 5.22-ui / 5.13-ui: Forgot password Arabic validation & OTP step
+    // 5.22-ui / 5.13-ui: Forgot password Arabic validation & complete OTP reset on pre-verified dedicated account uFp
+    const fpCooldownWait = Math.max(0, 61500 - (Date.now() - preVerifiedAt));
+    if (fpCooldownWait > 0) await new Promise(r => setTimeout(r, fpCooldownWait));
     const ctxFp = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    await enableHumanUiContext(ctxFp);
     const pageFp = await ctxFp.newPage();
     await gotoApp(pageFp);
     await pageFp.getByRole('button', { name: /تسجيل الدخول/ }).first().click();
-    await pageFp.locator('input[placeholder*="name@example.com"]').fill(u1.email);
+    await pageFp.locator('input[placeholder*="name@example.com"]').fill(uFp.email);
     await pageFp.locator('[data-testid="forgot-password-btn"]').click();
     await pageFp.locator('[data-testid="forgot-reset-email-input"]').fill('a@b');
     await pageFp.locator('[data-testid="forgot-reset-send-btn"]').click();
     await pageFp.waitForTimeout(250);
     const fpBodyText = await pageFp.locator('body').innerText();
     const fpValidErr = fpBodyText.includes('يرجى إدخال بريد إلكتروني صحيح') && !fpBodyText.includes('الحساب موجود بالفعل');
-    await pageFp.locator('[data-testid="forgot-reset-email-input"]').fill(u1.email);
+    await pageFp.locator('[data-testid="forgot-reset-email-input"]').fill(uFp.email);
+    const fpSendResP = pageFp.waitForResponse(r => r.url().includes('/api/auth/send-reset-otp'), { timeout: 6000 }).catch(() => null);
     await pageFp.locator('[data-testid="forgot-reset-send-btn"]').click();
+    const fpSendRes = await fpSendResP;
+    const fpSendStatus = fpSendRes ? fpSendRes.status() : 0;
     await pageFp.locator('[data-testid="forgot-reset-otp-input"]').waitFor({ timeout: 5000 }).catch(() => {});
     const fpOtpVisible = await pageFp.locator('[data-testid="forgot-reset-otp-input"]').isVisible().catch(() => false);
+    const fpDevOtp = await pageFp.locator('[data-testid="forgot-reset-dev-otp"] span.font-mono').innerText().catch(() => '');
+    let fpResetCompleted = false;
+    const fpNewPw = 'ForgotReset#2026!';
+    if (fpOtpVisible && fpDevOtp.trim().length === 6) {
+      await pageFp.locator('[data-testid="forgot-reset-otp-input"]').fill(fpDevOtp.trim());
+      await pageFp.locator('[data-testid="forgot-reset-new-password-input"]').fill(fpNewPw);
+      await pageFp.locator('[data-testid="forgot-reset-confirm-password-input"]').fill(fpNewPw);
+      await pageFp.locator('[data-testid="forgot-reset-submit-btn"]').click();
+      fpResetCompleted = await pageFp.getByText(/تم تغيير كلمة المرور|بنجاح/).first().waitFor({ timeout: 6000 }).then(() => true).catch(() => false);
+      if (fpResetCompleted) {
+        const loginCheck = await probeEndpoint('POST', '/api/auth/login', { identifier: uFp.username, password: fpNewPw });
+        fpResetCompleted = loginCheck.status === 200;
+      }
+    }
     await ctxFp.close();
     record('5.22-ui', 5, fpValidErr ? 'PASS' : 'FAIL',
       'سلامة رسالة التحقق العربية في استعادة كلمة السر وعدم ترجمتها خطأً', `validErr=${fpValidErr}`);
-    record('5.13-ui', 5, fpOtpVisible ? 'PASS' : 'FAIL',
-      'استعادة كلمة المرور عبر رمز البريد (OTP) في الواجهة', `otpVisible=${fpOtpVisible}`);
+    record('5.13-ui', 5, (fpOtpVisible && fpResetCompleted) ? 'PASS' : 'FAIL',
+      'إكمال استعادة كلمة المرور عبر رمز البريد (OTP) وتفعيل الكلمة الجديدة فعلياً من الواجهة',
+      `sendStatus=${fpSendStatus}, otpVisible=${fpOtpVisible}, completed=${fpResetCompleted}`);
 
     // =========================================================================
     // SECTION 7 UI: 7.16, 7.19, 7.21, 7.26, 7.31, 1.42/1.43, full delete + multi-tab logout

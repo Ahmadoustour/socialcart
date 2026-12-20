@@ -739,6 +739,45 @@ async function runDevSuite(base, getLogs = () => '') {
     'منع تلويث النماذج الأولية (__proto__/constructor/prototype) مع حفظ حقول المصادقة الـ 28',
     `HTTP ${ppRes.status}, polluted=${Boolean(({}).polluted)}`);
 
+  // 2.28-all28 All 28 LITERAL_SECRET_FIELDS with XSS/special chars preserved verbatim while normal fields sanitized
+  const literalPwd = 'A<script>1</script>onclick="x"&#\\;Z9';
+  const litUser = await registerApiUser(base, {
+    displayName: 'Safe<script>alert(1)</script>Name',
+    username: `lit28_${runId}`,
+    email: `lit28_${runId}@gmail.com`,
+    password: literalPwd
+  });
+  const all28Fields = [
+    'password', 'oldPassword', 'newPassword', 'confirmPassword', 'currentPassword',
+    'passwordHash', 'pinCode', 'pin', 'patternPath', 'token', 'stepUpToken',
+    'botToken', 'handshakeToken', 'refreshToken', 'signature', 'secret',
+    'twoFactorSecret', 'pendingTwoFactorSecret', 'totpCode', 'cookie', 'hash',
+    'credentialId', 'biometricCredentialId', 'webauthnCredentialId', 'publicKey',
+    'publicKeySpki', 'webauthnPublicKey', 'challenge'
+  ];
+  const all28Payload = { identifier: litUser.user.username };
+  for (const k of all28Fields) all28Payload[k] = literalPwd;
+  const all28Raw = JSON.stringify(all28Payload).slice(0, -1) + ',"__proto__":{"polluted28":true},"constructor":{"prototype":{"polluted28":true}}}';
+  const litLoginOk = await reqRaw(base, 'POST', '/api/auth/login', all28Raw);
+  const litLoginSanitized = await req(base, 'POST', '/api/auth/login', { identifier: litUser.user.username, password: 'Aonclick="x"&#\\;Z9' });
+  const literalPwd2 = 'B<script>2</script>onerror="y"&#\\;Q8';
+  const litChgPw = await req(base, 'POST', '/api/auth/change-password', {
+    oldPassword: literalPwd,
+    newPassword: literalPwd2,
+    confirmPassword: literalPwd2
+  }, { Cookie: extractCookie(litLoginOk.res, 'sc_session') || litUser.cookie });
+  const litCookie2 = extractCookie(litChgPw.res, 'sc_session') || litUser.cookie;
+  const litProfUn = await req(base, 'POST', '/api/auth/update-profile', {
+    username: `lit28b_${runId}`,
+    currentPassword: literalPwd2
+  }, { Cookie: litCookie2 });
+  record('2.28-all28', 2,
+    litUser.status === 201 && !String(litUser.user?.displayName || '').includes('<script>') &&
+    litLoginOk.status === 200 && litLoginSanitized.status === 401 &&
+    litChgPw.status === 200 && litProfUn.status === 200 && !({}).polluted28,
+    'تمرير حقول الأسرار الـ 28 كاملة مع رموز XSS الخاصة حرفياً (password/oldPassword/newPassword/confirmPassword/currentPassword) وتطهير الحقول العادية فقط',
+    `reg=${litUser.status}, dnClean=${!String(litUser.user?.displayName || '').includes('<script>')}, exactLogin=${litLoginOk.status}, strippedLogin=${litLoginSanitized.status}, chgPw=${litChgPw.status}, profCurPw=${litProfUn.status}`);
+
   // 2.21 CSRF Origin check on cookie-authenticated mutation + 2.38 Baseline security headers
   const csrfBlocked = await req(base, 'POST', '/api/auth/update-profile', { displayName: 'CSRF Hack' }, {
     Cookie: prefA.cookie,
@@ -929,11 +968,14 @@ async function runDevSuite(base, getLogs = () => '') {
   const oldLoginFail = await req(base, 'POST', '/api/auth/login', { identifier: emA.user.email, password: 'StrongPassword#123' });
   const oldResolveHidden = await req(base, 'GET', `/api/auth/resolve-identifier?identifier=${encodeURIComponent(emA.user.email)}`);
   const newLoginOk = await req(base, 'POST', '/api/auth/login', { identifier: targetNewEmail, password: 'StrongPassword#123' });
+  // 4.18-reset-old: Retired old email returns identical 200 with NO devPreviewCode (anti-enumeration)
+  const rstOldEmail = await req(base, 'POST', '/api/auth/send-reset-otp', { email: emA.user.email }, { 'X-Forwarded-For': '198.51.100.211' });
   const reuseOld = await registerApiUser(base, { displayName: 'Reuser', username: `reuse_${runId}`, email: emA.user.email, password: 'StrongPassword#123' });
   record('4.14/4.18', 4,
-    oldLoginFail.status === 401 && oldResolveHidden.status === 404 && newLoginOk.status === 200 && reuseOld.status === 201,
-    'رفض الدخول بالبريد القديم وإخفاؤه في resolve-identifier وقبول الجديد وتحرير القديم فوراً',
-    `oldLogin=${oldLoginFail.status}, resolve=${oldResolveHidden.status}, newLogin=${newLoginOk.status}, reuse=${reuseOld.status}`);
+    oldLoginFail.status === 401 && oldResolveHidden.status === 404 && newLoginOk.status === 200 && reuseOld.status === 201 &&
+    rstOldEmail.status === 200 && !rstOldEmail.json?.devPreviewCode,
+    'رفض الدخول بالبريد القديم وإخفاؤه في resolve-identifier وreset-otp وقبول الجديد وتحرير القديم فوراً',
+    `oldLogin=${oldLoginFail.status}, resolve=${oldResolveHidden.status}, newLogin=${newLoginOk.status}, rstOld=${Boolean(rstOldEmail.json?.devPreviewCode)}, reuse=${reuseOld.status}`);
 
   // 4.12 Verified account changing email -> OTP goes to OLD email, account becomes unverified after change
   const emV = await registerVerifiedApiUser(base, { displayName: 'Verified Em', username: `emv_${runId}`, email: `emv_${runId}@gmail.com`, password: 'StrongPassword#123' });
@@ -995,18 +1037,18 @@ async function runDevSuite(base, getLogs = () => '') {
     'عكس البريد الإلكتروني المحدّث تلقائياً عند تسجيل الخروج ثم إعادة الدخول باسم المستخدم',
     `logout=${relogOut.status}, login=${relogIn.status}, email=${relogIn.json?.user?.email}`);
 
-  // 4.16 Multi-hop chain (1 -> 2 -> 3 -> 4 -> 5) & intermediate email released
-  const hopEmails = [1, 2, 3, 4, 5].map(i => `hop${i}_${runId}@gmail.com`);
+  // 4.16 Multi-hop chain (1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7) & intermediate emails released
+  const hopEmails = [1, 2, 3, 4, 5, 6, 7].map(i => `hop${i}_${runId}@gmail.com`);
   const hopU = await registerApiUser(base, { displayName: 'Hopper', username: `hop_${runId}`, email: hopEmails[0], password: 'Hop#StrongPassword1' });
   const hopSteps = [];
   for (let i = 1; i < hopEmails.length; i++) {
     hopSteps.push(await changeEmailInstant(hopU.cookie, 'Hop#StrongPassword1', hopEmails[i]));
   }
-  const hopLoginOld = await req(base, 'POST', '/api/auth/login', { identifier: hopEmails[2], password: 'Hop#StrongPassword1' });
-  const hopLoginCur = await req(base, 'POST', '/api/auth/login', { identifier: hopEmails[4], password: 'Hop#StrongPassword1' });
-  record('4.16', 4, hopSteps.every(s => s.ok) && hopLoginOld.status === 401 && hopLoginCur.status === 200,
-    'سلسلة القفزات المتتالية للبريد (1 → 2 → 3 → 4 → 5) مع رفض الوسيط وقبول النشط',
-    `steps=${hopSteps.map(s => s.res.status).join(',')}, old=${hopLoginOld.status}, cur=${hopLoginCur.status}`);
+  const hopLoginOld = await Promise.all(hopEmails.slice(0, 6).map(em => req(base, 'POST', '/api/auth/login', { identifier: em, password: 'Hop#StrongPassword1' })));
+  const hopLoginCur = await req(base, 'POST', '/api/auth/login', { identifier: hopEmails[6], password: 'Hop#StrongPassword1' });
+  record('4.16', 4, hopSteps.every(s => s.ok) && hopLoginOld.every(r => r.status === 401) && hopLoginCur.status === 200,
+    'سلسلة القفزات المتتالية للبريد (1 → 7) مع رفض كل الوسائط السابقة وقبول النشط',
+    `steps=${hopSteps.map(s => s.res.status).join(',')}, old=${hopLoginOld.map(r => r.status).join(',')}, cur=${hopLoginCur.status}`);
 
   // 4.17 Mutual 3-way swap (A <-> B using temp email C) without deadlock
   const swAEm = `swa_${runId}@gmail.com`;
@@ -1396,6 +1438,9 @@ async function runDevSuite(base, getLogs = () => '') {
   const loginBackupOk = await req(base, 'POST', '/api/auth/login', { identifier: sU.user.username, password: 'Sec#StrongPass1', backupCode: backupCodes[0] });
   const loginBackupReplay = await req(base, 'POST', '/api/auth/login', { identifier: sU.user.username, password: 'Sec#StrongPass1', backupCode: backupCodes[0] });
   const regenOk = await req(base, 'POST', '/api/auth/2fa/backup-codes/regenerate', { password: 'Sec#StrongPass1', totpCode: currentTotpCode }, { Cookie: sU.cookie });
+  const regenBadPwd = await req(base, 'POST', '/api/auth/2fa/backup-codes/regenerate', { password: 'WrongPassword!', totpCode: currentTotpCode }, { Cookie: sU.cookie });
+  const regenBadTotp = await req(base, 'POST', '/api/auth/2fa/backup-codes/regenerate', { password: 'Sec#StrongPass1', totpCode: '000000' }, { Cookie: sU.cookie });
+  const regenNoTotp = await req(base, 'POST', '/api/auth/2fa/backup-codes/regenerate', { password: 'Sec#StrongPass1' }, { Cookie: sU.cookie });
   const oldBackupAfterRegen = await req(base, 'POST', '/api/auth/login', { identifier: sU.user.username, password: 'Sec#StrongPass1', backupCode: backupCodes[1] });
   const disableNoTotp = await req(base, 'POST', '/api/auth/2fa/disable', { password: 'Sec#StrongPass1' }, { Cookie: sU.cookie });
   record('2.24/8.9/8.12/8.20/8.24', 8,
@@ -1406,9 +1451,41 @@ async function runDevSuite(base, getLogs = () => '') {
     loginReplayTotp.status === 401 &&
     loginBackupOk.status === 200 && loginBackupReplay.status === 401 &&
     regenOk.status === 200 && (regenOk.json?.backupCodes || []).length === 8 && oldBackupAfterRegen.status === 401 &&
+    regenBadPwd.status === 401 && regenBadTotp.status === 401 && regenNoTotp.status === 401 &&
     disableNoTotp.status === 401,
-    'دورة حياة 2FA الكاملة (سر فريد، منع سر العميل، منع Replay، 8 رموز استرداد أحادية، إعادة توليد، تعطيل مشروط)',
-    `space=${setupBadSpace.status}, cliSec=${enableClientSecret.status}, en=${enableOk.status}/${backupCodes.length}, replay=${loginReplayTotp.status}, bk=${loginBackupOk.status}/${loginBackupReplay.status}, regen=${regenOk.status}/${oldBackupAfterRegen.status}, dis=${disableNoTotp.status}`);
+    'دورة حياة 2FA الكاملة (سر فريد، منع سر العميل، منع Replay، 8 رموز استرداد أحادية، إعادة توليد وحمايتها، تعطيل مشروط)',
+    `space=${setupBadSpace.status}, cliSec=${enableClientSecret.status}, en=${enableOk.status}/${backupCodes.length}, replay=${loginReplayTotp.status}, bk=${loginBackupOk.status}/${loginBackupReplay.status}, regen=${regenOk.status}/${regenBadPwd.status}/${regenBadTotp.status}/${regenNoTotp.status}/${oldBackupAfterRegen.status}, dis=${disableNoTotp.status}`);
+
+  // 8.9/8.20-disable-and-locks: Successful 2FA disable + 5-fail lockouts on setup/enable/disable
+  const tfaDisU = await registerVerifiedApiUser(base, { displayName: 'TfaDis', username: `tfadis_${runId}`, email: `tfadis_${runId}@gmail.com`, password: 'TfaDis#Pass1' });
+  const tfaDisSetup = await req(base, 'POST', '/api/auth/2fa/setup', { password: 'TfaDis#Pass1' }, { Cookie: tfaDisU.cookie });
+  await req(base, 'POST', '/api/auth/2fa/enable', { password: 'TfaDis#Pass1', totpCode: generateCurrentTotp(tfaDisSetup.json?.secret, -1) }, { Cookie: tfaDisU.cookie });
+  const tfaDisOk = await req(base, 'POST', '/api/auth/2fa/disable', { password: 'TfaDis#Pass1', totpCode: generateCurrentTotp(tfaDisSetup.json?.secret, 0) }, { Cookie: tfaDisU.cookie });
+  const tfaLoginAfterDis = await req(base, 'POST', '/api/auth/login', { identifier: tfaDisU.user.username, password: 'TfaDis#Pass1' });
+  // Throttle lockout on 2fa/setup, 2fa/enable, 2fa/disable
+  const tfaLockU = await registerApiUser(base, { displayName: 'TfaLock', username: `tfalck_${runId}`, email: `tfalck_${runId}@gmail.com`, password: 'TfaLock#Pass1' });
+  let setupLocked = false;
+  for (let i = 0; i < 6; i++) {
+    const r = await req(base, 'POST', '/api/auth/2fa/setup', { password: 'Wrong' }, { Cookie: tfaLockU.cookie });
+    if (r.status === 429) { setupLocked = true; break; }
+  }
+  const tfaEnLockU = await registerApiUser(base, { displayName: 'TfaEnLock', username: `tfaelck_${runId}`, email: `tfaelck_${runId}@gmail.com`, password: 'TfaEnLock#Pass1' });
+  await req(base, 'POST', '/api/auth/2fa/setup', { password: 'TfaEnLock#Pass1' }, { Cookie: tfaEnLockU.cookie });
+  let enableLocked = false;
+  for (let i = 0; i < 6; i++) {
+    const r = await req(base, 'POST', '/api/auth/2fa/enable', { password: 'TfaEnLock#Pass1', totpCode: '000000' }, { Cookie: tfaEnLockU.cookie });
+    if (r.status === 429) { enableLocked = true; break; }
+  }
+  let disableLocked = false;
+  for (let i = 0; i < 6; i++) {
+    const r = await req(base, 'POST', '/api/auth/2fa/disable', { password: 'Wrong' }, { Cookie: tfaEnLockU.cookie });
+    if (r.status === 429) { disableLocked = true; break; }
+  }
+  record('8.9/8.20-disable-locks', 8,
+    tfaDisOk.status === 200 && tfaDisOk.json?.twoFactorEnabled === false && tfaLoginAfterDis.status === 200 &&
+    setupLocked && enableLocked && disableLocked,
+    'تعطيل 2FA بنجاح (دخول بدون TOTP لاحقاً) وقفل 5 محاولات خاطئة على setup وenable وdisable',
+    `dis=${tfaDisOk.status}, loginAfter=${tfaLoginAfterDis.status}, locks=${setupLocked}/${enableLocked}/${disableLocked}`);
 
   // 5.17 / 5.34 Wrong 2FA on reset-password-with-otp does NOT burn OTP
   const r2faSend = await req(base, 'POST', '/api/auth/send-reset-otp', { email: sU.user.email });
@@ -1449,6 +1526,14 @@ async function runDevSuite(base, getLogs = () => '') {
   const realSig2 = crypto.sign('sha256', Buffer.from(waCh2.json?.challenge || '', 'utf8'), privateKey).toString('base64');
   const waOk = await req(base, 'POST', '/api/auth/webauthn-register', { password: 'StepUp#Password1', credentialId: 'cred_1', publicKeySpki: spkiB64, signature: realSig2 }, { Cookie: suUser.cookie });
   const waSpoofId = await req(base, 'POST', '/api/auth/update-profile', { password: 'StepUp#Password1', webauthnCredentialId: 'cred_hijack' }, { Cookie: suUser.cookie });
+
+  // 8.10-p1363 IEEE-P1363 raw 64-byte ECDSA P-256 signature accepted by webauthn-register
+  const waCh3 = await req(base, 'POST', '/api/auth/webauthn-challenge', {}, { Cookie: suUser.cookie });
+  const p1363SigBuf = crypto.sign('sha256', Buffer.from(waCh3.json?.challenge || '', 'utf8'), { key: privateKey, dsaEncoding: 'ieee-p1363' });
+  const waP1363Ok = await req(base, 'POST', '/api/auth/webauthn-register', { password: 'StepUp#Password1', credentialId: 'cred_p1363', publicKeySpki: spkiB64, signature: p1363SigBuf.toString('base64') }, { Cookie: suUser.cookie });
+  record('8.10-p1363', 8, p1363SigBuf.length === 64 && waP1363Ok.status === 200 && waP1363Ok.json?.biometricsEnabled === true,
+    'قبول توقيع WebAuthn ECDSA P-256 بصيغة IEEE-P1363 الخام (64 بايت)',
+    `len=${p1363SigBuf.length}, status=${waP1363Ok.status}`);
 
   // Step-Up verify + concurrent consume race (only 1 succeeds!)
   const suPatOk = await req(base, 'POST', '/api/auth/verify-step-up', { patternPath: '0-1-2-5', action: 'DELETE_ACCOUNT' }, { Cookie: suUser.cookie });
@@ -1793,6 +1878,79 @@ async function runDevSuite(base, getLogs = () => '') {
     r729PreV.status === 200 && r729PreV.json?.requiresEmailOtp === true && r729DelVNoOtp.status === 400 && r729DelVNoOtp.json?.otpRequired === true,
     'شرط OTP للحذف يطبق على البريد الموثّق فقط بينما غير الموثّق يُحذف بكلمة السر',
     `unver=${r729PreU.json?.requiresEmailOtp}/${r729DelU.status}, ver=${r729PreV.json?.requiresEmailOtp}/${r729DelVNoOtp.status}`);
+
+  // 1.56-auth Authenticated check-availability allows 30 checks / 10m from same IP (vs 12 for anonymous)
+  const avAuthIp = { 'X-Forwarded-For': '198.51.100.233', 'User-Agent': 'AuthAvailUA/1.0' };
+  const avHs1 = await req(base, 'POST', '/api/auth/handshake', {}, avAuthIp);
+  const avHs2 = await req(base, 'POST', '/api/auth/handshake', {}, avAuthIp);
+  const avStatuses = [];
+  for (let i = 0; i < 31; i++) {
+    const hsTok = i < 20 ? (avHs1.json?.handshakeToken || '') : (avHs2.json?.handshakeToken || '');
+    const r = await req(base, 'GET', `/api/auth/check-availability?username=ava_${i}_${runId}`, undefined, {
+      Cookie: prefA.cookie,
+      'x-handshake-token': hsTok,
+      ...avAuthIp
+    });
+    avStatuses.push(r.status);
+  }
+  record('1.56-auth', 1,
+    avStatuses.slice(0, 30).every(s => s === 200) && avStatuses[30] === 429,
+    'حد فحص التوفر للمستخدم المسجّل (30/10 دقائق مقابل 12 للزائر)',
+    `1st=${avStatuses[0]}, 13th=${avStatuses[12]}, 30th=${avStatuses[29]}, 31st=${avStatuses[30]}`);
+
+  // 6.8-bot-edges IP mismatch, UA mismatch, and concurrent double-submit race on verify-bot-challenge
+  const beIp1 = { 'X-Forwarded-For': '198.51.100.234', 'User-Agent': 'BotEdgeUA/1.0' };
+  const beCh1 = await req(base, 'GET', '/api/auth/bot-challenge', undefined, beIp1);
+  await sleep(650);
+  const beDisk1 = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'auth_security_state.json'), 'utf8'));
+  const beAns1 = beDisk1.botChallenges?.[beCh1.json?.challengeId]?.answer;
+  const beIpMismatch = await req(base, 'POST', '/api/auth/verify-bot-challenge', {
+    challengeId: beCh1.json?.challengeId,
+    answer: String(beAns1),
+    elapsedMs: 800,
+    telemetry: { elapsedMs: 800, keystrokes: 2 }
+  }, { 'X-Forwarded-For': '198.51.100.235', 'User-Agent': 'BotEdgeUA/1.0' });
+
+  const beCh2 = await req(base, 'GET', '/api/auth/bot-challenge', undefined, { 'X-Forwarded-For': '198.51.100.236', 'User-Agent': 'BotEdgeUA/2.0' });
+  await sleep(650);
+  const beDisk2 = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'auth_security_state.json'), 'utf8'));
+  const beAns2 = beDisk2.botChallenges?.[beCh2.json?.challengeId]?.answer;
+  const beUaMismatch = await req(base, 'POST', '/api/auth/verify-bot-challenge', {
+    challengeId: beCh2.json?.challengeId,
+    answer: String(beAns2),
+    elapsedMs: 800,
+    telemetry: { elapsedMs: 800, keystrokes: 2 }
+  }, { 'X-Forwarded-For': '198.51.100.236', 'User-Agent': 'DifferentUA/9.9' });
+
+  const beCh3 = await req(base, 'GET', '/api/auth/bot-challenge', undefined, { 'X-Forwarded-For': '198.51.100.237', 'User-Agent': 'BotEdgeUA/3.0' });
+  await sleep(650);
+  const beDisk3 = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'auth_security_state.json'), 'utf8'));
+  const beAns3 = beDisk3.botChallenges?.[beCh3.json?.challengeId]?.answer;
+  const beRace = await Promise.all([
+    req(base, 'POST', '/api/auth/verify-bot-challenge', { challengeId: beCh3.json?.challengeId, answer: String(beAns3), elapsedMs: 800, telemetry: { elapsedMs: 800, keystrokes: 2 } }, { 'X-Forwarded-For': '198.51.100.237', 'User-Agent': 'BotEdgeUA/3.0' }),
+    req(base, 'POST', '/api/auth/verify-bot-challenge', { challengeId: beCh3.json?.challengeId, answer: String(beAns3), elapsedMs: 800, telemetry: { elapsedMs: 800, keystrokes: 2 } }, { 'X-Forwarded-For': '198.51.100.237', 'User-Agent': 'BotEdgeUA/3.0' })
+  ]);
+  record('6.8-bot-edges', 6,
+    beIpMismatch.status === 403 && beIpMismatch.json?.isBot === true &&
+    beUaMismatch.status === 403 && beUaMismatch.json?.isBot === true &&
+    beRace.filter(r => r.status === 200).length === 1 && beRace.filter(r => r.status === 403).length === 1,
+    'حماية verify-bot-challenge ضد عدم تطابق IP/UA وضد سباق الإرسال المزدوج لنفس التحدي',
+    `ipMm=${beIpMismatch.status}, uaMm=${beUaMismatch.status}, race=${beRace.map(r => r.status).join(',')}`);
+
+  // 8.22-honeypots Honeypot traps on register-* and delete-account/* endpoints
+  const hpTargets = [
+    ['/api/auth/register-init', { hp_website: 'bot' }],
+    ['/api/auth/register-resend-otp', { fax_number: 'bot' }],
+    ['/api/auth/register-verify', { company_fax_number: 'bot' }],
+    ['/api/auth/delete-account/preflight', { hp_website: 'bot' }],
+    ['/api/auth/delete-account/request-otp', { fax_number: 'bot' }],
+    ['/api/auth/delete-account', { company_fax_number: 'bot' }]
+  ];
+  const hpResList = await Promise.all(hpTargets.map(([ep, body]) => req(base, 'POST', ep, body)));
+  record('8.22-honeypots', 8,
+    hpResList.every(r => r.status === 403 && r.json?.isBot === true),
+    'مصائد Honeypot على جميع مسارات التسجيل وحذف الحساب الستة',
+    hpTargets.map(([ep], i) => `${ep.split('/').pop()}=${hpResList[i].status}`).join(', '));
 }
 
 async function runProdSuite(base, devBase) {
@@ -1940,12 +2098,61 @@ async function runNginxProxyPrecedenceTest(base) {
     `10th=${statuses[9]}, 11th=${statuses[10]}, diff=${rDiffReal.status}`);
 }
 
+async function runCloudflareProxyPrecedenceTest(base) {
+  // 2.63-cloudflare TRUST_CLOUDFLARE_PROXY=true trusts cf-connecting-ip and ignores spoofed x-real-ip & x-vercel-forwarded-for
+  const statuses = [];
+  for (let i = 0; i < 11; i++) {
+    const r = await req(base, 'GET', '/api/users', undefined, {
+      'CF-Connecting-IP': '198.51.100.91',
+      'X-Real-IP': `203.0.113.${i + 1}`,
+      'X-Vercel-Forwarded-For': `203.0.113.${i + 21}`
+    });
+    statuses.push(r.status);
+  }
+  const rDiffCf = await req(base, 'GET', '/api/users', undefined, {
+    'CF-Connecting-IP': '198.51.100.92',
+    'X-Real-IP': '203.0.113.11'
+  });
+  record('2.63-cloudflare', 2,
+    statuses.slice(0, 10).every(s => s === 200) && statuses[10] === 429 && rDiffCf.status === 200,
+    'أولوية ترويسات IP في وضع TRUST_CLOUDFLARE_PROXY=true (اعتماد cf-connecting-ip وتجاهل الترويسات المزوّرة)',
+    `10th=${statuses[9]}, 11th=${statuses[10]}, diff=${rDiffCf.status}`);
+}
+
+async function runTurnstileConfigTest(base) {
+  // 6.3-turnstile When TURNSTILE_SITE_KEY & TURNSTILE_SECRET_KEY are set, bot-challenge reports turnstileRequired and verify-bot-challenge rejects missing & invalid turnstileToken (never fails open)
+  const hdr = { 'X-Forwarded-For': '198.51.100.95', 'User-Agent': 'TurnstileTestUA/1.0' };
+  const ch = await req(base, 'GET', '/api/auth/bot-challenge', undefined, hdr);
+  await sleep(650);
+  const noTs = await req(base, 'POST', '/api/auth/verify-bot-challenge', {
+    challengeId: ch.json?.challengeId,
+    answer: '10',
+    elapsedMs: 800,
+    telemetry: { elapsedMs: 800, keystrokes: 2 }
+  }, hdr);
+  const ch2 = await req(base, 'GET', '/api/auth/bot-challenge', undefined, { 'X-Forwarded-For': '198.51.100.96', 'User-Agent': 'TurnstileTestUA/1.0' });
+  await sleep(650);
+  const badTs = await req(base, 'POST', '/api/auth/verify-bot-challenge', {
+    challengeId: ch2.json?.challengeId,
+    answer: '10',
+    turnstileToken: 'invalid_fake_turnstile_token',
+    elapsedMs: 800,
+    telemetry: { elapsedMs: 800, keystrokes: 2 }
+  }, { 'X-Forwarded-For': '198.51.100.96', 'User-Agent': 'TurnstileTestUA/1.0' });
+  record('6.3-turnstile', 6,
+    ch.status === 200 && ch.json?.turnstileRequired === true && ch.json?.turnstileSiteKey === '1x00000000000000000000AA' &&
+    noTs.status === 403 && noTs.json?.isBot === true &&
+    (badTs.status === 403 || badTs.status === 503),
+    'إلزام رمز Cloudflare Turnstile عند تفعيل مفاتيح TURNSTILE_* ورفض غيابه أو عدم صلاحيته (لا fail-open)',
+    `req=${ch.json?.turnstileRequired}, siteKey=${Boolean(ch.json?.turnstileSiteKey)}, noToken=${noTs.status}, badToken=${badTs.status}`);
+}
+
 async function main() {
   const snap = snapshotDataDir();
   writeCleanDataDir();
   const devSrv = startServerInstance({
     port: DEV_PORT,
-    env: { NODE_ENV: 'development', TRUST_PROXY: 'true', LIVE_TEST_BOT_SECRET: TEST_SECRET }
+    env: { NODE_ENV: 'development', TRUST_PROXY: 'true', GLOBAL_RATE_LIMIT_MAX_REQUESTS: '2000', LIVE_TEST_BOT_SECRET: TEST_SECRET }
   });
   const prodSrv = startServerInstance({
     port: PROD_PORT,
@@ -1965,6 +2172,19 @@ async function main() {
     port: NGINX_PORT,
     env: { NODE_ENV: 'development', TRUST_PROXY: 'nginx', GLOBAL_RATE_LIMIT_MAX_REQUESTS: '10' }
   });
+  const cfSrv = startServerInstance({
+    port: 3197,
+    env: { NODE_ENV: 'development', TRUST_CLOUDFLARE_PROXY: 'true', GLOBAL_RATE_LIMIT_MAX_REQUESTS: '10' }
+  });
+  const tsSrv = startServerInstance({
+    port: 3198,
+    env: {
+      NODE_ENV: 'development',
+      TRUST_PROXY: 'true',
+      TURNSTILE_SITE_KEY: '1x00000000000000000000AA',
+      TURNSTILE_SECRET_KEY: 'test_turnstile_secret'
+    }
+  });
 
   try {
     await runClientUtilsTests();
@@ -1972,14 +2192,18 @@ async function main() {
       waitForHealth(devSrv.base),
       waitForHealth(prodSrv.base),
       waitForHealth(rlSrv.base),
-      waitForHealth(nginxSrv.base)
+      waitForHealth(nginxSrv.base),
+      waitForHealth(cfSrv.base),
+      waitForHealth(tsSrv.base)
     ]);
     await runDevSuite(devSrv.base, devSrv.getLogs);
     await runProdSuite(prodSrv.base, devSrv.base);
     await runGlobalRateLimitTest(rlSrv.base);
     await runNginxProxyPrecedenceTest(nginxSrv.base);
+    await runCloudflareProxyPrecedenceTest(cfSrv.base);
+    await runTurnstileConfigTest(tsSrv.base);
   } finally {
-    await Promise.all([devSrv.stop(), prodSrv.stop(), rlSrv.stop(), nginxSrv.stop()]);
+    await Promise.all([devSrv.stop(), prodSrv.stop(), rlSrv.stop(), nginxSrv.stop(), cfSrv.stop(), tsSrv.stop()]);
   }
 
   // Dedicated restart & maintenance persistence suite (1.46/5.25/5.26, 8.13, 8.19, 2.47-retired)
@@ -2010,6 +2234,33 @@ async function main() {
     });
     const rsChRes = await req(rs1.base, 'GET', '/api/auth/bot-challenge', undefined, { 'X-Forwarded-For': '198.51.100.250', 'User-Agent': 'RestartBotUA/1.0' });
     const rsChId = rsChRes.json?.challengeId || '';
+    // 2.32-lock-persist: Lock password endpoint (update-profile username) on rs1 BEFORE restart
+    const rsLockU = await registerApiUser(rs1.base, {
+      displayName: 'Lock Persist',
+      username: `rslck_${runId}`,
+      email: `rslck_${runId}@gmail.com`,
+      password: 'Lock#Password1'
+    });
+    for (let i = 0; i < 5; i++) {
+      await req(rs1.base, 'POST', '/api/auth/update-profile', { username: `rslck_new_${runId}`, password: 'WrongPassword!' }, { Cookie: rsLockU.cookie });
+    }
+    // 5.6-time-reopen users prepared on rs1
+    const rsTrU = await registerApiUser(rs1.base, { displayName: 'TrustRe', username: `rstr_${runId}`, email: `rstr_${runId}@gmail.com`, password: 'Tr1#StrongPassword' }, { 'x-device-id': 'tr_dev_1', 'User-Agent': 'TrustReUA/1.0', 'X-Forwarded-For': '198.51.100.171' });
+    const rsNdU = await registerApiUser(rs1.base, { displayName: 'NewDevRe', username: `rsnd_${runId}`, email: `rsnd_${runId}@gmail.com`, password: 'Nd1#StrongPassword' }, { 'x-device-id': 'orig_dev', 'User-Agent': 'OrigUA/1.0', 'X-Forwarded-For': '198.51.100.172' });
+    const rsNdLogin = await req(rs1.base, 'POST', '/api/auth/login', { identifier: rsNdU.user.username, password: 'Nd1#StrongPassword' }, { 'x-device-id': 'new_dev', 'User-Agent': 'NewUA/1.0', 'X-Forwarded-For': '198.51.100.173' });
+    const rsNdCookie = extractCookie(rsNdLogin.res, 'sc_session');
+    const rsDel730U = await registerVerifiedApiUser(rs1.base, { displayName: 'Del730', username: `del730_${runId}`, email: `del730.${runId}@gmail.com`, password: 'Del730#Password1' });
+    await req(rs1.base, 'POST', '/api/auth/delete-account/request-otp', { userId: rsDel730U.user.id, password: 'Del730#Password1' });
+    for (let i = 0; i < 5; i++) {
+      await req(rs1.base, 'POST', '/api/auth/delete-account', { userId: rsDel730U.user.id, password: 'Del730#Password1', otpCode: '000000' });
+    }
+    const rsExpVerU = await registerApiUser(rs1.base, { displayName: 'ExpVer', username: `expver_${runId}`, email: `expver_${runId}@gmail.com`, password: 'ExpVer#Password1' });
+    const rsGraceU = await registerApiUser(rs1.base, { displayName: 'GraceU', username: `graceu_${runId}`, email: `graceu_${runId}@gmail.com`, password: 'Grace#Password1' });
+    // Two distinct sessions for 2.34 500ms grace test
+    const rsGraceL1 = await req(rs1.base, 'POST', '/api/auth/login', { identifier: rsGraceU.user.username, password: 'Grace#Password1' }, { 'x-device-id': 'gr_in' });
+    const rsGraceL2 = await req(rs1.base, 'POST', '/api/auth/login', { identifier: rsGraceU.user.username, password: 'Grace#Password1' }, { 'x-device-id': 'gr_out' });
+    const rsGraceCookieIn = extractCookie(rsGraceL1.res, 'sc_session');
+    const rsGraceCookieOut = extractCookie(rsGraceL2.res, 'sc_session');
     // Seed 1 idle throttle entry (>30m) + 5005 active throttle entries to verify 8.13 cleanup/pruning on next flush
     await new Promise(r => setTimeout(r, 250));
     await rs1.stop();
@@ -2019,6 +2270,50 @@ async function main() {
     const diskUsers = JSON.parse(fs.readFileSync(usersPath, 'utf8'));
     const noEmailId = `noemail_718_${runId}`;
     diskUsers.push({ id: noEmailId, username: `noem_${runId}`, displayName: 'NoEmail718', email: '', isEmailVerified: false });
+
+    const nowMs = Date.now();
+    // 2.34-grace-500ms: Set passwordChangedAt and adjust session createdAt values
+    const grIdx = diskUsers.findIndex(u => u && u.id === rsGraceU.user.id);
+    if (grIdx >= 0) diskUsers[grIdx].passwordChangedAt = nowMs;
+    const ev418Idx = diskUsers.findIndex(u => u && u.id === rsExpVerU.user.id);
+    if (ev418Idx >= 0) diskUsers[ev418Idx].isEmailVerified = true;
+    // 1.39/6.11-limits: Seed verified users so send-reset-otp reaches checkAndSetOtpRateLimit
+    const rl180Em = `rl180_${runId}@gmail.com`;
+    const rl300Em = `rl300_${runId}@gmail.com`;
+    const rlHourEm = `rlhour_${runId}@gmail.com`;
+    const rlDayEm = `rlday_${runId}@gmail.com`;
+    for (const [tag, em] of [['rl180', rl180Em], ['rl300', rl300Em], ['rlhour', rlHourEm], ['rlday', rlDayEm]]) {
+      diskUsers.push({ id: `u_${tag}_${runId}`, username: `${tag}_${runId}`, displayName: tag, email: em, isEmailVerified: true });
+    }
+    const sessPath = path.join(DATA_DIR, 'sessions.json');
+    const diskSessions = JSON.parse(fs.readFileSync(sessPath, 'utf8'));
+    const grTokIn = decodeURIComponent(rsGraceCookieIn.split('=').slice(1).join('='));
+    const grTokOut = decodeURIComponent(rsGraceCookieOut.split('=').slice(1).join('='));
+    const grHashIn = crypto.createHash('sha256').update(grTokIn).digest('hex');
+    const grHashOut = crypto.createHash('sha256').update(grTokOut).digest('hex');
+    if (diskSessions[grHashIn]) diskSessions[grHashIn].createdAt = nowMs - 300;
+    if (diskSessions[grHashOut]) diskSessions[grHashOut].createdAt = nowMs - 1000;
+    fs.writeFileSync(sessPath, JSON.stringify(diskSessions, null, 2), 'utf8');
+
+    // 5.6-time-reopen:
+    const trIdx = diskUsers.findIndex(u => u && u.id === rsTrU.user.id);
+    const old24 = nowMs - (24 * 60 * 60 * 1000 + 10000);
+    if (trIdx >= 0) {
+      diskUsers[trIdx].passwordChangeEvents = [
+        { at: old24, method: 'DIRECT', fpKey: '198.51.100.171::tr_dev_1::TrustReUA/1.0', isNewDeviceOrIp: false },
+        { at: old24 + 10, method: 'DIRECT', fpKey: '198.51.100.171::tr_dev_1::TrustReUA/1.0', isNewDeviceOrIp: false },
+        { at: old24 + 20, method: 'DIRECT', fpKey: '198.51.100.171::tr_dev_1::TrustReUA/1.0', isNewDeviceOrIp: false }
+      ];
+    }
+    const ndIdx = diskUsers.findIndex(u => u && u.id === rsNdU.user.id);
+    const old48 = nowMs - (48 * 60 * 60 * 1000 + 10000);
+    const ndFp = '198.51.100.173::new_dev::NewUA/1.0';
+    if (ndIdx >= 0) {
+      diskUsers[ndIdx].knownDevices = { ...(diskUsers[ndIdx].knownDevices || {}), [ndFp]: old48 };
+      diskUsers[ndIdx].passwordChangeEvents = [
+        { at: old48, method: 'DIRECT', fpKey: ndFp, isNewDeviceOrIp: true }
+      ];
+    }
     fs.writeFileSync(usersPath, JSON.stringify(diskUsers, null, 2), 'utf8');
 
     const statePath = path.join(DATA_DIR, 'auth_security_state.json');
@@ -2026,7 +2321,6 @@ async function main() {
     const rsChAnswer = diskState.botChallenges?.[rsChId]?.answer;
     const rsHsUsedBefore = diskState.handshakes?.[rsHsToken]?.usedChecks;
     diskState.throttles = diskState.throttles || {};
-    const nowMs = Date.now();
     diskState.throttles['idle_old_entry_813'] = { failures: 2, lockedUntil: nowMs - 60000, lastAttemptAt: nowMs - (35 * 60 * 1000) };
     for (let i = 0; i < 5005; i++) {
       diskState.throttles[`flood_813_${i}`] = { failures: 1, lockedUntil: 0, lastAttemptAt: nowMs - (5005 - i) };
@@ -2044,6 +2338,31 @@ async function main() {
       createdAt: nowMs,
       expiresAt: nowMs + 5 * 60 * 1000
     };
+    // 1.57-caps: Seed 5,005 active dummy entries older than real restart entries so pruning drops dummy entries only
+    diskState.handshakes = diskState.handshakes || {};
+    diskState.botChallenges = diskState.botChallenges || {};
+    for (let i = 0; i < 5005; i++) {
+      const dummyTs = nowMs - 10_000_000 + i;
+      diskState.handshakes[`sc_hs_cap_${i}`] = { token: `sc_hs_cap_${i}`, ip: '198.51.100.1', userAgent: 'CapUA', createdAt: dummyTs, expiresAt: nowMs + 600000, usedChecks: 0, maxChecks: 25 };
+      diskState.botChallenges[`ch_cap_${i}`] = { id: `ch_cap_${i}`, answer: 5, ip: '198.51.100.1', userAgent: 'CapUA', createdAt: dummyTs, expiresAt: nowMs + 600000 };
+      diskState.botTokens[`sc_bt_cap_${i}`] = { token: `sc_bt_cap_${i}`, ip: '198.51.100.1', userAgent: 'CapUA', createdAt: dummyTs, expiresAt: nowMs + 600000 };
+    }
+    // 1.36 / 7.7: Seed expired registration OTP for rs2 (remaining 4 flows are seeded & verified independently in expCases)
+    const expRegEmail = `expreg_${runId}@gmail.com`;
+    diskState.pendingRegistrations = diskState.pendingRegistrations || {};
+    diskState.pendingRegistrations[expRegEmail] = { code: '111222', email: expRegEmail, canonicalEmail: expRegEmail, displayName: 'ExpReg', username: `expreg_${runId}`, passwordHash: 'x', createdAt: nowMs - 900000, expiresAt: nowMs - 1000, attempts: 0, resends: 0 };
+    // 1.40-resends-cap: Seed pending registration with resends: 5
+    const capResendEmail = `capres_${runId}@gmail.com`;
+    diskState.pendingRegistrations[capResendEmail] = { code: '222333', email: capResendEmail, canonicalEmail: capResendEmail, displayName: 'CapRes', username: `capres_${runId}`, passwordHash: 'x', createdAt: nowMs, expiresAt: nowMs + 600000, attempts: 0, resends: 5 };
+    // 7.30-cross-ip-lock: Seed OTP #2 on locked rsDel730U account to verify 6th attempt from rotating IP + Gmail alias stays 429
+    diskState.pendingDeleteOtps = diskState.pendingDeleteOtps || {};
+    diskState.pendingDeleteOtps[`del_uid:${rsDel730U.user.id}`] = { code: '777888', userId: rsDel730U.user.id, email: rsDel730U.user.email, canonicalEmail: `del730${runId}@gmail.com`, createdAt: nowMs, expiresAt: nowMs + 600000, attempts: 0 };
+    // 1.39/6.11-limits: Seed otpRates for 180s cooldown, 300s cooldown, HOURLY_LIMIT (5/1h), DAILY_LIMIT (8/24h)
+    diskState.otpRates = diskState.otpRates || {};
+    diskState.otpRates[`global:${rl180Em}`] = { timestamps: [nowMs - 120000, nowMs - 5000], lastSentAt: nowMs - 5000 };
+    diskState.otpRates[`global:${rl300Em}`] = { timestamps: [nowMs - 180000, nowMs - 120000, nowMs - 5000], lastSentAt: nowMs - 5000 };
+    diskState.otpRates[`global:${rlHourEm}`] = { timestamps: [nowMs - 3000000, nowMs - 2400000, nowMs - 1800000, nowMs - 1200000, nowMs - 600000], lastSentAt: nowMs - 600000 };
+    diskState.otpRates[`global:${rlDayEm}`] = { timestamps: Array.from({ length: 8 }, (_, i) => nowMs - (2 + i) * 3600000), lastSentAt: nowMs - 2 * 3600000 };
     fs.writeFileSync(statePath, JSON.stringify(diskState, null, 2), 'utf8');
 
     // Seed 8.19: 5001 active revoked tokens + 1 expired revoked token, keeping rsUser's active token as revoked #1
@@ -2061,12 +2380,25 @@ async function main() {
     fs.writeFileSync(revPath, JSON.stringify(revObj), 'utf8');
 
     // Start fresh server instance against persisted disk state
+    let exReg = null;
     const rs2 = startServerInstance({
       port: 3196,
       env: { NODE_ENV: 'development', TRUST_PROXY: 'true', LIVE_TEST_BOT_SECRET: TEST_SECRET }
     });
     try {
       await waitForHealth(rs2.base);
+
+      // 1.36 / 7.7: Run register expired check first (persistSecurityState prunes remaining expired pending OTPs synchronously)
+      exReg = await req(rs2.base, 'POST', '/api/auth/register-verify', { email: expRegEmail, otpCode: '111222' });
+
+      // 4.18-reset-old-vs-new: Run BEFORE rsReLogin (which clears retiredEmails for the logged-in user's current email)
+      const rs418Old = await req(rs2.base, 'POST', '/api/auth/send-reset-otp', { email: rsUser.user.email }, { 'X-Forwarded-For': '198.51.100.165' });
+      const rs418New = await req(rs2.base, 'POST', '/api/auth/send-reset-otp', { email: rsExpVerU.user.email }, { 'X-Forwarded-For': '198.51.100.166' });
+      record('4.18-reset-old-vs-new', 4,
+        rs418Old.status === 200 && !rs418Old.json?.devPreviewCode &&
+        (rs418New.status === 200 || rs418New.status === 503) && Boolean(rs418New.json?.devPreviewCode),
+        'رفض send-reset-otp للبريد المتقاعد دون كشف ونجاحه للبريد النشط الموثّق',
+        `old=${rs418Old.status}/${Boolean(rs418Old.json?.devPreviewCode)}, new=${rs418New.status}/${Boolean(rs418New.json?.devPreviewCode)}`);
 
       // 8.19: Token #1 must still be rejected as revoked, and logout triggers pruneExpiredRevokedTokens()
       const rsRevCheck = await req(rs2.base, 'GET', '/api/auth/me', undefined, { Cookie: rsUser.cookie });
@@ -2096,6 +2428,63 @@ async function main() {
         'تخطي إرسال بريد تنبيه الدخول إذا كان البريد ضمن قائمة البريد المتقاعد',
         `reason=${rsReLogin.json?.securityAlertPreview?.skippedReason}`);
 
+      // 2.32-lock-persist: Password endpoint lockout persists across full server restart
+      const rsLockCheck = await req(rs2.base, 'POST', '/api/auth/update-profile', { username: `rslck_new2_${runId}`, password: 'Lock#Password1' }, { Cookie: rsLockU.cookie });
+      record('2.32-lock-persist', 2,
+        rsLockCheck.status === 429 && rsLockCheck.json?.rateLimitExceeded === true,
+        'استمرارية قفل 429 لمسارات كلمة المرور الحساسة بعد إعادة تشغيل الخادم الكاملة',
+        `status=${rsLockCheck.status}, rateLimit=${rsLockCheck.json?.rateLimitExceeded}`);
+
+      // 2.34-grace-500ms: Session created <500ms before passwordChangedAt survives, >500ms rejected
+      const grInRes = await req(rs2.base, 'GET', '/api/auth/me', undefined, { Cookie: rsGraceCookieIn });
+      const grOutRes = await req(rs2.base, 'GET', '/api/auth/me', undefined, { Cookie: rsGraceCookieOut });
+      record('2.34-grace-500ms', 2,
+        grInRes.status === 200 && grOutRes.status === 401,
+        'هامش السماح 500ms بعد passwordChangedAt (قبول جلسة ضمن 300ms ورفض جلسة أقدم بـ 1000ms)',
+        `within300ms=${grInRes.status}, older1000ms=${grOutRes.status}`);
+
+      // 1.40-resends-cap: Max 5 resends per pending registration
+      const capResendRes = await req(rs2.base, 'POST', '/api/auth/register-resend-otp', { email: capResendEmail });
+      record('1.40-resends-cap', 1,
+        capResendRes.status === 429 && capResendRes.json?.rateLimitExceeded === true,
+        'رفض إعادة إرسال رمز التسجيل بعد بلوغ السقف الأقصى (5 مرات)',
+        `status=${capResendRes.status}`);
+
+      // 1.39 / 6.11-limits: Progressive cooldowns (180s / 300s), HOURLY_LIMIT (5/1h), DAILY_LIMIT (8/24h)
+      const r180 = await req(rs2.base, 'POST', '/api/auth/send-reset-otp', { email: rl180Em }, { 'X-Forwarded-For': '198.51.100.161' });
+      const r300 = await req(rs2.base, 'POST', '/api/auth/send-reset-otp', { email: rl300Em }, { 'X-Forwarded-For': '198.51.100.162' });
+      const rHour = await req(rs2.base, 'POST', '/api/auth/send-reset-otp', { email: rlHourEm }, { 'X-Forwarded-For': '198.51.100.163' });
+      const rDay = await req(rs2.base, 'POST', '/api/auth/send-reset-otp', { email: rlDayEm }, { 'X-Forwarded-For': '198.51.100.164' });
+      record('1.39/6.11-limits', 1,
+        r180.status === 429 && r180.json?.reason === 'COOLDOWN' && r180.json?.remainingSeconds > 60 && r180.json?.remainingSeconds <= 180 && Number(r180.res.headers.get('retry-after')) >= 60 &&
+        r300.status === 429 && r300.json?.reason === 'COOLDOWN' && r300.json?.remainingSeconds > 180 && r300.json?.remainingSeconds <= 300 && Number(r300.res.headers.get('retry-after')) >= 180 &&
+        rHour.status === 429 && rHour.json?.reason === 'HOURLY_LIMIT' && Number(rHour.res.headers.get('retry-after')) >= 1 &&
+        rDay.status === 429 && rDay.json?.reason === 'DAILY_LIMIT' && Number(rDay.res.headers.get('retry-after')) >= 1,
+        'التبريد التدريجي لـ OTP (180ث ثم 300ث) وسقف الساعة (5/ساعة) وسقف اليوم (8/24 ساعة) مع ترويسة Retry-After',
+        `180=${r180.json?.reason}/${r180.json?.remainingSeconds}/ra=${r180.res.headers.get('retry-after')}, 300=${r300.json?.reason}/${r300.json?.remainingSeconds}/ra=${r300.res.headers.get('retry-after')}, hr=${rHour.json?.reason}/ra=${rHour.res.headers.get('retry-after')}, day=${rDay.json?.reason}/ra=${rDay.res.headers.get('retry-after')}`);
+
+      // 7.30-cross-ip-lock: After OTP #1 exhausted (5 fails), 6th attempt against OTP #2 from rotating IP & Gmail alias stays 429 otpLocked
+      const del730Res = await req(rs2.base, 'POST', '/api/auth/delete-account', {
+        email: `del730${runId}+alias@googlemail.com`,
+        password: 'Del730#Password1',
+        otpCode: '777888'
+      }, { 'X-Forwarded-For': '203.0.113.199' });
+      record('7.30-cross-ip-lock', 7,
+        del730Res.status === 429 && del730Res.json?.otpLocked === true,
+        'استمرار قفل otpLocked بعد استنفاد OTP #1 حتى عند تجربة OTP #2 من IP بديل ومرادف Gmail',
+        `status=${del730Res.status}, otpLocked=${del730Res.json?.otpLocked}`);
+
+      // 5.6-time-reopen: Verify trusted 24h reopen, new-device 48h reopen, and auto-promotion to trusted after 48h
+      const trRes = await req(rs2.base, 'POST', '/api/auth/change-password', { oldPassword: 'Tr1#StrongPassword', newPassword: 'Tr2#StrongPassword' }, { Cookie: rsTrU.cookie, 'x-device-id': 'tr_dev_1', 'User-Agent': 'TrustReUA/1.0', 'X-Forwarded-For': '198.51.100.171' });
+      const ndRes1 = await req(rs2.base, 'POST', '/api/auth/change-password', { oldPassword: 'Nd1#StrongPassword', newPassword: 'Nd2#StrongPassword' }, { Cookie: rsNdCookie, 'x-device-id': 'new_dev', 'User-Agent': 'NewUA/1.0', 'X-Forwarded-For': '198.51.100.173' });
+      const ndCookie2 = extractCookie(ndRes1.res, 'sc_session') || rsNdCookie;
+      // Because knownDevices[ndFp] is >=48h old, new_dev is AUTO-PROMOTED to trusted (3/24h instead of 1/48h)!
+      const ndRes2 = await req(rs2.base, 'POST', '/api/auth/change-password', { oldPassword: 'Nd2#StrongPassword', newPassword: 'Nd3#StrongPassword' }, { Cookie: ndCookie2, 'x-device-id': 'new_dev', 'User-Agent': 'NewUA/1.0', 'X-Forwarded-For': '198.51.100.173' });
+      record('5.6-time-reopen', 5,
+        trRes.status === 200 && ndRes1.status === 200 && ndRes2.status === 200,
+        'إعادة فتح نافذة تغيير كلمة المرور بعد 24س (موثوق) و48س (جهاز جديد) وترقية الجهاز الجديد تلقائياً إلى موثوق',
+        `trusted24h=${trRes.status}, newDev48h=${ndRes1.status}, autoPromoted2nd=${ndRes2.status}`);
+
       // 1.46 / 5.25 / 5.26: Pending reset OTP survives full restart and succeeds once!
       const rsResetDone = await req(rs2.base, 'POST', '/api/auth/reset-password-with-otp', {
         email: rsUser.user.email,
@@ -2111,15 +2500,22 @@ async function main() {
         'استمرارية بيانات OTP والأقفال عبر إعادة تشغيل الخادم فعلياً (استرداد من القرص المحلي)',
         `otpLen=${rsResetOtp.length}, reset=${rsResetDone.status}, loginNew=${rsLoginNew.status}`);
 
-      // 8.13: Idle entry (>30m) cleaned & authThrottleStore pruned below 5000 on persistSecurityState
+      // 8.13 & 1.57-caps: Idle entry (>30m) cleaned & authThrottleStore + handshake/botChallenge/botToken stores pruned below 5000
       await new Promise(r => setTimeout(r, 200));
       const stateAfter = JSON.parse(fs.readFileSync(statePath, 'utf8'));
       const throttlesAfter = stateAfter.throttles || {};
       const throttleCount = Object.keys(throttlesAfter).length;
+      const hsCount = Object.keys(stateAfter.handshakes || {}).length;
+      const chCount = Object.keys(stateAfter.botChallenges || {}).length;
+      const btCount = Object.keys(stateAfter.botTokens || {}).length;
       record('8.13', 8,
         !('idle_old_entry_813' in throttlesAfter) && throttleCount <= 4501,
         'التنظيف التلقائي لسجلات التقييد الخاملة (>30 دقيقة) وتقليم الذاكرة عند تجاوز 5,000 سجل',
         `idleRemoved=${!('idle_old_entry_813' in throttlesAfter)}, throttleCount=${throttleCount}`);
+      record('1.57-caps', 1,
+        hsCount <= 4501 && chCount <= 4501 && btCount <= 4501,
+        'تقليم مخازن handshakes وbotChallenges وbotTokens تلقائياً عند تجاوز 5,000 سجل',
+        `hs=${hsCount}, ch=${chCount}, bt=${btCount}`);
 
       // 6.5 / 6.12: Handshake quota, botChallenge, and botToken survive full server restart and remain single-use
       const rsHsAfter = await req(rs2.base, 'GET', `/api/auth/check-availability?username=rscheck2_${runId}`, undefined, {
@@ -2168,6 +2564,100 @@ async function main() {
         `pre=${pre718.status}/hasEmail=${pre718.json?.hasEmail}, reqOtp=${reqOtp718.status}/${reqOtp718.json?.emailMissing}`);
     } finally {
       await rs2.stop();
+    }
+
+    // 5.5-cycle-p4-p1: Dedicated quick restart test proving P1 exits last-3 history after P1->P2->P3->P4->P5 and becomes reusable again
+    const cy1 = startServerInstance({ port: 3195, env: { NODE_ENV: 'development', TRUST_PROXY: 'true', LIVE_TEST_BOT_SECRET: TEST_SECRET } });
+    await waitForHealth(cy1.base);
+    const cyU = await registerApiUser(cy1.base, { displayName: 'Cycle4', username: `cy4_${runId}`, email: `cy4_${runId}@gmail.com`, password: 'CycP1#StrongPass' });
+    const cy1Chg = await req(cy1.base, 'POST', '/api/auth/change-password', { oldPassword: 'CycP1#StrongPass', newPassword: 'CycP2#StrongPass' }, { Cookie: cyU.cookie });
+    const cyC2 = extractCookie(cy1Chg.res, 'sc_session') || cyU.cookie;
+    const cy2Chg = await req(cy1.base, 'POST', '/api/auth/change-password', { oldPassword: 'CycP2#StrongPass', newPassword: 'CycP3#StrongPass' }, { Cookie: cyC2 });
+    const cyC3 = extractCookie(cy2Chg.res, 'sc_session') || cyC2;
+    const cy3Chg = await req(cy1.base, 'POST', '/api/auth/change-password', { oldPassword: 'CycP3#StrongPass', newPassword: 'CycP4#StrongPass' }, { Cookie: cyC3 });
+    const cyC4 = extractCookie(cy3Chg.res, 'sc_session') || cyC3;
+    await sleep(200);
+    await cy1.stop();
+
+    const cyUsers = JSON.parse(fs.readFileSync(usersPath, 'utf8'));
+    const cyIdx = cyUsers.findIndex(u => u && u.id === cyU.user.id);
+    if (cyIdx >= 0) cyUsers[cyIdx].passwordChangeEvents = [];
+    fs.writeFileSync(usersPath, JSON.stringify(cyUsers, null, 2), 'utf8');
+
+    const cy2 = startServerInstance({ port: 3196, env: { NODE_ENV: 'development', TRUST_PROXY: 'true', LIVE_TEST_BOT_SECRET: TEST_SECRET } });
+    try {
+      await waitForHealth(cy2.base);
+      const p1StillBlocked = await req(cy2.base, 'POST', '/api/auth/change-password', { oldPassword: 'CycP4#StrongPass', newPassword: 'CycP1#StrongPass' }, { Cookie: cyC4 });
+      const cy4Chg = await req(cy2.base, 'POST', '/api/auth/change-password', { oldPassword: 'CycP4#StrongPass', newPassword: 'CycP5#StrongPass' }, { Cookie: cyC4 });
+      const cyC5 = extractCookie(cy4Chg.res, 'sc_session') || cyC4;
+      const p2BlockedAfterP5 = await req(cy2.base, 'POST', '/api/auth/change-password', { oldPassword: 'CycP5#StrongPass', newPassword: 'CycP2#StrongPass' }, { Cookie: cyC5 });
+      const p1AllowedAfterP5 = await req(cy2.base, 'POST', '/api/auth/change-password', { oldPassword: 'CycP5#StrongPass', newPassword: 'CycP1#StrongPass' }, { Cookie: cyC5 });
+      record('5.5-cycle-p4-p1', 5,
+        p1StillBlocked.status === 400 && p1StillBlocked.json?.passwordReused === true &&
+        cy4Chg.status === 200 && p2BlockedAfterP5.status === 400 && p2BlockedAfterP5.json?.passwordReused === true &&
+        p1AllowedAfterP5.status === 200,
+        'خروج P1 من تاريخ آخر 3 كلمات سر بعد دورة كاملة (P1→P2→P3→P4→P5) وإتاحة إعادة استخدامها مع بقاء P2 محجوبة',
+        `p1AtP4=${p1StillBlocked.status}, p4to5=${cy4Chg.status}, p2AtP5=${p2BlockedAfterP5.status}, p1AtP5=${p1AllowedAfterP5.status}`);
+    } finally {
+      await cy2.stop();
+    }
+
+    // 1.36 / 7.7-otp-expired: Verify each remaining flow independently (since expiry triggers synchronous persistSecurityState pruning)
+    const expFlowResults = { reg: exReg };
+    const expCases = [
+      ['ver', 'pendingVerifyOtps', rsExpVerU.user.id, { code: '333444', userId: rsExpVerU.user.id, email: rsExpVerU.user.email, canonicalEmail: rsExpVerU.user.email, createdAt: Date.now() - 900000, expiresAt: Date.now() - 1000, attempts: 0 }, '/api/auth/email/confirm-verify-otp', { otpCode: '333444' }, { Cookie: rsExpVerU.cookie }],
+      ['chg', 'pendingEmailChanges', rsExpVerU.user.id, { code: '444555', userId: rsExpVerU.user.id, email: rsExpVerU.user.email, pendingNewEmail: `expchg_new_${runId}@gmail.com`, canonicalEmail: `expchg_new_${runId}@gmail.com`, createdAt: Date.now() - 900000, expiresAt: Date.now() - 1000, attempts: 0 }, '/api/auth/change-email/confirm', { newEmail: `expchg_new_${runId}@gmail.com`, otpCode: '444555' }, { Cookie: rsExpVerU.cookie }],
+      ['rst', 'pendingResetOtps', rsExpVerU.user.email, { code: '555666', userId: rsExpVerU.user.id, email: rsExpVerU.user.email, canonicalEmail: rsExpVerU.user.email, createdAt: Date.now() - 900000, expiresAt: Date.now() - 1000, attempts: 0 }, '/api/auth/reset-password-with-otp', { email: rsExpVerU.user.email, otpCode: '555666', newPassword: 'ExpNew#Password1' }, {}],
+      ['del', 'pendingDeleteOtps', `del_uid:${rsExpVerU.user.id}`, { code: '666777', userId: rsExpVerU.user.id, email: rsExpVerU.user.email, canonicalEmail: rsExpVerU.user.email, createdAt: Date.now() - 900000, expiresAt: Date.now() - 1000, attempts: 0 }, '/api/auth/delete-account', { userId: rsExpVerU.user.id, password: 'ExpVer#Password1', otpCode: '666777' }, {}]
+    ];
+    for (let i = 0; i < expCases.length; i++) {
+      const [label, mapName, key, recVal, ep, body, hdrs] = expCases[i];
+      const st = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      st[mapName] = st[mapName] || {};
+      st[mapName][key] = recVal;
+      fs.writeFileSync(statePath, JSON.stringify(st, null, 2), 'utf8');
+      const es = startServerInstance({ port: 3201 + i, env: { NODE_ENV: 'development', TRUST_PROXY: 'true', LIVE_TEST_BOT_SECRET: TEST_SECRET } });
+      try {
+        await waitForHealth(es.base);
+        expFlowResults[label] = await req(es.base, 'POST', ep, body, hdrs);
+      } finally {
+        await es.stop();
+      }
+    }
+    const allExpOk = Object.values(expFlowResults).every(r => r.status === 400 && r.json?.otpExpired === true);
+    record('1.36/7.7-otp-expired', 1, allExpOk,
+      'رفض رمز OTP منتهي الصلاحية (otpExpired: true) في جميع المسارات الخمسة',
+      Object.entries(expFlowResults).map(([k, r]) => `${k}=${r.status}/${r.json?.otpExpired}${r.json?.otpExpired ? '' : `(${JSON.stringify(r.json)})`}`).join(', '));
+
+    // 6.8-bot-expired: Isolated server instance so persistSecurityState does NOT pre-prune the challenge before verify-bot-challenge checks (now > ch.expiresAt)
+    const expChIdIso = `ch_exp_iso_${runId}`;
+    const stExpBot = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    stExpBot.botChallenges = stExpBot.botChallenges || {};
+    stExpBot.botChallenges[expChIdIso] = {
+      id: expChIdIso,
+      answer: 42,
+      ip: '198.51.100.252',
+      userAgent: 'ExpBotUA/1.0',
+      createdAt: Date.now() - 1000,
+      expiresAt: Date.now() + 1800
+    };
+    fs.writeFileSync(statePath, JSON.stringify(stExpBot, null, 2), 'utf8');
+    const esBot = startServerInstance({ port: 3205, env: { NODE_ENV: 'development', TRUST_PROXY: 'true', LIVE_TEST_BOT_SECRET: TEST_SECRET } });
+    try {
+      await waitForHealth(esBot.base);
+      await sleep(2000);
+      const expChRes = await req(esBot.base, 'POST', '/api/auth/verify-bot-challenge', {
+        challengeId: expChIdIso,
+        answer: '42',
+        elapsedMs: 900,
+        telemetry: { elapsedMs: 900, keystrokes: 2 }
+      }, { 'X-Forwarded-For': '198.51.100.252', 'User-Agent': 'ExpBotUA/1.0' });
+      record('6.8-bot-expired', 6,
+        expChRes.status === 403 && expChRes.json?.isBot === true,
+        'رفض تحدي التحقق البشري داخل verify-bot-challenge بعد انتهاء صلاحيته فعلياً (now > expiresAt)',
+        `status=${expChRes.status}, isBot=${expChRes.json?.isBot}`);
+    } finally {
+      await esBot.stop();
     }
   } finally {
     restoreDataDir(snap);

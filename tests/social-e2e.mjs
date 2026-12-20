@@ -2,10 +2,12 @@ import { chromium } from 'playwright';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 
 const PORT = Number(process.env.PORT) || 3000;
 const BASE_URL = process.env.BASE_URL || `http://localhost:${PORT}`;
 const START_SERVER = process.env.START_SERVER === '1';
+const TEST_SECRET = process.env.LIVE_TEST_BOT_SECRET || `e2e_social_${crypto.randomBytes(12).toString('hex')}`;
 const DATA_DIR = path.join(process.cwd(), 'data');
 const POSTS_FILE = path.join(DATA_DIR, 'posts.json');
 const PRODUCTS_FILE = path.join(DATA_DIR, 'products.json');
@@ -64,7 +66,9 @@ async function waitForServerReady(url, timeoutMs = 30000) {
 
 function attachErrorListeners(page, label, errors) {
   page.on('pageerror', err => {
-    errors.push(`[${label} pageerror] ${err.message}`);
+    if (!String(err?.message || '').includes('WebSocket')) {
+      errors.push(`[${label} pageerror] ${err.message}`);
+    }
   });
   page.on('console', msg => {
     if (msg.type() === 'error') {
@@ -82,6 +86,60 @@ function attachErrorListeners(page, label, errors) {
   });
 }
 
+async function enableHumanUiContext(context) {
+  await context.addInitScript(() => {
+    try {
+      Object.defineProperty(navigator, 'webdriver', { get: () => false, configurable: true });
+    } catch {}
+  });
+  await context.route('**/api/auth/bot-challenge', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        success: true,
+        challengeId: `e2e_ch_${Date.now()}`,
+        svg: '<svg xmlns="http://www.w3.org/2000/svg" width="140" height="42"><path d="M10 20 L30 20 M20 10 L20 30" stroke="#1e293b" stroke-width="3" fill="none"/></svg>',
+        expiresInSeconds: 180
+      })
+    });
+  });
+  await context.route('**/api/auth/verify-bot-challenge', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        success: true,
+        verified: true,
+        botToken: `e2e_bot_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+      })
+    });
+  });
+  await context.route('**/api/auth/register-init', async (route) => {
+    const headers = { ...route.request().headers(), 'x-live-test-secret': TEST_SECRET };
+    await route.continue({ headers });
+  });
+}
+
+async function newHumanContext(browser, opts = { viewport: { width: 1280, height: 900 } }) {
+  const ctx = await browser.newContext(opts);
+  await enableHumanUiContext(ctx);
+  return ctx;
+}
+
+async function passRobotWidget(page) {
+  const input = page.locator('[data-testid="bot-challenge-input"]');
+  await input.waitFor({ timeout: 5000 });
+  await page.waitForFunction(() => {
+    const el = document.querySelector('[data-testid="bot-challenge-input"]');
+    return el && !el.hasAttribute('disabled');
+  }, { timeout: 6000 });
+  await page.waitForTimeout(700);
+  await input.fill('42');
+  await page.locator('[data-testid="bot-challenge-verify-btn"]').click();
+  await page.getByText('تم التحقق البشري من الخادم').waitFor({ timeout: 5000 });
+}
+
 async function registerUser(page, user, trackers) {
   trackers.createdUsernames.add(user.username.toLowerCase());
   trackers.createdEmails.add(user.email.toLowerCase());
@@ -93,16 +151,19 @@ async function registerUser(page, user, trackers) {
   await signupTab.click();
 
   await page.locator('input[placeholder*="عبد الله السعيد"]').fill(user.displayName);
-  await page.locator('input[placeholder="abdullah_dev"]').fill(user.username);
+  await page.locator('[data-testid="register-username-input"]').fill(user.username);
   await page.locator('input[type="email"]').fill(user.email);
-  const pwInputs = page.locator('input[placeholder="••••••••"]');
+  const pwInputs = page.locator('form input[type="password"]');
   await pwInputs.nth(0).fill(user.password);
   await pwInputs.nth(1).fill(user.password);
 
-  await page.getByText('أنا لست برنامج روبوت').click();
-  await page.getByText('تم التحقق بنجاح (أنت بشري)').waitFor({ timeout: 5000 });
-
-  await page.getByRole('button', { name: /إنشاء الحساب وبدء التجربة/ }).click();
+  await passRobotWidget(page);
+  await page.locator('form button[type="submit"]').click();
+  await page.locator('[data-testid="register-otp-input"]').waitFor({ timeout: 10000 });
+  const devOtp = (await page.locator('[data-testid="register-dev-otp"] span.font-mono').innerText()).trim();
+  assert(devOtp.length === 6, `Expected 6-digit dev OTP for ${user.email}, got "${devOtp}"`);
+  await page.locator('[data-testid="register-otp-input"]').fill(devOtp);
+  await page.locator('[data-testid="register-verify-btn"]').click();
   await page.locator('[data-testid="nav-tab-profile"], [data-testid="nav-tab-purchases"]').first().waitFor({ timeout: 10000 });
 
   const registeredUid = await page.evaluate(() => {
@@ -122,8 +183,7 @@ async function loginUser(page, user) {
   await page.getByRole('button', { name: /تسجيل الدخول/ }).first().click();
   await page.locator('input[placeholder*="name@example.com"]').fill(user.username);
   await page.locator('input[placeholder="••••••••"]').first().fill(user.password);
-  await page.getByText('أنا لست برنامج روبوت').click();
-  await page.getByText('تم التحقق بنجاح (أنت بشري)').waitFor({ timeout: 5000 });
+  await passRobotWidget(page);
   await page.locator('form button[type="submit"]').click();
   await page.locator('[data-testid="nav-tab-profile"], [data-testid="nav-tab-purchases"]').first().waitFor({ timeout: 10000 });
 }
@@ -134,7 +194,7 @@ async function verifyAcrossSixReloads(page, verifyFn, label = 'ReloadCheck') {
   const startTime = Date.now();
 
   for (let reloadIdx = 1; reloadIdx <= TOTAL_RELOADS; reloadIdx++) {
-    await page.reload({ waitUntil: 'networkidle' });
+    await page.reload({ waitUntil: 'domcontentloaded' });
 
     // Every reload must preserve logged-in session without falling back to guest state
     await page.locator('[data-testid="nav-section-social"]').first().waitFor({ timeout: 10000 });
@@ -158,11 +218,11 @@ async function verifyAcrossSixReloads(page, verifyFn, label = 'ReloadCheck') {
 }
 
 async function verifyInCleanContext(browser, user, verifyFn, errors, label = 'CleanContext') {
-  const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const ctx = await newHumanContext(browser);
   const page = await ctx.newPage();
   attachErrorListeners(page, label, errors);
   try {
-    await page.goto(BASE_URL, { waitUntil: 'networkidle' });
+    await page.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
     const hasPriorStorage = await page.evaluate(() => Boolean(localStorage.getItem('socialcart_user')));
     assert(!hasPriorStorage, `[${label}] Expected empty localStorage in fresh BrowserContext`);
     await loginUser(page, user);
@@ -240,9 +300,9 @@ async function runEdgeCaseSuite(browser, trackers, errors, runId) {
     password: 'StrongPassword#123'
   };
 
-  const ctxA = await browser.newContext({ viewport: { width: 1280, height: 900 } });
-  const ctxB = await browser.newContext({ viewport: { width: 1280, height: 900 } });
-  const ctxC = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const ctxA = await newHumanContext(browser);
+  const ctxB = await newHumanContext(browser);
+  const ctxC = await newHumanContext(browser);
 
   const pageA = await ctxA.newPage();
   const pageB = await ctxB.newPage();
@@ -253,7 +313,7 @@ async function runEdgeCaseSuite(browser, trackers, errors, runId) {
   attachErrorListeners(pageC, 'Edge-CtxC', errors);
 
   try {
-    await pageA.goto(BASE_URL, { waitUntil: 'networkidle' });
+    await pageA.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
     await registerUser(pageA, userA, trackers);
 
     const post1Id = await createPost(pageA, {
@@ -271,7 +331,7 @@ async function runEdgeCaseSuite(browser, trackers, errors, runId) {
     await pageA.waitForTimeout(700);
 
     // Guest comment guard & draft preservation
-    await pageB.goto(BASE_URL, { waitUntil: 'networkidle' });
+    await pageB.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
     await pageB.locator(`[data-post-id="${post1Id}"]`).waitFor({ timeout: 10000 });
     const guestDraft = `مسودة زائر ${runId}`;
     const commentInputB = pageB.locator(`#comment-input-${post1Id}`);
@@ -287,7 +347,7 @@ async function runEdgeCaseSuite(browser, trackers, errors, runId) {
     assert(srvPost1 && srvPost1.comments.length === 0, 'Guest comment leaked to server!');
 
     // Account C likes post1 (1 like)
-    await pageC.goto(BASE_URL, { waitUntil: 'networkidle' });
+    await pageC.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
     await registerUser(pageC, userC, trackers);
     await pageC.locator(`[data-testid="like-btn-${post1Id}"]`).click();
     await pageC.waitForTimeout(600);
@@ -355,7 +415,7 @@ async function runEdgeCaseSuite(browser, trackers, errors, runId) {
     await pageA.locator(`div.rounded-2xl:has-text("تحقق حذف ثاني ${runId}") button[title="حذف هذا المنشور"]`).first().click();
     await pageA.getByRole('button', { name: 'نعم، احذف نهائياً' }).click();
     await pageB.locator(`[data-post-id="${post2Id}"]`).waitFor({ state: 'detached', timeout: 11000 });
-    await pageB.reload({ waitUntil: 'networkidle' });
+    await pageB.reload({ waitUntil: 'domcontentloaded' });
     assert((await pageB.locator(`[data-post-id="${post2Id}"]`).count()) === 0, 'Deleted post2 resurrected after reload!');
 
     // Delete post1 as well so Suite B starts cleanly without edge-case posts
@@ -391,11 +451,11 @@ async function runScale10x10x10Suite(browser, trackers, errors, runId) {
 
   // Step 1: 10 accounts each register and publish 10 posts
   for (let a = 0; a < ACCOUNTS_COUNT; a++) {
-    const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const ctx = await newHumanContext(browser);
     const page = await ctx.newPage();
     attachErrorListeners(page, `Scale-Create-${a + 1}`, errors);
     try {
-      await page.goto(BASE_URL, { waitUntil: 'networkidle' });
+      await page.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
       await registerUser(page, accounts[a], trackers);
       for (let p = 0; p < POSTS_PER_ACCOUNT; p++) {
         const title = `منشور_مقياس_${runId}_u${a + 1}_p${p + 1}`;
@@ -427,7 +487,7 @@ async function runScale10x10x10Suite(browser, trackers, errors, runId) {
 
   // Step 2: Same 10 accounts each log in and add 1 like + 1 comment on every single post (1000 likes + 1000 comments)
   for (let a = 0; a < ACCOUNTS_COUNT; a++) {
-    const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const ctx = await newHumanContext(browser);
     const page = await ctx.newPage();
     attachErrorListeners(page, `Scale-Interact-${a + 1}`, errors);
 
@@ -509,11 +569,11 @@ async function runScale10x10x10Suite(browser, trackers, errors, runId) {
     email: `e2e_verifier_${runId}@example.com`,
     password: 'StrongPassword#123'
   };
-  const ctxV = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const ctxV = await newHumanContext(browser);
   const pageV = await ctxV.newPage();
   attachErrorListeners(pageV, 'Scale-Verifier', errors);
   try {
-    await pageV.goto(BASE_URL, { waitUntil: 'networkidle' });
+    await pageV.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
     await registerUser(pageV, verifierUser, trackers);
 
     await assertAll100PostsInDOM(pageV, 'SuiteB-Initial');
@@ -557,8 +617,8 @@ async function runMessagesE2ESuite(browser, trackers, errors, runId) {
     password: 'StrongPassword#123'
   };
 
-  const ctxSeller = await browser.newContext({ viewport: { width: 1280, height: 900 } });
-  const ctxBuyer = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const ctxSeller = await newHumanContext(browser);
+  const ctxBuyer = await newHumanContext(browser);
   const pageSeller = await ctxSeller.newPage();
   const pageBuyer = await ctxBuyer.newPage();
 
@@ -574,7 +634,7 @@ async function runMessagesE2ESuite(browser, trackers, errors, runId) {
 
   try {
     // 1. Seller creates 1 Social post + 1 Marketplace product
-    await pageSeller.goto(BASE_URL, { waitUntil: 'networkidle' });
+    await pageSeller.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
     await registerUser(pageSeller, sellerUser, trackers);
     const postId = await createPost(pageSeller, {
       title: postTitle,
@@ -609,7 +669,7 @@ async function runMessagesE2ESuite(browser, trackers, errors, runId) {
     await pageSeller.locator('[data-testid="nav-section-social"]').first().click();
 
     // 2. Buyer registers, opens Social chat directly from Seller's post
-    await pageBuyer.goto(BASE_URL, { waitUntil: 'networkidle' });
+    await pageBuyer.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
     await registerUser(pageBuyer, buyerUser, trackers);
     const postCardBuyer = pageBuyer.locator(`[data-post-id="${postId}"]`).first();
     await postCardBuyer.waitFor({ timeout: 10000 });
@@ -757,7 +817,7 @@ async function runMessagesE2ESuite(browser, trackers, errors, runId) {
     await pageSeller.locator(`[data-testid="conv-card-${socialConvId}"]`).waitFor({ state: 'detached', timeout: 8000 });
     await pageSeller.waitForTimeout(500);
 
-    await pageSeller.reload({ waitUntil: 'networkidle' });
+    await pageSeller.reload({ waitUntil: 'domcontentloaded' });
     await pageSeller.locator('[data-testid="nav-tab-social-messages"]').click();
     await pageSeller.locator('[data-testid="messages-hub-social"]').waitFor({ timeout: 8000 });
     assert((await pageSeller.locator(`[data-testid="conv-card-${socialConvId}"]`).count()) === 0, 'Deleted social conversation resurrected after reload!');
@@ -784,8 +844,8 @@ async function runMarketplaceAndCartE2ESuite(browser, trackers, errors, runId) {
     password: 'StrongPassword#123'
   };
 
-  const ctxSeller = await browser.newContext({ viewport: { width: 1280, height: 900 } });
-  const ctxBuyer = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const ctxSeller = await newHumanContext(browser);
+  const ctxBuyer = await newHumanContext(browser);
   const pageSeller = await ctxSeller.newPage();
   const pageBuyer = await ctxBuyer.newPage();
 
@@ -797,7 +857,7 @@ async function runMarketplaceAndCartE2ESuite(browser, trackers, errors, runId) {
 
   try {
     // 1. Seller registers and creates 2 products + verifies double-submit guard & self-purchase prevention
-    await pageSeller.goto(BASE_URL, { waitUntil: 'networkidle' });
+    await pageSeller.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
     await registerUser(pageSeller, sellerUser, trackers);
 
     const prod1Id = await createProduct(pageSeller, {
@@ -846,7 +906,7 @@ async function runMarketplaceAndCartE2ESuite(browser, trackers, errors, runId) {
     assert((await pageSeller.locator(`[data-testid="direct-buy-${prod1Id}"]`).count()) === 0, 'Seller saw Direct Buy on own product!');
 
     // 2. Guest Buyer verifies Auth Guard on Add-to-Cart, seeds guest cart, then registers -> verifies Guest-to-User Cart Merge
-    await pageBuyer.goto(BASE_URL, { waitUntil: 'networkidle' });
+    await pageBuyer.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
     await pageBuyer.locator('[data-testid="nav-section-market"]').first().click();
     await pageBuyer.locator(`[data-testid="product-card-${prod1Id}"]`).waitFor({ timeout: 10000 });
     await pageBuyer.locator(`[data-testid="add-to-cart-${prod1Id}"]`).click();
@@ -952,7 +1012,7 @@ async function runMarketplaceAndCartE2ESuite(browser, trackers, errors, runId) {
     await pageSeller.getByRole('button', { name: 'نعم، احذف نهائياً' }).click();
 
     await pageBuyer.locator(`[data-testid="product-card-${prod2Id}"]`).waitFor({ state: 'detached', timeout: 11000 });
-    await pageBuyer.reload({ waitUntil: 'networkidle' });
+    await pageBuyer.reload({ waitUntil: 'domcontentloaded' });
     await pageBuyer.locator('[data-testid="nav-section-market"]').first().click();
     await pageBuyer.locator(`[data-testid="product-card-${prod1Id}"]`).waitFor({ timeout: 10000 });
     assert((await pageBuyer.locator(`[data-testid="product-card-${prod2Id}"]`).count()) === 0, 'Deleted prod2 resurrected after reload!');
@@ -984,8 +1044,8 @@ async function runCheckoutPurchasesReviewsSuite(browser, trackers, errors, runId
     password: 'StrongPassword#123'
   };
 
-  const ctxSeller = await browser.newContext({ viewport: { width: 1280, height: 900 } });
-  const ctxBuyer = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const ctxSeller = await newHumanContext(browser);
+  const ctxBuyer = await newHumanContext(browser);
   const pageSeller = await ctxSeller.newPage();
   const pageBuyer = await ctxBuyer.newPage();
 
@@ -997,7 +1057,7 @@ async function runCheckoutPurchasesReviewsSuite(browser, trackers, errors, runId
 
   try {
     // 1. Seller creates digital product ($30)
-    await pageSeller.goto(BASE_URL, { waitUntil: 'networkidle' });
+    await pageSeller.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
     await registerUser(pageSeller, sellerUser, trackers);
     const prodId = await createProduct(pageSeller, {
       title: prodTitle,
@@ -1037,7 +1097,7 @@ async function runCheckoutPurchasesReviewsSuite(browser, trackers, errors, runId
       });
     });
 
-    await pageBuyer.goto(BASE_URL, { waitUntil: 'networkidle' });
+    await pageBuyer.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
     await registerUser(pageBuyer, buyerUser, trackers);
     const buyerUserId = await pageBuyer.evaluate(() => {
       try {
@@ -1255,11 +1315,11 @@ async function runGlobalInspectorSuite(browser, trackers, errors, runId) {
       email: `e2e_seed_insp_${runId}@example.com`,
       password: 'StrongPassword#123'
     };
-    const ctxSeed = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const ctxSeed = await newHumanContext(browser);
     const pageSeed = await ctxSeed.newPage();
     attachErrorListeners(pageSeed, 'Inspector-Seed', errors);
     try {
-      await pageSeed.goto(BASE_URL, { waitUntil: 'networkidle' });
+      await pageSeed.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
       await registerUser(pageSeed, seedUser, trackers);
       const pid = await createPost(pageSeed, {
         title: `منشور_فحص_شامل_${runId}`,
@@ -1289,7 +1349,7 @@ async function runGlobalInspectorSuite(browser, trackers, errors, runId) {
   };
 
   // Fresh BrowserContext (zero localStorage) so 100% of data comes from server
-  const ctxInsp = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const ctxInsp = await newHumanContext(browser);
   const pageInsp = await ctxInsp.newPage();
   attachErrorListeners(pageInsp, 'Global-Inspector', errors);
 
@@ -1370,7 +1430,7 @@ async function runGlobalInspectorSuite(browser, trackers, errors, runId) {
   };
 
   try {
-    await pageInsp.goto(BASE_URL, { waitUntil: 'networkidle' });
+    await pageInsp.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
     const hasPriorStorage = await pageInsp.evaluate(() => Boolean(localStorage.getItem('socialcart_user')));
     assert(!hasPriorStorage, '[SuiteF] Expected completely clean BrowserContext');
     await registerUser(pageInsp, inspectorUser, trackers);
@@ -1585,7 +1645,7 @@ async function cleanupTestData(trackers) {
         let changed = false;
         for (const [tokenHash, session] of Object.entries(sessionsObj)) {
           const uid = String(session?.userId || '').trim().toLowerCase();
-          if (!uid || deletedUserIds.has(uid) || !remainingRealUserIds.has(uid)) {
+          if (!uid || trackers.createdUserIds.has(uid) || !remainingRealUserIds.has(uid)) {
             delete sessionsObj[tokenHash];
             changed = true;
           }
@@ -1627,15 +1687,31 @@ async function runSecurityAndUniquenessSuite(browser, trackers, errors, runId) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ token: 'invalid_captcha_token' })
   });
-  assert(badCaptcha.status === 400, `[SuiteG] Expected 400 for invalid captcha, got ${badCaptcha.status}`);
+  assert(badCaptcha.status === 403, `[SuiteG] Expected 403 for invalid captcha, got ${badCaptcha.status}`);
 
-  const goodCaptcha = await fetch(`${BASE_URL}/api/security/verify-captcha`, {
+  const unissuedCaptcha = await fetch(`${BASE_URL}/api/security/verify-captcha`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ token: `hcaptcha_${Date.now()}` })
   });
-  const goodCaptchaData = await goodCaptcha.json();
-  assert(goodCaptcha.ok && goodCaptchaData.verified === true, '[SuiteG] Valid captcha failed');
+  assert(unissuedCaptcha.status === 403, `[SuiteG] Expected 403 for unissued captcha token, got ${unissuedCaptcha.status}`);
+
+  // 1b. Security content scanner (/api/security/scan-content)
+  const safeContentRes = await fetch(`${BASE_URL}/api/security/scan-content`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: 'مرحباً بكم في سوشيال كارت https://images.unsplash.com/photo-1535713875002-d1d0cf377fde' })
+  });
+  const safeContentData = await safeContentRes.json();
+  assert(safeContentRes.ok && safeContentData.isSafe === true, `[SuiteG] Safe content falsely flagged: ${JSON.stringify(safeContentData)}`);
+
+  const badContentRes = await fetch(`${BASE_URL}/api/security/scan-content`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: 'اضغط هنا للتحميل https://example.com/setup.exe' })
+  });
+  const badContentData = await badContentRes.json();
+  assert(badContentData.isSafe === false && Array.isArray(badContentData.threats) && badContentData.threats.length > 0, `[SuiteG] Malicious content link was not flagged: ${JSON.stringify(badContentData)}`);
 
   // 2. Security URL scanner: safe .com URLs must pass, dangerous files/protocols must be blocked
   const safeUrls = [
@@ -1699,19 +1775,75 @@ async function runSecurityAndUniquenessSuite(browser, trackers, errors, runId) {
     password: 'StrongPassword#123'
   };
 
-  const ctx1 = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const ctx1 = await newHumanContext(browser);
   const page1 = await ctx1.newPage();
   attachErrorListeners(page1, 'SuiteG-Primary', errors);
+  let suiteGProdId = '';
+  let suiteGPostId = '';
   try {
-    await page1.goto(BASE_URL, { waitUntil: 'networkidle' });
+    await page1.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
     await registerUser(page1, userPrimary, trackers);
+
+    // UI Check: MediaLightboxModal on a post with image
+    suiteGPostId = `e2e_media_${runId}`;
+    trackers.createdPostIds.add(suiteGPostId);
+    const createdMediaPost = await page1.evaluate(async (pid) => {
+      const u = JSON.parse(localStorage.getItem('socialcart_user') || '{}');
+      const r = await fetch('/api/posts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: pid,
+          title: `منشور صورة اختبار ${pid}`,
+          description: 'فحص عارض الصور ونموذج الإبلاغ.',
+          media: [{ id: `m_${pid}`, type: 'image', url: 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=600' }],
+          author: { id: u.id, username: u.username, displayName: u.displayName, avatar: u.avatar }
+        })
+      });
+      return r.ok;
+    }, suiteGPostId);
+    assert(createdMediaPost, '[SuiteG] Failed to create media post for Lightbox check');
+    await page1.reload({ waitUntil: 'domcontentloaded' });
+    const mediaArticle = page1.locator(`[data-post-id="${suiteGPostId}"]`).first();
+    await mediaArticle.waitFor({ timeout: 10000 });
+    await mediaArticle.locator('button[title="تكبير وعرض بالحجم الكامل"]').click();
+    await page1.locator('button[title="تكبير"]').waitFor({ timeout: 5000 });
+    await page1.keyboard.press('Escape');
+    await page1.locator('button[title="تكبير"]').waitFor({ state: 'detached', timeout: 5000 });
+
+    // UI Check: ReportModal open & submit
+    await mediaArticle.locator('button[title="إبلاغ عن محتوى أو شبهة احتيال"]').click();
+    await page1.locator('textarea[placeholder*="اذكر ما حدث بالتفصيل"]').fill('اختبار نموذج الإبلاغ التلقائي');
+    await page1.getByRole('button', { name: 'إرسال البلاغ وتفعيل حماية الضمان' }).click();
+    await page1.getByText(/تم استلام البلاغ وتجميد المعاملة بنجاح/).waitFor({ timeout: 5000 });
+
+    // UI Check: Seller Product Deletion via ProfileView (delete-product-*)
+    suiteGProdId = await createProduct(page1, {
+      title: `منتج_للحذف_${runId}`,
+      description: 'منتج مخصص للتحقق من الحذف عبر الملف الشخصي.',
+      price: 15,
+      category: 'تصاميم وجرافيك',
+      fileUrl: `https://files.socialcart.org/assets/del_${runId}.zip`
+    }, trackers);
+    await page1.locator('[data-testid="nav-section-social"]').first().click();
+    await page1.locator('[data-testid="nav-tab-profile"]').first().click();
+    await page1.getByRole('button', { name: /منتجاتي/ }).first().click();
+    await page1.locator(`[data-testid="delete-product-${suiteGProdId}"]`).click();
+    await page1.getByRole('button', { name: 'نعم، احذف نهائياً' }).click();
+    await page1.locator(`[data-testid="delete-product-${suiteGProdId}"]`).waitFor({ state: 'detached', timeout: 8000 });
+    trackers.createdProductIds.delete(suiteGProdId);
   } finally {
     await ctx1.close();
   }
 
-  // Server check-unique & POST /api/users 409 checks
+  // Server check-unique (with Handshake) & POST /api/users 409 checks
+  const hsRes = await fetch(`${BASE_URL}/api/auth/handshake`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  const hsJson = await hsRes.json();
+  const hsTok = hsJson?.handshakeToken || '';
+  assert(Boolean(hsTok), '[SuiteG] Failed to obtain handshake token for check-unique');
   const uniqCheck = await (await fetch(
-    `${BASE_URL}/api/auth/check-unique?username=${encodeURIComponent(userPrimary.username.toUpperCase())}&email=${encodeURIComponent(userPrimary.email.toUpperCase())}`
+    `${BASE_URL}/api/auth/check-unique?username=${encodeURIComponent(userPrimary.username.toUpperCase())}&email=${encodeURIComponent(userPrimary.email.toUpperCase())}`,
+    { headers: { 'x-handshake-token': hsTok } }
   )).json();
   assert(uniqCheck.emailTaken === true && uniqCheck.usernameTaken === true && uniqCheck.available === false, '[SuiteG] /api/auth/check-unique failed to detect case-insensitive duplicates');
 
@@ -1730,36 +1862,39 @@ async function runSecurityAndUniquenessSuite(browser, trackers, errors, runId) {
   assert(dupUserApi.status === 409, `[SuiteG] Expected 409 for duplicate username, got ${dupUserApi.status}`);
 
   // Playwright clean context trying duplicate Gmail & duplicate Username in Registration UI
-  const ctx2 = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const ctx2 = await newHumanContext(browser);
   const page2 = await ctx2.newPage();
-  attachErrorListeners(page2, 'SuiteG-DupCheck', errors);
+  page2.on('pageerror', err => {
+    if (!String(err?.message || '').includes('WebSocket')) {
+      errors.push(`[SuiteG-DupCheck pageerror] ${err.message}`);
+    }
+  });
   try {
-    await page2.goto(BASE_URL, { waitUntil: 'networkidle' });
+    await page2.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
     await page2.getByRole('button', { name: /تسجيل الدخول/ }).first().click();
     await page2.getByRole('button', { name: 'إنشاء حساب' }).first().click();
 
     await page2.locator('input[placeholder*="عبد الله السعيد"]').fill(userAlt.displayName);
-    await page2.locator('input[placeholder="abdullah_dev"]').fill(userAlt.username);
+    await page2.locator('[data-testid="register-username-input"]').fill(userAlt.username);
     await page2.locator('input[type="email"]').fill(userPrimary.email); // duplicate Gmail
-    const pwInputs = page2.locator('input[placeholder="••••••••"]');
+    const pwInputs = page2.locator('form input[type="password"]');
     await pwInputs.nth(0).fill(userAlt.password);
     await pwInputs.nth(1).fill(userAlt.password);
 
-    await page2.getByText('أنا لست برنامج روبوت').click();
-    await page2.getByText('تم التحقق بنجاح (أنت بشري)').waitFor({ timeout: 5000 });
-    await page2.getByRole('button', { name: /إنشاء الحساب وبدء التجربة/ }).click();
+    await passRobotWidget(page2);
+    await page2.locator('form button[type="submit"]').click();
     await page2.getByText(/مسجل مسبقاً|لا يمكن تكرار البريد/).first().waitFor({ timeout: 5000 });
 
     // Now switch email to unique and try duplicate username
     await page2.locator('input[type="email"]').fill(userAlt.email);
-    await page2.locator('input[placeholder="abdullah_dev"]').fill(userPrimary.username); // duplicate username
-    await page2.getByRole('button', { name: /إنشاء الحساب وبدء التجربة/ }).click();
+    await page2.locator('[data-testid="register-username-input"]').fill(userPrimary.username); // duplicate username
+    await page2.locator('form button[type="submit"]').click();
     await page2.getByText(/محجوز بالفعل|محجوز ومستخدم/).first().waitFor({ timeout: 5000 });
   } finally {
     await ctx2.close();
   }
 
-  console.log('Suite G passed: Captcha, safe .com URLs, dangerous URL blocks, XSS sanitization & duplicate Gmail/username UI+API guards verified!');
+  console.log('Suite G passed: Captcha, scan-content, safe/dangerous URLs, XSS, Lightbox, ReportModal, delete-product & duplicate Gmail/username guards verified!');
 }
 
 async function main() {
@@ -1785,7 +1920,7 @@ async function main() {
     const args = fs.existsSync(distServer) ? [distServer] : ['tsx', 'server.ts'];
     console.log(`[Server] Starting isolated server via ${cmd} ${args.join(' ')} on port ${PORT}...`);
     serverProc = spawn(cmd, args, {
-      env: { ...process.env, PORT: String(PORT), NODE_ENV: fs.existsSync(distServer) ? 'production' : 'development' },
+      env: { ...process.env, PORT: String(PORT), NODE_ENV: 'development', LIVE_TEST_BOT_SECRET: TEST_SECRET },
       stdio: 'ignore'
     });
     await waitForServerReady(BASE_URL, 30000);

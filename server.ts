@@ -288,33 +288,35 @@ const LITERAL_SECRET_FIELDS = new Set([
 
 const FORBIDDEN_POLLUTION_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
-function sanitizeObjectDeep<T>(data: T, keyName?: string): T {
+function sanitizeObjectDeep<T>(data: T, keyName?: string, preserveRawStrings = false): T {
   if (data === null || data === undefined) return data;
   if (typeof data === "string") {
-    if (keyName && LITERAL_SECRET_FIELDS.has(keyName.toLowerCase())) {
+    if (preserveRawStrings || (keyName && LITERAL_SECRET_FIELDS.has(keyName.toLowerCase()))) {
       return data.replace(/\0/g, "") as any;
     }
     return sanitizeStringValue(data) as any;
   }
   if (Array.isArray(data)) {
-    return data.map(item => sanitizeObjectDeep(item, keyName)) as any;
+    return data.map(item => sanitizeObjectDeep(item, keyName, preserveRawStrings)) as any;
   }
   if (typeof data === "object") {
     const cleaned: Record<string, any> = Object.create(null);
     for (const [key, value] of Object.entries(data as Record<string, any>)) {
       if (FORBIDDEN_POLLUTION_KEYS.has(key)) continue;
-      const cleanKey = LITERAL_SECRET_FIELDS.has(key.toLowerCase()) ? key : sanitizeStringValue(key);
-      cleaned[cleanKey] = sanitizeObjectDeep(value, cleanKey);
+      const cleanKey = (preserveRawStrings || LITERAL_SECRET_FIELDS.has(key.toLowerCase())) ? key : sanitizeStringValue(key);
+      cleaned[cleanKey] = sanitizeObjectDeep(value, cleanKey, preserveRawStrings);
     }
     return { ...cleaned } as T;
   }
   return data;
 }
 
+const RAW_SCAN_PATHS = new Set(["/api/security/scan-url", "/api/security/scan-content"]);
+
 // Apply automatic recursive input sanitization on all incoming requests
 app.use((req, res, next) => {
   if (req.body && typeof req.body === "object") {
-    req.body = sanitizeObjectDeep(req.body);
+    req.body = sanitizeObjectDeep(req.body, undefined, RAW_SCAN_PATHS.has(req.path));
   }
   if (req.query && typeof req.query === "object") {
     req.query = sanitizeObjectDeep(req.query);

@@ -1110,6 +1110,21 @@ export default function App() {
         const u = JSON.parse(savedUserStr);
         if (u && u.id && u.id !== 'guest') {
           const epochAtStart = sessionEpochRef.current;
+          // Enforce server-side session revocation (e.g. logout-all from another device) via /api/auth/me
+          fetch('/api/auth/me', {
+            credentials: 'include',
+            signal: getActiveSyncSignal()
+          })
+            .then(async (meRes) => {
+              if (sessionEpochRef.current !== epochAtStart) return;
+              if (meRes.status === 401) {
+                const meData = await meRes.json().catch(() => ({}));
+                if (meData?.accountDeleted || meData?.sessionRevoked || meData?.forceLogout) {
+                  forceClearLocalSession(u.id, u.email, u.username, false);
+                }
+              }
+            })
+            .catch(() => {});
           fetchWith502Retry(`/api/users/${encodeURIComponent(u.id)}`, {
             credentials: 'include',
             signal: getActiveSyncSignal()
@@ -2824,8 +2839,7 @@ export default function App() {
       sellerRating: nextUser.sellerRating,
       sellerReviewsCount: nextUser.sellerReviewsCount,
       totalSales: nextUser.totalSales,
-      trustScore: nextUser.trustScore,
-      twoFactorEnabled: nextUser.twoFactorEnabled
+      trustScore: nextUser.trustScore
     } as User, getActiveSyncSignal());
 
     // 4. If logged into Firebase Auth, synchronize profile fields safely
