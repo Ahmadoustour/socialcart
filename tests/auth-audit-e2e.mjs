@@ -1280,13 +1280,20 @@ async function main() {
       'إعادة المحاولة مرة واحدة عند خطأ بوابة 502 HTML وعرض رسالة عربية مهذبة دون HTML خام',
       `hits=${count502}, banner="${gwBannerText}", leakedHtml=${pageBody502.includes('502 Bad Gateway')}`);
 
-    // 2.9-ui: Brute force lockout UI check
+    // 2.9-ui: Brute force lockout UI check (dedicated account so u1 stays unlocked for 3.6-ui/7.12-ui)
+    const uBf = {
+      displayName: `اختبار قفل ${runId}`,
+      username: `audit_${runId}_ubf`,
+      email: `audit.ubf.${runId}@gmail.com`,
+      password: 'LockoutTarget#123'
+    };
+    await probeEndpoint('POST', '/api/users', uBf);
     const ctxBf = await browser.newContext({ viewport: { width: 1280, height: 900 } });
     await enableHumanUiContext(ctxBf);
     const pageBf = await ctxBf.newPage();
     await gotoApp(pageBf);
     await pageBf.getByRole('button', { name: /تسجيل الدخول/ }).first().click();
-    await pageBf.locator('input[placeholder*="name@example.com"]').fill(u1.username);
+    await pageBf.locator('input[placeholder*="name@example.com"]').fill(uBf.username);
     await pageBf.locator('input[placeholder="••••••••"]').first().fill('BadPassword#0');
     await passRobotWidget(pageBf);
     for (let i = 0; i < 5; i++) {
