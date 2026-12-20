@@ -16,6 +16,8 @@ import { ProductReviewsModal } from './components/ProductReviewsModal';
 import { BottomNavBar } from './components/BottomNavBar';
 import { AuthModal } from './components/AuthModal';
 import { AccountMenuModal } from './components/AccountMenuModal';
+import { LogoutConfirmModal } from './components/LogoutConfirmModal';
+import { fetchWith502Retry } from './utils/authSecurity';
 import { isPostLikedByUser } from './utils/likeUtils';
 
 import { auth } from './lib/firebase';
@@ -537,9 +539,10 @@ export default function App() {
         const guestCart = loadUserCart('guest');
         const localUserCart = loadUserCart(currentId);
         const epochAtStart = cartMutationEpochRef.current;
+        const syncEpochAtStart = sessionEpochRef.current;
 
-        fetchRemoteCart(currentId).then(({ items: remoteCart, authoritative }) => {
-          if (cancelled || cartMutationEpochRef.current !== epochAtStart) return;
+        fetchRemoteCart(currentId, getActiveSyncSignal()).then(({ items: remoteCart, authoritative }) => {
+          if (cancelled || cartMutationEpochRef.current !== epochAtStart || sessionEpochRef.current !== syncEpochAtStart) return;
           const baseCart = authoritative ? remoteCart : localUserCart;
           const mergedCart = [...baseCart];
           guestCart.forEach(gItem => {
@@ -558,7 +561,7 @@ export default function App() {
           localStorage.removeItem(getUserStorageKey('socialcart_cart', 'guest'));
           cartSyncedUserIdRef.current = currentId;
           if (guestCart.length > 0 || !authoritative) {
-            saveRemoteCart(currentId, mergedCart);
+            saveRemoteCart(currentId, mergedCart, getActiveSyncSignal());
           }
         });
       } else {
@@ -566,8 +569,9 @@ export default function App() {
         setCartItems(loadUserCart(currentId));
         if (currentId !== 'guest') {
           const epochAtStart = cartMutationEpochRef.current;
-          fetchRemoteCart(currentId).then(({ items: remoteCart, authoritative }) => {
-            if (cancelled || cartMutationEpochRef.current !== epochAtStart) return;
+          const syncEpochAtStart = sessionEpochRef.current;
+          fetchRemoteCart(currentId, getActiveSyncSignal()).then(({ items: remoteCart, authoritative }) => {
+            if (cancelled || cartMutationEpochRef.current !== epochAtStart || sessionEpochRef.current !== syncEpochAtStart) return;
             if (authoritative) {
               setCartItems(remoteCart);
               localStorage.setItem(getUserStorageKey('socialcart_cart', currentId), JSON.stringify(remoteCart));
@@ -597,8 +601,9 @@ export default function App() {
     } else if (currentId !== 'guest' && cartSyncedUserIdRef.current !== currentId) {
       // Initial mount while already logged in: sync cart from server
       const epochAtStart = cartMutationEpochRef.current;
-      fetchRemoteCart(currentId).then(({ items: remoteCart, authoritative }) => {
-        if (cancelled || cartMutationEpochRef.current !== epochAtStart) return;
+      const syncEpochAtStart = sessionEpochRef.current;
+      fetchRemoteCart(currentId, getActiveSyncSignal()).then(({ items: remoteCart, authoritative }) => {
+        if (cancelled || cartMutationEpochRef.current !== epochAtStart || sessionEpochRef.current !== syncEpochAtStart) return;
         if (authoritative) {
           setCartItems(remoteCart);
           localStorage.setItem(getUserStorageKey('socialcart_cart', currentId), JSON.stringify(remoteCart));
@@ -618,7 +623,7 @@ export default function App() {
     const key = getUserStorageKey('socialcart_cart', currentUser.id);
     localStorage.setItem(key, JSON.stringify(cartItems));
     if (currentUser.id !== 'guest' && (cartSyncedUserIdRef.current === currentUser.id || cartMutationEpochRef.current > 0)) {
-      saveRemoteCart(currentUser.id, cartItems);
+      saveRemoteCart(currentUser.id, cartItems, getActiveSyncSignal());
     }
   }, [cartItems, currentUser.id]);
 
@@ -1090,7 +1095,7 @@ export default function App() {
         localStorage.setItem('socialcart_registered_users', JSON.stringify(registeredUsers));
 
         // Persist to server and Firebase Firestore
-        saveRemoteUser(safeMerged);
+        saveRemoteUser(safeMerged, getActiveSyncSignal());
       }
     });
     return () => unsubscribe();
@@ -1104,8 +1109,18 @@ export default function App() {
       try {
         const u = JSON.parse(savedUserStr);
         if (u && u.id && u.id !== 'guest') {
-          fetch(`/api/users/${encodeURIComponent(u.id)}`, { credentials: 'include' })
-            .then(async res => {
+          const epochAtStart = sessionEpochRef.current;
+          fetchWith502Retry(`/api/users/${encodeURIComponent(u.id)}`, {
+            credentials: 'include',
+            signal: getActiveSyncSignal()
+          })
+            .then(async ({ response: res, isGatewayHtmlError, userMessage }) => {
+              if (sessionEpochRef.current !== epochAtStart) return null;
+              if (isGatewayHtmlError) {
+                setSessionGatewayError(userMessage || 'الخدمة غير متاحة مؤقتاً بسبب خلل لحظي في الخادم. يرجى المحاولة مرة أخرى بعد لحظات.');
+                return null;
+              }
+              setSessionGatewayError(null);
               if (res.status === 401) {
                 const errData = await res.json().catch(() => ({}));
                 if (errData?.accountDeleted || errData?.sessionRevoked || errData?.forceLogout) {
@@ -1120,7 +1135,7 @@ export default function App() {
               return res.ok ? res.json() : null;
             })
             .then(serverUser => {
-              if (serverUser) {
+              if (serverUser && sessionEpochRef.current === epochAtStart) {
                 setCurrentUser(prev => {
                   const merged: User = sanitizeClientUser({
                     ...serverUser,
@@ -1137,7 +1152,11 @@ export default function App() {
                 });
               }
             })
-            .catch(() => {});
+            .catch((err: any) => {
+              if (err?.name !== 'AbortError') {
+                // ignore transient network check failures
+              }
+            });
         }
       } catch {}
     };
@@ -1219,9 +1238,36 @@ export default function App() {
   const [reviewOrderTarget, setReviewOrderTarget] = useState<Order | null>(null);
   const [reportTarget, setReportTarget] = useState<{ type: 'post' | 'product' | 'order'; id: string; title: string } | null>(null);
   const [reviewsTargetProduct, setReviewsTargetProduct] = useState<Product | null>(null);
+  const [isLogoutModalOpen, setIsLogoutModalOpen] = useState(false);
+  const [isLoggingOut, setIsLoggingOut] = useState(false);
+  const [sessionGatewayError, setSessionGatewayError] = useState<string | null>(null);
+
+  // Background sync cancellation & session isolation (3.7)
+  const syncAbortControllerRef = useRef<AbortController | null>(null);
+  const sessionEpochRef = useRef<number>(0);
+
+  const getActiveSyncSignal = (): AbortSignal => {
+    if (!syncAbortControllerRef.current || syncAbortControllerRef.current.signal.aborted) {
+      syncAbortControllerRef.current = new AbortController();
+    }
+    return syncAbortControllerRef.current.signal;
+  };
+
+  const cancelPendingBackgroundSync = () => {
+    sessionEpochRef.current += 1;
+    if (syncAbortControllerRef.current) {
+      try { syncAbortControllerRef.current.abort(); } catch {}
+      syncAbortControllerRef.current = null;
+    }
+  };
 
   // Auth Handlers
   const handleLoginSuccess = (user: User) => {
+    // Reset sync controller cleanly for the new authenticated session
+    sessionEpochRef.current += 1;
+    syncAbortControllerRef.current = new AbortController();
+    setSessionGatewayError(null);
+
     const registeredStr = localStorage.getItem('socialcart_registered_users');
     let registeredUsers: User[] = [];
     if (registeredStr) {
@@ -1260,19 +1306,38 @@ export default function App() {
     localStorage.setItem('socialcart_registered_users', JSON.stringify(registeredUsers));
   };
 
-  const handleLogout = async () => {
+  const handleLogout = () => {
+    setIsLogoutModalOpen(true);
+  };
+
+  const performConfirmedLogout = async () => {
+    const activeUserId = currentUser.id;
+    setIsLoggingOut(true);
+    // Immediately abort any pending background sync/save requests so stale responses cannot overwrite state (3.7)
+    cancelPendingBackgroundSync();
     try {
       await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
       await signOut(auth);
     } catch (err) {
       console.warn('Firebase signout error:', err);
     }
+    previousUserIdRef.current = 'guest';
+    cartSyncedUserIdRef.current = null;
     setIsLoggedIn(false);
     setCurrentUser(GUEST_USER);
+    setSessionGatewayError(null);
+    // Clear ONLY active user's session & draft keys while keeping other accounts' data intact (3.3)
     localStorage.setItem('socialcart_logged_in', 'false');
     localStorage.removeItem('socialcart_user');
+    if (activeUserId && activeUserId !== 'guest') {
+      try {
+        localStorage.removeItem(getUserStorageKey('socialcart_draft', activeUserId));
+      } catch {}
+    }
     setActiveTab('feed');
     setActiveSection('social');
+    setIsLoggingOut(false);
+    setIsLogoutModalOpen(false);
   };
 
   const forceClearLocalSession = (
@@ -1283,6 +1348,7 @@ export default function App() {
   ) => {
     const delEmail = (delEmailRaw || '').trim().toLowerCase();
     const delUsername = (delUsernameRaw || '').trim().toLowerCase();
+    cancelPendingBackgroundSync();
 
     // Broadcast immediate forced logout to all other open tabs before clearing state
     if (broadcast) {
@@ -2760,7 +2826,7 @@ export default function App() {
       totalSales: nextUser.totalSales,
       trustScore: nextUser.trustScore,
       twoFactorEnabled: nextUser.twoFactorEnabled
-    } as User);
+    } as User, getActiveSyncSignal());
 
     // 4. If logged into Firebase Auth, synchronize profile fields safely
     if (auth.currentUser && (safeProfileUpdates.displayName || safeProfileUpdates.avatar)) {
@@ -2850,6 +2916,21 @@ export default function App() {
 
   return (
     <div className="min-h-screen w-full max-w-full overflow-x-hidden bg-slate-100/70 dark:bg-slate-950 text-slate-900 dark:text-slate-100 transition-colors duration-200">
+      {sessionGatewayError && (
+        <div
+          data-testid="gateway-error-banner"
+          className="fixed top-16 left-4 right-4 z-[65] max-w-xl mx-auto bg-amber-50 dark:bg-amber-950/90 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-100 rounded-2xl px-4 py-3 shadow-lg flex items-center justify-between gap-3 text-xs font-bold"
+        >
+          <span>{sessionGatewayError}</span>
+          <button
+            type="button"
+            onClick={() => setSessionGatewayError(null)}
+            className="px-2 py-1 rounded-lg bg-amber-200/70 dark:bg-amber-800/70 text-[11px] shrink-0 cursor-pointer"
+          >
+            إغلاق
+          </button>
+        </div>
+      )}
       
       {/* Top Header with Unified Switcher and Desktop Navigation */}
       <Header
@@ -3134,6 +3215,7 @@ export default function App() {
               onUpdateProfile={handleUpdateProfile}
               onAuthUserUpdated={handleAuthUserUpdated}
               onLogout={handleLogout}
+              onImmediateLogout={performConfirmedLogout}
               onAccountDeleted={handleAccountDeleted}
               posts={posts}
               products={products}
@@ -3275,6 +3357,17 @@ export default function App() {
         currentUser={currentUser}
         onSelectTab={handleSelectTab}
         onLogout={handleLogout}
+      />
+
+      {/* 9. Logout Confirmation Modal (3.5) */}
+      <LogoutConfirmModal
+        isOpen={isLogoutModalOpen}
+        userName={currentUser.displayName || currentUser.username || 'الحساب الحالي'}
+        isLoading={isLoggingOut}
+        onClose={() => {
+          if (!isLoggingOut) setIsLogoutModalOpen(false);
+        }}
+        onConfirm={performConfirmedLogout}
       />
 
     </div>

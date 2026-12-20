@@ -323,12 +323,19 @@ export const CooldownStorage = {
     }
   },
   getRemainingSeconds(key: string): number {
-    let expiresAt = memoryCooldownFallback.get(key) || 0;
+    let expiresAt = 0;
     try {
-      const stored = Number(localStorage.getItem(`sc_cd_${key}`) || 0);
-      if (stored > expiresAt) expiresAt = stored;
+      const raw = localStorage.getItem(`sc_cd_${key}`);
+      if (raw !== null) {
+        expiresAt = Number(raw || 0);
+        if (expiresAt > 0) memoryCooldownFallback.set(key, expiresAt);
+        else memoryCooldownFallback.delete(key);
+      } else {
+        memoryCooldownFallback.delete(key);
+        return 0;
+      }
     } catch {
-      // ignore
+      expiresAt = memoryCooldownFallback.get(key) || 0;
     }
     const rem = Math.ceil((expiresAt - Date.now()) / 1000);
     if (rem <= 0) {
@@ -387,3 +394,42 @@ export function isValidRpDomain(hostname: string): boolean {
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(clean)) return false;
   return /^[a-z0-9.-]+$/i.test(clean);
 }
+
+/**
+ * Retries a request exactly once when the server returns a transient HTTP 502 HTML gateway error.
+ * Never surfaces raw HTML markup to the user.
+ */
+export async function fetchWith502Retry(
+  input: RequestInfo | URL,
+  init?: RequestInit
+): Promise<{ response: Response; retried: boolean; isGatewayHtmlError: boolean; userMessage?: string }> {
+  const is502Html = async (res: Response): Promise<boolean> => {
+    if (res.status !== 502) return false;
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (ct.includes('text/html')) return true;
+    try {
+      const sample = (await res.clone().text()).trim().toLowerCase();
+      return sample.startsWith('<!doctype') || sample.startsWith('<html') || sample.includes('<body');
+    } catch {
+      return false;
+    }
+  };
+
+  const first = await fetch(input, init);
+  if (!(await is502Html(first))) {
+    return { response: first, retried: false, isGatewayHtmlError: false };
+  }
+
+  await new Promise((r) => setTimeout(r, 250));
+  const second = await fetch(input, init);
+  if (await is502Html(second)) {
+    return {
+      response: second,
+      retried: true,
+      isGatewayHtmlError: true,
+      userMessage: 'الخدمة غير متاحة مؤقتاً بسبب خلل لحظي في الخادم. يرجى المحاولة مرة أخرى بعد لحظات.'
+    };
+  }
+  return { response: second, retried: true, isGatewayHtmlError: false };
+}
+

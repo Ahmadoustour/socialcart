@@ -18,7 +18,7 @@ import { User } from '../types';
 import { auth, googleProvider } from '../lib/firebase';
 import { saveRemoteUser, isFirebaseReady } from '../services/dataService';
 import { RobotVerification } from './RobotVerification';
-import { normalizeOtpDigits, validatePasswordStrength } from '../utils/authSecurity';
+import { CooldownStorage, fetchWith502Retry, normalizeOtpDigits, validatePasswordStrength } from '../utils/authSecurity';
 import { 
   signInWithPopup, 
   signInWithEmailAndPassword, 
@@ -68,8 +68,18 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [isLockedOut, setIsLockedOut] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isRobotVerified, setIsRobotVerified] = useState(false);
+  const [botToken, setBotToken] = useState<string | null>(null);
   const [honeypot, setHoneypot] = useState('');
   const [handshakeToken, setHandshakeToken] = useState<string | null>(null);
+
+  // OTP-verified registration state
+  const [regStep, setRegStep] = useState<'form' | 'otp'>('form');
+  const [regOtp, setRegOtp] = useState('');
+  const [regDevCode, setRegDevCode] = useState<string | null>(null);
+  const [regPendingEmail, setRegPendingEmail] = useState('');
+  const [regResendCooldown, setRegResendCooldown] = useState(0);
+  const [antiSpamRemaining, setAntiSpamRemaining] = useState(0);
+  const [usernameCheckStatus, setUsernameCheckStatus] = useState<'idle' | 'checking' | 'available' | 'taken'>('idle');
 
   // 2FA login challenge state
   const [requiresLogin2FA, setRequiresLogin2FA] = useState(false);
@@ -87,6 +97,31 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [resetDevCode, setResetDevCode] = useState<string | null>(null);
 
   useEffect(() => {
+    if (regResendCooldown <= 0) return;
+    const t = setTimeout(() => {
+      const rem = CooldownStorage.getRemainingSeconds('reg_otp_resend');
+      setRegResendCooldown(rem > 0 ? rem : 0);
+    }, 1000);
+    return () => clearTimeout(t);
+  }, [regResendCooldown]);
+
+  useEffect(() => {
+    if (antiSpamRemaining <= 0) return;
+    const t = setTimeout(() => {
+      const rem = CooldownStorage.getRemainingSeconds('anti_spam_reg_lookup');
+      setAntiSpamRemaining(rem > 0 ? rem : 0);
+    }, 1000);
+    return () => clearTimeout(t);
+  }, [antiSpamRemaining]);
+
+  const formatCooldown = (secs: number) => {
+    const safe = Math.max(0, Math.floor(secs));
+    const m = Math.floor(safe / 60);
+    const s = safe % 60;
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  };
+
+  useEffect(() => {
     if (isOpen) {
       setMode(initialMode);
       setLoginIdentifier('');
@@ -96,10 +131,18 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setRegEmail('');
       setRegPassword('');
       setRegConfirmPassword('');
+      setRegStep('form');
+      setRegOtp('');
+      setRegDevCode(null);
+      setRegPendingEmail('');
+      setRegResendCooldown(CooldownStorage.getRemainingSeconds('reg_otp_resend'));
+      setAntiSpamRemaining(CooldownStorage.getRemainingSeconds('anti_spam_reg_lookup'));
+      setUsernameCheckStatus('idle');
       setErrorMsg(null);
       setSuccessMsg(null);
       setIsSubmitting(false);
       setIsRobotVerified(false);
+      setBotToken(null);
       setHoneypot('');
       setRequiresLogin2FA(false);
       setLoginTotpCode('');
@@ -117,6 +160,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
   useEffect(() => {
     if (!isOpen || mode !== 'register') return;
+    setAntiSpamRemaining(CooldownStorage.getRemainingSeconds('anti_spam_reg_lookup'));
     let cancelled = false;
     fetch('/api/auth/handshake', {
       method: 'POST',
@@ -135,6 +179,55 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       cancelled = true;
     };
   }, [isOpen, mode]);
+
+  // Debounced (1s) server availability check for registration username + anti-spam tracking (1.13 / 1.52)
+  useEffect(() => {
+    if (!isOpen || mode !== 'register' || regStep !== 'form') return;
+    const cleanUsername = regUsername.trim().toLowerCase().replace(/\s+/g, '');
+    if (cleanUsername.length < 3 || !/^[a-z0-9_.]+$/.test(cleanUsername)) {
+      setUsernameCheckStatus('idle');
+      return;
+    }
+    if (CooldownStorage.getRemainingSeconds('anti_spam_reg_lookup') > 0) {
+      setAntiSpamRemaining(CooldownStorage.getRemainingSeconds('anti_spam_reg_lookup'));
+      return;
+    }
+    if (!handshakeToken || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
+
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      setUsernameCheckStatus('checking');
+      try {
+        const res = await fetch(
+          `/api/auth/check-availability?username=${encodeURIComponent(cleanUsername)}`,
+          { headers: { 'x-handshake-token': handshakeToken }, credentials: 'include' }
+        );
+        if (cancelled) return;
+        if (!res.ok) {
+          setUsernameCheckStatus('idle');
+          return;
+        }
+        const data = await res.json().catch(() => ({}));
+        if (data?.usernameTaken) {
+          setUsernameCheckStatus('taken');
+          const spam = CooldownStorage.recordFailedUsernameAttempt('reg_lookup');
+          if (spam.locked) {
+            setAntiSpamRemaining(spam.remainingSeconds);
+            setErrorMsg(`تم تفعيل قفل مكافحة السبام مؤقتاً بعد 7 محاولات متكررة. يرجى الانتظار ${formatCooldown(spam.remainingSeconds)}.`);
+          }
+        } else {
+          setUsernameCheckStatus('available');
+        }
+      } catch {
+        if (!cancelled) setUsernameCheckStatus('idle');
+      }
+    }, 1000);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [regUsername, isOpen, mode, regStep, handshakeToken]);
 
   if (!isOpen) return null;
 
@@ -205,12 +298,16 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       if (requiresLogin2FA && loginTotpCode.trim()) {
         loginPayload.totpCode = loginTotpCode.trim();
       }
-      const loginRes = await fetch('/api/auth/login', {
+      const { response: loginRes, isGatewayHtmlError, userMessage } = await fetchWith502Retry('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
         body: JSON.stringify(loginPayload)
       });
+      if (isGatewayHtmlError) {
+        setErrorMsg(userMessage || 'الخدمة غير متاحة مؤقتاً. يرجى المحاولة بعد لحظات.');
+        return;
+      }
       const loginData = await loginRes.json().catch(() => ({}));
 
       if (loginData?.requires2FA) {
@@ -222,6 +319,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       if (loginRes.ok && loginData?.user) {
         const safeUser = stripClientPassword(loginData.user as User);
         cacheSafeUserLocally(safeUser);
+        CooldownStorage.resetFailedUsernameAttempts('reg_lookup');
 
         // Best-effort Firebase Auth sync in background when configured
         if (isFirebaseReady() && safeUser.email) {
@@ -229,6 +327,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         }
 
         setFailedAttempts(0);
+        setAntiSpamRemaining(0);
         setRequiresLogin2FA(false);
         setLoginTotpCode('');
         setSuccessMsg(`أهلاً بك مجدداً يا ${safeUser.displayName}! تم تسجيل الدخول بنجاح 🛡️`);
@@ -518,8 +617,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       return;
     }
 
-    if (!isRobotVerified) {
-      setErrorMsg('🛡️ يرجى تأكيد أنك لست برنامج روبوت (حدد المربع أدناه) لإتمام إنشاء الحساب.');
+    const activeSpamLock = CooldownStorage.getRemainingSeconds('anti_spam_reg_lookup');
+    if (activeSpamLock > 0) {
+      setAntiSpamRemaining(activeSpamLock);
+      setErrorMsg(`تم تفعيل قفل مكافحة السبام مؤقتاً. يرجى الانتظار ${formatCooldown(activeSpamLock)}.`);
+      return;
+    }
+
+    if (!isRobotVerified || !botToken) {
+      setErrorMsg('🛡️ يرجى إتمام تحدي التحقق البشري أولاً للمتابعة.');
       return;
     }
 
@@ -581,18 +687,66 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
     setIsSubmitting(true);
 
-    // 2. STRICT SERVER UNIQUENESS CHECK
-    try {
-      const checkRes = await fetch(`/api/auth/check-unique?username=${encodeURIComponent(cleanUsername)}&email=${encodeURIComponent(cleanEmail)}`);
-      if (checkRes.ok) {
-        const checkData = await checkRes.json();
-        if (checkData.emailTaken) {
-          setErrorMsg(`⚠️ البريد الإلكتروني (${cleanEmail}) مسجل مسبقاً بحساب آخر. لا يمكن تكرار البريد.`);
-          setIsSubmitting(false);
-          return;
+    const ensureHandshakeToken = async (forceRefresh = false): Promise<string | null> => {
+      if (!forceRefresh && handshakeToken) return handshakeToken;
+      try {
+        const hsRes = await fetch('/api/auth/handshake', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include'
+        });
+        if (!hsRes.ok) return null;
+        const hsData = await hsRes.json().catch(() => ({}));
+        if (typeof hsData?.handshakeToken === 'string') {
+          setHandshakeToken(hsData.handshakeToken);
+          return hsData.handshakeToken;
         }
-        if (checkData.usernameTaken) {
-          setErrorMsg(`⚠️ اسم المستخدم (@${cleanUsername}) محجوز بالفعل لمستخدم آخر. يرجى اختيار اسم مستخدم متاح.`);
+      } catch {}
+      return null;
+    };
+
+    // 2. STRICT HANDSHAKE-PROTECTED SERVER AVAILABILITY CHECK
+    let activeHs = await ensureHandshakeToken(false);
+    try {
+      if (activeHs) {
+        let checkRes = await fetch(
+          `/api/auth/check-availability?username=${encodeURIComponent(cleanUsername)}&email=${encodeURIComponent(cleanEmail)}`,
+          {
+            headers: { 'x-handshake-token': activeHs },
+            credentials: 'include'
+          }
+        );
+        if (checkRes.status === 403) {
+          activeHs = await ensureHandshakeToken(true);
+          if (activeHs) {
+            checkRes = await fetch(
+              `/api/auth/check-availability?username=${encodeURIComponent(cleanUsername)}&email=${encodeURIComponent(cleanEmail)}`,
+              {
+                headers: { 'x-handshake-token': activeHs },
+                credentials: 'include'
+              }
+            );
+          }
+        }
+        if (checkRes.ok) {
+          const checkData = await checkRes.json();
+          if (checkData.emailTaken) {
+            const spam = CooldownStorage.recordFailedUsernameAttempt('reg_lookup');
+            if (spam.locked) setAntiSpamRemaining(spam.remainingSeconds);
+            setErrorMsg(`⚠️ البريد الإلكتروني (${cleanEmail}) مسجل مسبقاً بحساب آخر. لا يمكن تكرار البريد.`);
+            setIsSubmitting(false);
+            return;
+          }
+          if (checkData.usernameTaken) {
+            const spam = CooldownStorage.recordFailedUsernameAttempt('reg_lookup');
+            if (spam.locked) setAntiSpamRemaining(spam.remainingSeconds);
+            setErrorMsg(`⚠️ اسم المستخدم (@${cleanUsername}) محجوز بالفعل لمستخدم آخر. يرجى اختيار اسم مستخدم متاح.`);
+            setIsSubmitting(false);
+            return;
+          }
+        } else if (checkRes.status === 429) {
+          const errData = await checkRes.json().catch(() => ({}));
+          setErrorMsg(errData?.message || 'تم تجاوز حد فحص التوفر مؤقتاً. يرجى الانتظار قليلاً.');
           setIsSubmitting(false);
           return;
         }
@@ -601,17 +755,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       console.warn('Server uniqueness check notice:', chkErr);
     }
 
-    // 3. Clear any previous session and sign out of Firebase before creating a new account
-    localStorage.removeItem('socialcart_user');
+    // 3. Start OTP-verified registration flow on server (requires single-use botToken + honeypot)
     try {
-      await signOut(auth);
-    } catch {}
+      const regHeaders: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'x-bot-token': botToken
+      };
+      if (activeHs) regHeaders['x-handshake-token'] = activeHs;
 
-    try {
-      // Primary server-side registration: server assigns ID, hashes password with scrypt, checks uniqueness, issues HttpOnly cookie
-      const regHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (handshakeToken) regHeaders['x-auth-handshake'] = handshakeToken;
-      const regRes = await fetch('/api/auth/register', {
+      const initRes = await fetch('/api/auth/register-init', {
         method: 'POST',
         headers: regHeaders,
         credentials: 'include',
@@ -621,27 +773,98 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           email: cleanEmail,
           password: regPassword,
           fax_number: honeypot,
-          handshakeToken: handshakeToken || undefined
+          botToken
         })
       });
-      const regData = await regRes.json().catch(() => ({}));
+      const initData = await initRes.json().catch(() => ({}));
 
-      if (!regRes.ok || !regData?.user) {
-        if (regRes.status === 409) {
-          setErrorMsg(`⚠️ ${regData?.message || 'هذا الحساب مسجل مسبقاً بحساب آخر.'}`);
+      // Single-use botToken is consumed on server; reset verification state if request failed
+      if (!initRes.ok || initData?.success === false) {
+        if (initRes.status === 403 && initData?.invalidBotToken) {
+          setIsRobotVerified(false);
+          setBotToken(null);
+        }
+        if (initRes.status === 409) {
+          setErrorMsg(`⚠️ ${initData?.message || 'هذا الحساب مسجل مسبقاً بحساب آخر.'}`);
         } else {
-          setErrorMsg(regData?.message || 'تعذر إنشاء الحساب حالياً. يرجى التحقق من البيانات والمحاولة مرة أخرى.');
+          setErrorMsg(initData?.message || 'تعذر بدء إنشاء الحساب حالياً. يرجى المحاولة مرة أخرى.');
         }
         return;
       }
 
-      const { password: _ignorePw, ...safeUser } = regData.user as User;
+      CooldownStorage.resetFailedUsernameAttempts('reg_lookup');
+      setAntiSpamRemaining(0);
+      setIsRobotVerified(false);
+      setBotToken(null);
+      setRegPendingEmail(cleanEmail);
+      setRegOtp('');
+      setRegDevCode(typeof initData?.devPreviewCode === 'string' ? initData.devPreviewCode : null);
+      const nextCd = Math.max(0, Number(initData?.cooldownSeconds || 60));
+      CooldownStorage.set('reg_otp_resend', nextCd);
+      setRegResendCooldown(nextCd);
+      setRegStep('otp');
+      setSuccessMsg('تم إرسال رمز التحقق إلى بريدك الإلكتروني. يرجى إدخاله لإتمام إنشاء الحساب.');
+    } catch {
+      setErrorMsg('تعذر الاتصال بالخادم لإتمام إنشاء الحساب. يرجى المحاولة مرة أخرى.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleVerifyRegisterOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    setSuccessMsg(null);
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setErrorMsg('لا يوجد اتصال بالإنترنت حالياً.');
+      return;
+    }
+
+    const normalizedOtp = normalizeOtpDigits(regOtp);
+    if (normalizedOtp.length !== 6) {
+      setErrorMsg('يرجى إدخال رمز التحقق المكون من 6 أرقام.');
+      return;
+    }
+
+    setIsSubmitting(true);
+    try {
+      const targetEmail = (regPendingEmail || regEmail).trim().toLowerCase();
+      const verRes = await fetch('/api/auth/register-verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          email: targetEmail,
+          otpCode: normalizedOtp,
+          fax_number: honeypot
+        })
+      });
+      const verData = await verRes.json().catch(() => ({}));
+
+      if (!verRes.ok || !verData?.user) {
+        if (verData?.otpExhausted || verData?.otpExpired || verData?.otpMissing || verRes.status === 409) {
+          setRegStep('form');
+          setRegOtp('');
+          setRegDevCode(null);
+        }
+        setErrorMsg(verData?.message || 'رمز التحقق غير صحيح أو منتهي الصلاحية.');
+        return;
+      }
+
+      // Clear previous local user session and sign out of Firebase before activating verified account
+      localStorage.removeItem('socialcart_user');
+      try {
+        await signOut(auth);
+      } catch {}
+
+      const { password: _ignorePw, ...safeUser } = verData.user as User;
 
       // Best-effort Firebase Auth sync when configured
       if (isFirebaseReady()) {
         try {
-          const userCredential = await createUserWithEmailAndPassword(auth, cleanEmail, regPassword);
-          await updateProfile(userCredential.user, { displayName: cleanName }).catch(() => {});
+          const userCredential = await createUserWithEmailAndPassword(auth, targetEmail, regPassword);
+          await updateProfile(userCredential.user, { displayName: safeUser.displayName }).catch(() => {});
         } catch (fbErr: any) {
           if (fbErr?.code && fbErr.code !== 'auth/email-already-in-use') {
             console.warn('Firebase registration sync notice:', fbErr.code);
@@ -660,14 +883,53 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       cleanList.push(safeUser);
       localStorage.setItem('socialcart_registered_users', JSON.stringify(cleanList));
 
-      setSuccessMsg(`تهانينا يا ${cleanName}! تم إنشاء حسابك الجديد بنجاح 🛡️`);
+      CooldownStorage.resetFailedUsernameAttempts('reg_lookup');
+      CooldownStorage.clear('reg_otp_resend');
+      setAntiSpamRemaining(0);
+      setRegResendCooldown(0);
+      setSuccessMsg(`تهانينا يا ${safeUser.displayName}! تم تأكيد البريد وإنشاء حسابك بنجاح 🛡️`);
       setTimeout(() => {
         onLoginSuccess(safeUser);
         onClose();
         setSuccessMsg(null);
       }, 300);
     } catch {
-      setErrorMsg('تعذر الاتصال بالخادم لإتمام إنشاء الحساب. يرجى المحاولة مرة أخرى.');
+      setErrorMsg('تعذر الاتصال بالخادم لتأكيد رمز التحقق.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleResendRegisterOtp = async () => {
+    if (regResendCooldown > 0 || isSubmitting) return;
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    setIsSubmitting(true);
+    try {
+      const targetEmail = (regPendingEmail || regEmail).trim().toLowerCase();
+      const res = await fetch('/api/auth/register-resend-otp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ email: targetEmail, fax_number: honeypot })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data?.success === false) {
+        if (data?.remainingSeconds) {
+          const rem = Math.max(1, Number(data.remainingSeconds));
+          CooldownStorage.set('reg_otp_resend', rem);
+          setRegResendCooldown(rem);
+        }
+        setErrorMsg(data?.message || 'تعذر إعادة إرسال الرمز حالياً.');
+        return;
+      }
+      setRegDevCode(typeof data?.devPreviewCode === 'string' ? data.devPreviewCode : null);
+      const nextCd = Math.max(0, Number(data?.cooldownSeconds || 60));
+      CooldownStorage.set('reg_otp_resend', nextCd);
+      setRegResendCooldown(nextCd);
+      setSuccessMsg('تم إرسال رمز تحقق جديد إلى بريدك الإلكتروني.');
+    } catch {
+      setErrorMsg('تعذر الاتصال بالخادم لإعادة إرسال الرمز.');
     } finally {
       setIsSubmitting(false);
     }
@@ -713,6 +975,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               setMode('login');
               setErrorMsg(null);
               setIsRobotVerified(false);
+              setBotToken(null);
+              setRegStep('form');
             }}
             className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all flex items-center justify-center gap-1.5 ${
               mode === 'login'
@@ -729,6 +993,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               setMode('register');
               setErrorMsg(null);
               setIsRobotVerified(false);
+              setBotToken(null);
+              setRegStep('form');
             }}
             className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all flex items-center justify-center gap-1.5 ${
               mode === 'register'
@@ -998,11 +1264,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             <div className="pt-1">
               <RobotVerification
                 isVerified={isRobotVerified}
-                onVerify={() => {
+                onVerify={(tok) => {
+                  setBotToken(tok);
                   setIsRobotVerified(true);
                   setErrorMsg(null);
                 }}
-                onReset={() => setIsRobotVerified(false)}
+                onReset={() => {
+                  setBotToken(null);
+                  setIsRobotVerified(false);
+                }}
               />
             </div>
 
@@ -1013,6 +1283,86 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             >
               <LogIn className="w-4 h-4" />
               <span>{isSubmitting ? 'جاري التحقق...' : 'تسجيل الدخول'}</span>
+            </button>
+          </form>
+        ) : regStep === 'otp' ? (
+          /* REGISTER OTP VERIFICATION STEP */
+          <form onSubmit={handleVerifyRegisterOtp} className="space-y-3.5">
+            <input
+              type="text"
+              name="fax_number"
+              value={honeypot}
+              onChange={(e) => setHoneypot(e.target.value)}
+              tabIndex={-1}
+              autoComplete="off"
+              aria-hidden="true"
+              className="sr-only opacity-0 pointer-events-none h-0 w-0 absolute"
+            />
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold text-slate-800 dark:text-slate-200">تأكيد البريد الإلكتروني (OTP)</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setRegStep('form');
+                  setErrorMsg(null);
+                  setSuccessMsg(null);
+                }}
+                className="text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline flex items-center gap-1 cursor-pointer"
+              >
+                <ArrowRight className="w-3 h-3" />
+                <span>تعديل البيانات</span>
+              </button>
+            </div>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+              أدخل رمز التحقق المكوّن من 6 أرقام المرسل إلى <strong className="font-mono text-slate-700 dark:text-slate-200">{regPendingEmail || regEmail}</strong> لتفعيل حسابك.
+            </p>
+            {regDevCode && (
+              <div
+                data-testid="register-dev-otp"
+                className="p-2.5 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 rounded-xl text-amber-800 dark:text-amber-200 text-[11px] flex items-center justify-between"
+              >
+                <span>رمز التحقق التجريبي (معاينة):</span>
+                <span className="font-mono font-black tracking-widest select-all">{regDevCode}</span>
+              </div>
+            )}
+            <div>
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                رمز التحقق (6 أرقام)
+              </label>
+              <input
+                type="text"
+                dir="ltr"
+                inputMode="numeric"
+                maxLength={24}
+                data-testid="register-otp-input"
+                value={regOtp}
+                onChange={e => setRegOtp(e.target.value)}
+                placeholder="000000"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-center font-mono font-bold tracking-[0.3em] text-sm text-slate-900 dark:text-white focus:ring-2 focus:ring-emerald-500 focus:outline-none"
+                required
+              />
+            </div>
+            <button
+              type="submit"
+              data-testid="register-verify-btn"
+              disabled={isSubmitting}
+              className="w-full py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold text-xs shadow-md shadow-emerald-500/20 transition flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <CheckCircle2 className="w-4 h-4" />
+              <span>{isSubmitting ? 'جاري التأكيد...' : 'تأكيد البريد وتفعيل الحساب'}</span>
+            </button>
+            <button
+              type="button"
+              data-testid="register-resend-otp-btn"
+              onClick={handleResendRegisterOtp}
+              disabled={isSubmitting || regResendCooldown > 0}
+              className="w-full py-2 px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 transition cursor-pointer"
+            >
+              {regResendCooldown > 0 ? (
+                <span data-testid="register-resend-timer">إعادة الإرسال بعد {formatCooldown(regResendCooldown)}</span>
+              ) : (
+                'إعادة إرسال رمز التحقق'
+              )}
             </button>
           </form>
         ) : (
@@ -1054,6 +1404,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </div>
               <input
                 type="text"
+                data-testid="register-username-input"
                 value={regUsername}
                 onChange={e => {
                   const noSpaces = e.target.value.replace(/\s+/g, '');
@@ -1070,6 +1421,29 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white focus:ring-2 focus:ring-indigo-500 focus:outline-none font-mono"
                 required
               />
+              {usernameCheckStatus !== 'idle' && (
+                <p
+                  data-testid="register-availability-status"
+                  className={`text-[10px] font-bold mt-1 ${
+                    usernameCheckStatus === 'available'
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : usernameCheckStatus === 'taken'
+                      ? 'text-rose-600 dark:text-rose-400'
+                      : 'text-slate-400'
+                  }`}
+                >
+                  {usernameCheckStatus === 'checking'
+                    ? 'جاري فحص التوفر...'
+                    : usernameCheckStatus === 'available'
+                    ? 'اسم المستخدم متاح.'
+                    : 'اسم المستخدم محجوز بالفعل.'}
+                </p>
+              )}
+              {antiSpamRemaining > 0 && (
+                <p data-testid="anti-spam-cooldown" className="text-[10px] font-bold mt-1 text-amber-600 dark:text-amber-400">
+                  تم تفعيل قفل مكافحة السبام مؤقتاً: يرجى الانتظار {formatCooldown(antiSpamRemaining)}
+                </p>
+              )}
               <p className="text-[10px] text-slate-400 dark:text-slate-500 mt-1">
                 معرف إنجليزي متصل تماماً بدون مسافات، يخص حسابك هذا فقط ولا يمكن أن يتطابق مع مستخدم آخر.
               </p>
@@ -1120,11 +1494,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             <div className="pt-1">
               <RobotVerification
                 isVerified={isRobotVerified}
-                onVerify={() => {
+                onVerify={(tok) => {
+                  setBotToken(tok);
                   setIsRobotVerified(true);
                   setErrorMsg(null);
                 }}
-                onReset={() => setIsRobotVerified(false)}
+                onReset={() => {
+                  setBotToken(null);
+                  setIsRobotVerified(false);
+                }}
               />
             </div>
 

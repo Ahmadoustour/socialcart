@@ -1093,8 +1093,8 @@ export async function fetchRemoteUser(identifier: string): Promise<User | null> 
   return null;
 }
 
-export async function saveRemoteUser(user: User): Promise<void> {
-  if (!user || (!user.id && !user.email)) return;
+export async function saveRemoteUser(user: User, signal?: AbortSignal): Promise<void> {
+  if (!user || (!user.id && !user.email) || signal?.aborted) return;
 
   // Never persist plaintext passwords in Firestore or raw profile sync payloads
   const safeUser: Partial<User> = { ...user };
@@ -1111,7 +1111,8 @@ export async function saveRemoteUser(user: User): Promise<void> {
       method: 'POST',
       credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(safeUser)
+      body: JSON.stringify(safeUser),
+      signal
     });
   } catch (err) {}
 }
@@ -1131,13 +1132,13 @@ export async function deleteRemoteUser(userId: string): Promise<void> {
 // 6. CART PERSISTENCE (PER-USER)
 // ==========================================
 
-export async function fetchRemoteCart(userId: string): Promise<{ items: CartItem[]; authoritative: boolean }> {
-  if (!userId || userId === 'guest') {
+export async function fetchRemoteCart(userId: string, signal?: AbortSignal): Promise<{ items: CartItem[]; authoritative: boolean }> {
+  if (!userId || userId === 'guest' || signal?.aborted) {
     return { items: [], authoritative: false };
   }
 
   try {
-    const res = await fetch(`/api/cart?userId=${encodeURIComponent(userId)}`);
+    const res = await fetch(`/api/cart?userId=${encodeURIComponent(userId)}`, { signal });
     if (res.ok) {
       const data = await res.json();
       if (Array.isArray(data)) {
@@ -1147,23 +1148,28 @@ export async function fetchRemoteCart(userId: string): Promise<{ items: CartItem
         };
       }
     }
-  } catch (err) {
-    console.warn('Notice: Server cart fetch:', err);
+  } catch (err: any) {
+    if (err?.name !== 'AbortError') {
+      console.warn('Notice: Server cart fetch:', err);
+    }
   }
 
   return { items: [], authoritative: false };
 }
 
-export async function saveRemoteCart(userId: string, items: CartItem[]): Promise<void> {
-  if (!userId || userId === 'guest') return;
+export async function saveRemoteCart(userId: string, items: CartItem[], signal?: AbortSignal): Promise<void> {
+  if (!userId || userId === 'guest' || signal?.aborted) return;
 
   try {
     await fetch('/api/cart', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userId, items })
+      body: JSON.stringify({ userId, items }),
+      signal
     });
-  } catch (err) {
-    console.warn('Notice: Server cart save:', err);
+  } catch (err: any) {
+    if (err?.name !== 'AbortError') {
+      console.warn('Notice: Server cart save:', err);
+    }
   }
 }

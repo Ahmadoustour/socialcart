@@ -260,15 +260,19 @@ app.use((req: any, res, next) => {
 // =======================================================
 function sanitizeStringValue(input: string): string {
   if (typeof input !== "string") return input;
-  let s = input;
-  s = s.replace(/\0/g, "");
-  s = s.replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, "");
-  s = s.replace(/<iframe\b[^<]*(?:(?!<\/iframe>)<[^<]*)*<\/iframe>/gi, "");
-  s = s.replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, "");
-  s = s.replace(/\bon\w+\s*=\s*(?:'[^']*'|"[^"]*"|[^\s>]+)/gi, "");
-  s = s.replace(/javascript\s*:/gi, "blocked-javascript:");
-  s = s.replace(/vbscript\s*:/gi, "blocked-vbscript:");
-  s = s.replace(/data\s*:\s*text\/html/gi, "blocked-data-html:");
+  let s = input.replace(/\0/g, "");
+  for (let pass = 0; pass < 8; pass++) {
+    const prev = s;
+    s = s.replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, "");
+    s = s.replace(/<iframe\b[^<]*(?:(?!<\/iframe>)<[^<]*)*<\/iframe>/gi, "");
+    s = s.replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, "");
+    s = s.replace(/<\/?(?:script|iframe|style|svg|object|embed|link|meta)\b[^>]*>/gi, "");
+    s = s.replace(/\bon\w+\s*=\s*(?:'[^']*'|"[^"]*"|[^\s>]+)/gi, "");
+    s = s.replace(/javascript\s*:/gi, "");
+    s = s.replace(/vbscript\s*:/gi, "");
+    s = s.replace(/data\s*:\s*text\/html/gi, "");
+    if (s === prev) break;
+  }
   return s;
 }
 

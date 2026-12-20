@@ -75,6 +75,7 @@ interface ProfileViewProps {
   registeredUsernames?: string[];
   registeredEmails?: string[];
   onLogout?: () => void;
+  onImmediateLogout?: () => void;
   onAccountDeleted?: (deletedUser: User) => void;
   posts?: Post[];
   products?: Product[];
@@ -95,6 +96,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   registeredUsernames = [],
   registeredEmails = [],
   onLogout,
+  onImmediateLogout,
   onAccountDeleted,
   posts = [],
   products = [],
@@ -1068,7 +1070,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       });
       if (res.ok) {
         setSessionsMsg('تم تسجيل الخروج من جميع الأجهزة الأخرى.');
-        if (onLogout) onLogout();
+        if (onImmediateLogout) onImmediateLogout();
+        else if (onLogout) onLogout();
       }
     } catch {
       setSessionsMsg('تعذر تسجيل الخروج من جميع الأجهزة حالياً.');

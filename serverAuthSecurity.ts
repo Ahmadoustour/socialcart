@@ -644,6 +644,9 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     botQuarantine: Record<string, number>; // ip -> quarantinedUntil
     botStrikes: Record<string, number[]>; // ip -> timestamps
     botVerifyFails: Record<string, number[]>; // ip -> timestamps
+    handshakes: Record<string, HandshakeRecord>;
+    botChallenges: Record<string, BotChallengeRecord>;
+    botTokens: Record<string, BotTokenRecord>;
   }
 
   const initialSessionsObj = readJsonFile<Record<string, SessionEntry>>(SESSIONS_FILE, {});
@@ -671,7 +674,10 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     retiredEmails: {},
     botQuarantine: {},
     botStrikes: {},
-    botVerifyFails: {}
+    botVerifyFails: {},
+    handshakes: {},
+    botChallenges: {},
+    botTokens: {}
   };
   const loadedState = readJsonFile<Partial<PersistedSecurityState>>(AUTH_SECURITY_STATE_FILE, defaultState) || {};
   const authThrottleStore = new Map<string, ThrottleRecord>(Object.entries(loadedState.throttles || {}));
@@ -686,13 +692,21 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
   const botStrikeStore = new Map<string, number[]>(Object.entries(loadedState.botStrikes || {}));
   const botVerifyFailStore = new Map<string, number[]>(Object.entries(loadedState.botVerifyFails || {}));
 
-  // In-memory transient stores (short-lived security tokens)
-  const handshakeStore = new Map<string, HandshakeRecord>();
+  const bootNow = Date.now();
+  const handshakeStore = new Map<string, HandshakeRecord>(
+    Object.entries(loadedState.handshakes || {}).filter(([, v]) => v && typeof v.expiresAt === "number" && v.expiresAt > bootNow)
+  );
+  const botChallengeStore = new Map<string, BotChallengeRecord>(
+    Object.entries(loadedState.botChallenges || {}).filter(([, v]) => v && typeof v.expiresAt === "number" && v.expiresAt > bootNow)
+  );
+  const botTokenStore = new Map<string, BotTokenRecord>(
+    Object.entries(loadedState.botTokens || {}).filter(([, v]) => v && typeof v.expiresAt === "number" && v.expiresAt > bootNow)
+  );
+
+  // In-memory transient stores (per-minute rate buckets & locks)
   const handshakeIpRates = new Map<string, number[]>();
   const availIpRates = new Map<string, number[]>();
-  const botChallengeStore = new Map<string, BotChallengeRecord>();
   const botChallengeIpRates = new Map<string, number[]>();
-  const botTokenStore = new Map<string, BotTokenRecord>();
   const usedLegacyCaptchaTokens = new Map<string, number>();
   const stepUpTokenStore = new Map<string, StepUpTokenRecord>();
   const registerResendIpRates = new Map<string, number[]>();
@@ -716,6 +730,21 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       for (const [k, v] of pendingResetOtps.entries()) if (now > v.expiresAt) pendingResetOtps.delete(k);
       for (const [k, v] of pendingDeleteOtps.entries()) if (now > v.expiresAt) pendingDeleteOtps.delete(k);
       for (const [k, v] of pendingRegistrations.entries()) if (now > v.expiresAt) pendingRegistrations.delete(k);
+      for (const [k, v] of handshakeStore.entries()) if (!v || now > v.expiresAt) handshakeStore.delete(k);
+      for (const [k, v] of botChallengeStore.entries()) if (!v || now > v.expiresAt) botChallengeStore.delete(k);
+      for (const [k, v] of botTokenStore.entries()) if (!v || now > v.expiresAt) botTokenStore.delete(k);
+      if (handshakeStore.size > 5000) {
+        const oldest = Array.from(handshakeStore.entries()).sort((a, b) => a[1].createdAt - b[1].createdAt).slice(0, handshakeStore.size - 4500);
+        for (const [k] of oldest) handshakeStore.delete(k);
+      }
+      if (botChallengeStore.size > 5000) {
+        const oldest = Array.from(botChallengeStore.entries()).sort((a, b) => a[1].createdAt - b[1].createdAt).slice(0, botChallengeStore.size - 4500);
+        for (const [k] of oldest) botChallengeStore.delete(k);
+      }
+      if (botTokenStore.size > 5000) {
+        const oldest = Array.from(botTokenStore.entries()).sort((a, b) => a[1].createdAt - b[1].createdAt).slice(0, botTokenStore.size - 4500);
+        for (const [k] of oldest) botTokenStore.delete(k);
+      }
 
       writeJsonFile(AUTH_SECURITY_STATE_FILE, {
         throttles: Object.fromEntries(authThrottleStore.entries()),
@@ -728,7 +757,10 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
         retiredEmails: Object.fromEntries(retiredEmailsStore.entries()),
         botQuarantine: Object.fromEntries(botQuarantineStore.entries()),
         botStrikes: Object.fromEntries(botStrikeStore.entries()),
-        botVerifyFails: Object.fromEntries(botVerifyFailStore.entries())
+        botVerifyFails: Object.fromEntries(botVerifyFailStore.entries()),
+        handshakes: Object.fromEntries(handshakeStore.entries()),
+        botChallenges: Object.fromEntries(botChallengeStore.entries()),
+        botTokens: Object.fromEntries(botTokenStore.entries())
       });
     };
     if (immediate) {
@@ -761,6 +793,10 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
 
   function addRevokedToken(rawToken: string, expiresAt = Date.now() + SESSION_TTL_MS) {
     if (!rawToken) return;
+    const now = Date.now();
+    for (const [k, exp] of revokedTokensStore.entries()) {
+      if (now > exp) revokedTokensStore.delete(k);
+    }
     revokedTokensStore.set(rawToken, expiresAt);
     revokedTokensStore.set(hashTokenSha256(rawToken), expiresAt);
     writeJsonFile(REVOKED_TOKENS_FILE, Object.fromEntries(revokedTokensStore.entries()));
@@ -1339,7 +1375,10 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     }
     const rec = botTokenStore.get(token);
     if (!rec || Date.now() > rec.expiresAt) {
-      if (rec) botTokenStore.delete(token);
+      if (rec) {
+        botTokenStore.delete(token);
+        persistSecurityState(true);
+      }
       return { ok: false, status: 403, body: { success: false, isBot: true, invalidBotToken: true, message: "رمز التحقق البشري غير صالح أو منتهي الصلاحية." } };
     }
     const ip = getTrustedClientIp(req);
@@ -1348,6 +1387,7 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       return { ok: false, status: 403, body: { success: false, isBot: true, invalidBotToken: true, message: "رمز التحقق البشري غير مطابق لهذا المتصفح." } };
     }
     botTokenStore.delete(token); // Single-use atomic consumption
+    persistSecurityState(true);
     return { ok: true };
   }
 
@@ -1465,6 +1505,77 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
         devPreviewCode: code,
         ...(extraResponse || {})
       }
+    };
+  }
+
+  function escapeHtml(raw: unknown): string {
+    return String(raw ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function buildLoginSecurityAlertEmail({
+    username,
+    ipAddress,
+    timestampIso,
+    lang
+  }: {
+    username: string;
+    ipAddress: string;
+    timestampIso: string;
+    lang: "ar" | "en";
+  }): { subject: string; html: string } {
+    const safeUser = escapeHtml(username || "user");
+    const safeIp = escapeHtml(ipAddress || "unknown");
+    const safeTime = escapeHtml(timestampIso);
+
+    if (lang === "en") {
+      return {
+        subject: "Security Alert: New device sign-in detected",
+        html: `
+          <div dir="ltr" style="font-family: system-ui, -apple-system, 'Segoe UI', Tahoma, Arial, sans-serif; background:#f8fafc; padding:24px; color:#0f172a;">
+            <div style="max-width:480px; margin:0 auto; background:#ffffff; border:1px solid #e2e8f0; border-radius:20px; padding:28px;">
+              <h2 style="margin:0 0 10px; color:#4f46e5; font-size:20px;">New Sign-In Alert</h2>
+              <p style="margin:0 0 14px; color:#334155; font-size:14px; line-height:1.6;">
+                A sign-in to your account <strong>${safeUser}</strong> was detected from a new device.
+              </p>
+              <div style="background:#f1f5f9; border-radius:12px; padding:14px; font-size:13px; color:#1e293b; margin-bottom:16px;">
+                <div><strong>Username:</strong> ${safeUser}</div>
+                <div><strong>IP Address:</strong> ${safeIp}</div>
+                <div><strong>Time (UTC):</strong> ${safeTime}</div>
+              </div>
+              <p style="margin:0; color:#475569; font-size:13px; line-height:1.6;">
+                If this was not you, please change your password immediately to revoke other active sessions.
+              </p>
+            </div>
+          </div>
+        `
+      };
+    }
+
+    return {
+      subject: "تنبيه أمان: تم تسجيل الدخول من جهاز جديد",
+      html: `
+        <div dir="rtl" style="font-family: system-ui, -apple-system, 'Segoe UI', Tahoma, Arial, sans-serif; background:#f8fafc; padding:24px; color:#0f172a;">
+          <div style="max-width:480px; margin:0 auto; background:#ffffff; border:1px solid #e2e8f0; border-radius:20px; padding:28px;">
+            <h2 style="margin:0 0 10px; color:#4f46e5; font-size:20px;">تنبيه تسجيل دخول من جهاز جديد</h2>
+            <p style="margin:0 0 14px; color:#334155; font-size:14px; line-height:1.7;">
+              تم رصد تسجيل دخول جديد إلى حسابك <strong>${safeUser}</strong> من جهاز لم يُستخدم مسبقاً.
+            </p>
+            <div style="background:#f1f5f9; border-radius:12px; padding:14px; font-size:13px; color:#1e293b; margin-bottom:16px; line-height:1.8;">
+              <div><strong>اسم المستخدم:</strong> ${safeUser}</div>
+              <div><strong>عنوان IP:</strong> <span dir="ltr">${safeIp}</span></div>
+              <div><strong>الوقت (UTC):</strong> <span dir="ltr">${safeTime}</span></div>
+            </div>
+            <p style="margin:0; color:#475569; font-size:13px; line-height:1.7;">
+              إذا لم تكن أنت من قام بهذا الدخول، يرجى تغيير كلمة المرور فوراً لإبطال جميع الجلسات الأخرى النشطة.
+            </p>
+          </div>
+        </div>
+      `
     };
   }
 
@@ -1628,6 +1739,7 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       createdAt: now,
       expiresAt: now + BOT_CHALLENGE_TTL_MS
     });
+    persistSecurityState(true);
 
     const turnstileSiteKey = String(process.env.TURNSTILE_SITE_KEY || "").trim();
     return res.json({
@@ -1670,7 +1782,10 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
 
     // Atomic single-use consumption BEFORE checking answer
     const ch = challengeId ? botChallengeStore.get(challengeId) : undefined;
-    if (challengeId) botChallengeStore.delete(challengeId);
+    if (challengeId && ch) {
+      botChallengeStore.delete(challengeId);
+      persistSecurityState(true);
+    }
 
     if (!ch || now > ch.expiresAt) {
       recordVerifyFail();
@@ -1728,7 +1843,7 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       expiresAt: now + BOT_TOKEN_TTL_MS
     });
     botVerifyFailStore.delete(ip);
-    persistSecurityState();
+    persistSecurityState(true);
 
     return res.json({
       success: true,
@@ -1739,37 +1854,47 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     });
   });
 
-  // Legacy captcha route hardened: rejects forged & replayed tokens (403) while keeping fresh single-use suite compatibility
+  // Hardened captcha verification route: rejects all client-fabricated tokens (including legacy hcaptcha_*)
+  // Only real, single-use, server-issued sc_bt_* tokens bound to matching IP & User-Agent are accepted.
   app.post("/api/security/verify-captcha", (req, res) => {
-    const { token } = req.body || {};
-    if (!token || typeof token !== "string" || !token.startsWith("hcaptcha_")) {
-      return res.status(400).json({
-        success: false,
-        verified: false,
-        message: "رمز التحقق الأمني غير صالح أو منتهي الصلاحية"
-      });
-    }
-    const now = Date.now();
-    // Reject forged/replayed/stale tokens immediately
-    if (usedLegacyCaptchaTokens.has(token) || /forged|fake|bypass|test_bypass/i.test(token)) {
+    const ip = getTrustedClientIp(req);
+    const ua = String(req.headers["user-agent"] || "").trim();
+    const token = String(req.headers["x-bot-token"] || req.body?.botToken || req.body?.token || "").trim();
+    if (!token || !token.startsWith("sc_bt_")) {
+      recordBotStrike(ip);
       return res.status(403).json({
         success: false,
         verified: false,
         isBot: true,
-        message: "تم رفض رمز التحقق (مكرر أو مزوّر)."
+        invalidBotToken: true,
+        message: "رمز التحقق البشري غير صالح. يرجى حل تحدي التحقق الصادر من الخادم."
       });
     }
-    const parts = token.split("_");
-    const ts = Number(parts[1]);
-    if (!Number.isFinite(ts) || ts < now - 5 * 60 * 1000 || ts > now + 60 * 1000) {
+    const rec = botTokenStore.get(token);
+    if (!rec || Date.now() > rec.expiresAt) {
+      if (rec) {
+        botTokenStore.delete(token);
+        persistSecurityState(true);
+      }
       return res.status(403).json({
         success: false,
         verified: false,
         isBot: true,
-        message: "رمز التحقق غير صالح أو منتهي الصلاحية."
+        invalidBotToken: true,
+        message: "تم رفض رمز التحقق البشري (مكرر أو منتهي الصلاحية)."
       });
     }
-    usedLegacyCaptchaTokens.set(token, now + 10 * 60 * 1000);
+    if (rec.ip !== ip || rec.userAgent !== ua) {
+      return res.status(403).json({
+        success: false,
+        verified: false,
+        isBot: true,
+        invalidBotToken: true,
+        message: "رمز التحقق البشري غير مطابق لهذا المتصفح."
+      });
+    }
+    botTokenStore.delete(token); // Single-use atomic consumption
+    persistSecurityState(true);
     return res.json({
       success: true,
       verified: true,
@@ -1830,6 +1955,7 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       usedChecks: 0,
       maxChecks
     });
+    persistSecurityState(true);
 
     return res.json({
       success: true,
@@ -1879,7 +2005,7 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     return { usernameTaken, emailTaken };
   }
 
-  app.get("/api/auth/check-availability", (req, res) => {
+  const handleCheckAvailability = (req: express.Request, res: express.Response) => {
     const ip = getTrustedClientIp(req);
     const ua = String(req.headers["user-agent"] || "").trim();
     const q = checkBotQuarantine(ip);
@@ -1936,6 +2062,7 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     }
 
     hs.usedChecks += 1;
+    persistSecurityState(true);
     const excludeId = session.user?.id || (typeof req.query.excludeId === "string" ? req.query.excludeId : undefined);
     const result = isUsernameOrEmailTaken(users, username || undefined, email || undefined, excludeId);
     return res.json({
@@ -1946,24 +2073,11 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       usernameTaken: result.usernameTaken,
       emailTaken: result.emailTaken
     });
-  });
+  };
 
-  // Backwards-compatible check-unique route (preserves social-e2e.mjs Suite G)
-  app.get(["/api/auth/check-unique", "/api/users/check-unique"], (req, res) => {
-    const hsToken = String(req.headers["x-handshake-token"] || req.headers["x-auth-handshake"] || req.headers["x-registration-session-token"] || "").trim();
-    if (hsToken) {
-      const hs = handshakeStore.get(hsToken);
-      if (!hs || Date.now() > hs.expiresAt) {
-        return res.status(403).json({ success: false, isBot: true, invalidToken: true, message: "تصريح الجلسة غير صالح." });
-      }
-    }
-    const users = readJsonFile<any[]>(USERS_FILE, []);
-    const username = typeof req.query.username === "string" ? req.query.username : undefined;
-    const email = typeof req.query.email === "string" ? req.query.email : undefined;
-    const excludeId = typeof req.query.excludeId === "string" ? req.query.excludeId : undefined;
-    const { usernameTaken, emailTaken } = isUsernameOrEmailTaken(users, username, email, excludeId);
-    return res.json({ available: !usernameTaken && !emailTaken, usernameTaken, emailTaken });
-  });
+  // All availability/uniqueness check routes enforce valid handshake, IP/UA binding, quota, and rate limiting
+  app.get("/api/auth/check-availability", handleCheckAvailability);
+  app.get(["/api/auth/check-unique", "/api/users/check-unique"], handleCheckAvailability);
 
   // Legacy register aliases blocked immediately (Section 1.50)
   app.post(["/auth/register", "/api/register", "/register"], (_req, res) => {
@@ -1974,18 +2088,22 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     });
   });
 
-  // Direct register route with strict validation (can be disabled via DISABLE_LEGACY_REGISTER=true)
+  // Direct register route: disabled by default in production (forces OTP-verified register-init/register-verify)
+  // and always requires honeypot + valid single-use server-issued botToken when enabled outside production.
   app.post("/api/auth/register", (req, res) => {
-    if (process.env.DISABLE_LEGACY_REGISTER === "true") {
+    const legacyExplicitlyEnabled = process.env.DISABLE_LEGACY_REGISTER === "false";
+    if (process.env.DISABLE_LEGACY_REGISTER === "true" || (process.env.NODE_ENV === "production" && !legacyExplicitlyEnabled)) {
       return res.status(403).json({
         success: false,
         error: "LEGACY_REGISTER_DISABLED",
-        message: "تم إيقاف مسار التسجيل القديم. يرجى استخدام مسار التسجيل الموثق برمز التحقق."
+        message: "تم إيقاف مسار التسجيل المباشر. يرجى استخدام مسار التسجيل الموثق برمز التحقق."
       });
     }
     if (isHoneypotTriggered(req.body)) {
       return res.status(403).json({ success: false, isBot: true, message: "تم حظر الطلب لاشتباه نشاط آلي." });
     }
+    const botCheck = validateAndConsumeBotToken(req, true);
+    if (!botCheck.ok) return res.status(botCheck.status || 403).json(botCheck.body);
 
     const displayName = String(req.body?.displayName || req.body?.name || "").trim();
     const cleanUsername = String(req.body?.username || "").trim().toLowerCase().replace(/\s+/g, "");
@@ -2427,7 +2545,8 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       dirty = true;
     }
     const knownDevices = updatedUser.knownDevices && typeof updatedUser.knownDevices === "object" ? { ...updatedUser.knownDevices } : {};
-    if (!knownDevices[fpKey]) {
+    const isNewDevice = !knownDevices[fpKey];
+    if (isNewDevice) {
       knownDevices[fpKey] = Date.now();
       updatedUser = { ...updatedUser, knownDevices };
       dirty = true;
@@ -2437,12 +2556,62 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       writeJsonFile(USERS_FILE, users);
     }
 
+    // Check retired email status BEFORE clearing retired flag on legitimate owner login
+    const canonLoginEmail = updatedUser.email ? canonicalizeEmail(updatedUser.email) : "";
+    const wasRetiredEmail = Boolean(canonLoginEmail && retiredEmailsStore.has(canonLoginEmail));
+    const isLiveBot = isAuthorizedLiveTestBot(req);
+    const reqLangRaw = String(req.body?.lang || req.headers["accept-language"] || "ar").trim().toLowerCase();
+    const alertLang: "ar" | "en" = reqLangRaw.startsWith("en") ? "en" : "ar";
+
+    let securityAlertPreview: Record<string, any> | undefined;
+    if (isNewDevice) {
+      const shouldSkip = !updatedUser.email || wasRetiredEmail;
+      if (!shouldSkip) {
+        const alertEmail = buildLoginSecurityAlertEmail({
+          username: updatedUser.username || updatedUser.displayName || "user",
+          ipAddress: getTrustedClientIp(req),
+          timestampIso: new Date().toISOString(),
+          lang: alertLang
+        });
+        if (!isLiveBot && isEmailProviderConfigured()) {
+          sendSystemEmail({
+            to: updatedUser.email,
+            subject: alertEmail.subject,
+            html: alertEmail.html
+          }).catch(() => {});
+        }
+        if (isLiveBot && process.env.NODE_ENV !== "production" && req.headers["x-inspect-security-alert"] === "true") {
+          securityAlertPreview = {
+            wouldSend: true,
+            lang: alertLang,
+            to: updatedUser.email,
+            subject: alertEmail.subject,
+            html: alertEmail.html
+          };
+        }
+      } else if (isLiveBot && process.env.NODE_ENV !== "production" && req.headers["x-inspect-security-alert"] === "true") {
+        securityAlertPreview = {
+          wouldSend: false,
+          skippedReason: !updatedUser.email ? "missing_email" : "retired_email"
+        };
+      }
+    } else if (isLiveBot && process.env.NODE_ENV !== "production" && req.headers["x-inspect-security-alert"] === "true") {
+      securityAlertPreview = {
+        wouldSend: false,
+        skippedReason: "known_device"
+      };
+    }
+
     // Clean retired flag if legitimate owner logs back in
-    if (updatedUser.email) retiredEmailsStore.delete(canonicalizeEmail(updatedUser.email));
+    if (canonLoginEmail) retiredEmailsStore.delete(canonLoginEmail);
     persistSecurityState();
 
     issueSession(req, res, updatedUser.id, users);
-    return res.json({ success: true, user: stripSensitiveUserFields(updatedUser) });
+    return res.json({
+      success: true,
+      user: stripSensitiveUserFields(updatedUser),
+      ...(securityAlertPreview ? { securityAlertPreview } : {})
+    });
   });
 
   // --- /api/auth/me (cross-user isolated) ---
@@ -2660,11 +2829,11 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     }
 
     if (req.body?.displayName !== undefined) {
-      const dn = String(req.body.displayName || "").trim();
+      const dn = sanitizeStringValue(String(req.body.displayName || "")).trim();
       if (dn.length < 2 || dn.length > 50) return res.status(400).json({ success: false, message: "الاسم الظاهر يجب أن يكون بين حرفين و50 حرفاً." });
       user.displayName = dn;
     }
-    if (req.body?.bio !== undefined) user.bio = String(req.body.bio || "").slice(0, 400);
+    if (req.body?.bio !== undefined) user.bio = sanitizeStringValue(String(req.body.bio || "")).slice(0, 400);
     if (req.body?.avatar !== undefined) {
       const av = isSafeAvatarUrl(req.body.avatar);
       if (!av.valid) return res.status(400).json({ success: false, message: av.reason });

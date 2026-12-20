@@ -220,7 +220,10 @@ async function req(base, method, endpoint, body = undefined, headers = {}) {
 }
 
 async function registerApiUser(base, u, headers = {}) {
-  const res = await req(base, 'POST', '/api/auth/register', u, headers);
+  const res = await req(base, 'POST', '/api/auth/register', u, {
+    'x-live-test-secret': TEST_SECRET,
+    ...headers
+  });
   const cookie = extractCookie(res.res, 'sc_session');
   const keyring = extractCookie(res.res, 'sc_keyring');
   return { ...res, cookie, keyring, user: res.json?.user };
@@ -363,8 +366,14 @@ async function runDevSuite(base, getLogs = () => '') {
   // SECTION 1: Handshake, Availability, Validation, Registration & Email OTP
   // =========================================================================
   const noHs = await req(base, 'GET', `/api/auth/check-availability?username=free_${runId}`);
-  record('1.1', 1, noHs.status === 403 && noHs.json?.isBot === true,
-    'منع فحص التوفر بدون تصريح Handshake', `HTTP ${noHs.status}`);
+  const noHsAlias1 = await req(base, 'GET', `/api/auth/check-unique?username=free_${runId}`);
+  const noHsAlias2 = await req(base, 'GET', `/api/users/check-unique?username=free_${runId}`);
+  record('1.1', 1,
+    noHs.status === 403 && noHs.json?.isBot === true &&
+    noHsAlias1.status === 403 && noHsAlias1.json?.isBot === true &&
+    noHsAlias2.status === 403 && noHsAlias2.json?.isBot === true,
+    'منع فحص التوفر بدون تصريح Handshake عبر جميع المسارات البديلة',
+    `${noHs.status},${noHsAlias1.status},${noHsAlias2.status}`);
 
   const fakeHs1 = await req(base, 'GET', `/api/auth/check-availability?username=free_${runId}`, undefined, { 'x-handshake-token': 'sc_hs_fake' });
   const fakeHs2 = await req(base, 'GET', `/api/auth/check-availability?username=free_${runId}`, undefined, { 'x-registration-session-token': 'sc_hs_fake2' });
@@ -416,16 +425,17 @@ async function runDevSuite(base, getLogs = () => '') {
     'إيقاف مسارات التسجيل القديمة الثلاثة فوراً (403 LEGACY_REGISTER_DISABLED)',
     [l1, l2, l3].map(r => r.status).join(','));
 
-  // 1.16–1.23 Field validation on /api/auth/register
-  const rShortDn = await req(base, 'POST', '/api/auth/register', { displayName: 'A', username: `dn1_${runId}`, email: `dn1_${runId}@gmail.com`, password: 'StrongPassword#123' });
-  const rLongDn = await req(base, 'POST', '/api/auth/register', { displayName: 'A'.repeat(51), username: `dn2_${runId}`, email: `dn2_${runId}@gmail.com`, password: 'StrongPassword#123' });
+  // 1.16–1.23 Field validation on /api/auth/register (requires botToken or authorized live test header)
+  const rNoBot = await req(base, 'POST', '/api/auth/register', { displayName: 'No Bot', username: `dnbot_${runId}`, email: `dnbot_${runId}@gmail.com`, password: 'StrongPassword#123' });
+  const rShortDn = await req(base, 'POST', '/api/auth/register', { displayName: 'A', username: `dn1_${runId}`, email: `dn1_${runId}@gmail.com`, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET });
+  const rLongDn = await req(base, 'POST', '/api/auth/register', { displayName: 'A'.repeat(51), username: `dn2_${runId}`, email: `dn2_${runId}@gmail.com`, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET });
   const rMinDn = await registerApiUser(base, { id: 'client_spoof_id', displayName: 'AB', username: `dn3_${runId}`, email: `dn3_${runId}@gmail.com`, password: 'StrongPassword#123' });
   const rMaxDn = await registerApiUser(base, { displayName: 'م'.repeat(50), username: `dn4_${runId}`, email: `dn4_${runId}@gmail.com`, password: 'StrongPassword#123' });
   record('1.16/1.51/1.67', 1,
-    rShortDn.status === 400 && rLongDn.status === 400 && rMinDn.status === 201 && rMaxDn.status === 201 &&
+    rNoBot.status === 403 && rShortDn.status === 400 && rLongDn.status === 400 && rMinDn.status === 201 && rMaxDn.status === 201 &&
     rMinDn.user?.id !== 'client_spoof_id' && /^usr_[0-9a-f-]{36}$/i.test(rMinDn.user?.id || ''),
-    'حدود الاسم الظاهر (2-50) وسلطة الخادم على معرّف UUIDv4',
-    `short=${rShortDn.status}, long=${rLongDn.status}, min=${rMinDn.status}, max=${rMaxDn.status}, id=${rMinDn.user?.id}`);
+    'إلزام التحقق البشري وحدود الاسم الظاهر (2-50) وسلطة الخادم على معرّف UUIDv4',
+    `noBot=${rNoBot.status}, short=${rShortDn.status}, long=${rLongDn.status}, min=${rMinDn.status}, max=${rMaxDn.status}, id=${rMinDn.user?.id}`);
 
   // 1.17 Duplicate displayName allowed
   const rDupDn = await registerApiUser(base, { displayName: 'AB', username: `dn5_${runId}`, email: `dn5_${runId}@gmail.com`, password: 'StrongPassword#123' });
@@ -434,14 +444,14 @@ async function runDevSuite(base, getLogs = () => '') {
 
   // 1.18–1.19 Bad & reserved usernames
   const badUsers = await Promise.all(['ab', 'a'.repeat(26), 'a b', '.abc', 'abc_', 'a..b', 'a__b', 'admin', 'root', 'system', 'socialcart', 'fairshare', 'usr_99', 'sub_99']
-    .map((u, i) => req(base, 'POST', '/api/auth/register', { displayName: 'Test User', username: u, email: `bu_${i}_${runId}@gmail.com`, password: 'StrongPassword#123' })));
+    .map((u, i) => req(base, 'POST', '/api/auth/register', { displayName: 'Test User', username: u, email: `bu_${i}_${runId}@gmail.com`, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET })));
   record('1.18/1.19', 1, badUsers.every(r => r.status === 400),
     'رفض صيغ اسم المستخدم المخالفة والأسماء المحجوزة ومعرّفات النظام',
     `failed=${badUsers.filter(r => r.status !== 400).length}/${badUsers.length}`);
 
   // 1.20 / 1.23 Bad & disposable emails
   const badEmails = await Promise.all(['a@b.c', 'a..b@gmail.com', 'a@b..com', 'a@.b.com', 'x@mailinator.com', 'x@tempmail.com', 'x@yopmail.com']
-    .map((e, i) => req(base, 'POST', '/api/auth/register', { displayName: 'Test User', username: `be_${i}_${runId}`, email: e, password: 'StrongPassword#123' })));
+    .map((e, i) => req(base, 'POST', '/api/auth/register', { displayName: 'Test User', username: `be_${i}_${runId}`, email: e, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET })));
   const goodUni = await registerApiUser(base, { displayName: 'Uni User', username: `uni_${runId}`, email: `uni_${runId}@university.edu`, password: 'StrongPassword#123' });
   record('1.20/1.23', 1, badEmails.every(r => r.status === 400) && goodUni.status === 201,
     'رفض الإيميلات غير الصالحة والمؤقتة وقبول النطاقات الجامعية/الشرعية',
@@ -454,18 +464,18 @@ async function runDevSuite(base, getLogs = () => '') {
       username: i === 6 ? `wpuser${runId}` : `wp_${i}_${runId}`,
       email: i === 7 ? `wpprefix${runId}@gmail.com` : `wp_${i}_${runId}@gmail.com`,
       password: pw
-    })));
+    }, { 'x-live-test-secret': TEST_SECRET })));
   record('1.22', 1, weakPws.every(r => r.status === 400),
     'رفض كلمات السر الضعيفة/القصيرة/الطويلة/الشائعة/المحتوية على الاسم أو البريد',
     weakPws.map(r => r.status).join(','));
 
   // 1.24–1.27 Duplicates + Gmail canonicalization (non-Gmail dots preserved)
   const gBase = await registerApiUser(base, { displayName: 'Gmail Base', username: `gbase_${runId}`, email: `alpha.beta.${runId}@gmail.com`, password: 'StrongPassword#123' });
-  const gDupExact = await req(base, 'POST', '/api/auth/register', { displayName: 'Dup', username: `gbase_${runId}`, email: `alpha.beta.${runId}@gmail.com`, password: 'StrongPassword#123' });
-  const gDupCase = await req(base, 'POST', '/api/auth/register', { displayName: 'Dup', username: ` GBASE_${runId} `, email: ` ALPHA.BETA.${runId}@GMAIL.COM `, password: 'StrongPassword#123' });
-  const gDupDot = await req(base, 'POST', '/api/auth/register', { displayName: 'Dup', username: `gdot_${runId}`, email: `alphabeta${runId}@gmail.com`, password: 'StrongPassword#123' });
-  const gDupPlus = await req(base, 'POST', '/api/auth/register', { displayName: 'Dup', username: `gplus_${runId}`, email: `alpha.beta.${runId}+tag@gmail.com`, password: 'StrongPassword#123' });
-  const gDupAlt = await req(base, 'POST', '/api/auth/register', { displayName: 'Dup', username: `galt_${runId}`, email: `alpha.beta.${runId}@googlemail.com`, password: 'StrongPassword#123' });
+  const gDupExact = await req(base, 'POST', '/api/auth/register', { displayName: 'Dup', username: `gbase_${runId}`, email: `alpha.beta.${runId}@gmail.com`, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET });
+  const gDupCase = await req(base, 'POST', '/api/auth/register', { displayName: 'Dup', username: ` GBASE_${runId} `, email: ` ALPHA.BETA.${runId}@GMAIL.COM `, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET });
+  const gDupDot = await req(base, 'POST', '/api/auth/register', { displayName: 'Dup', username: `gdot_${runId}`, email: `alphabeta${runId}@gmail.com`, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET });
+  const gDupPlus = await req(base, 'POST', '/api/auth/register', { displayName: 'Dup', username: `gplus_${runId}`, email: `alpha.beta.${runId}+tag@gmail.com`, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET });
+  const gDupAlt = await req(base, 'POST', '/api/auth/register', { displayName: 'Dup', username: `galt_${runId}`, email: `alpha.beta.${runId}@googlemail.com`, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET });
   const oDot1 = await registerApiUser(base, { displayName: 'Out1', username: `out1_${runId}`, email: `a.b.${runId}@outlook.com`, password: 'StrongPassword#123' });
   const oDot2 = await registerApiUser(base, { displayName: 'Out2', username: `out2_${runId}`, email: `ab${runId}@outlook.com`, password: 'StrongPassword#123' });
   record('1.24-1.27', 1,
@@ -478,7 +488,7 @@ async function runDevSuite(base, getLogs = () => '') {
   const raceEmail = `race_${runId}@gmail.com`;
   const raceUser = `race_${runId}`;
   const raceRes = await Promise.all([1, 2, 3, 4].map(() =>
-    req(base, 'POST', '/api/auth/register', { displayName: 'Race User', username: raceUser, email: raceEmail, password: 'StrongPassword#123' })
+    req(base, 'POST', '/api/auth/register', { displayName: 'Race User', username: raceUser, email: raceEmail, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET })
   ));
   record('1.28', 1, raceRes.filter(r => r.status === 201).length === 1 && raceRes.filter(r => r.status === 409).length === 3,
     'حماية سباق التسجيل المتزامن (4 طلبات متوازية -> 1 نجاح و3 تعارض)',
@@ -905,7 +915,7 @@ async function runDevSuite(base, getLogs = () => '') {
   // 4.6 / 4.10 Pending 15-min lock on target email + unverified routes OTP to new email
   const targetNewEmail = `ema.target.${runId}@gmail.com`;
   const eReqOk = await req(base, 'POST', '/api/auth/change-email/request-otp', { newEmail: targetNewEmail, password: 'StrongPassword#123' }, { Cookie: emA.cookie });
-  const emCBlocked = await req(base, 'POST', '/api/auth/register', { displayName: 'BlockMe', username: `emc_${runId}`, email: `ematarget${runId}@gmail.com`, password: 'StrongPassword#123' });
+  const emCBlocked = await req(base, 'POST', '/api/auth/register', { displayName: 'BlockMe', username: `emc_${runId}`, email: `ematarget${runId}@gmail.com`, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET });
   const emBMismatch = await req(base, 'POST', '/api/auth/change-email/confirm', { newEmail: `other_${runId}@gmail.com`, otpCode: eReqOk.json?.devPreviewCode }, { Cookie: emA.cookie });
   const emConfirmOk = await req(base, 'POST', '/api/auth/change-email/confirm', { newEmail: targetNewEmail, otpCode: eReqOk.json?.devPreviewCode }, { Cookie: emA.cookie });
   record('4.6/4.9/4.10/4.12', 4,
@@ -1197,13 +1207,16 @@ async function runDevSuite(base, getLogs = () => '') {
     'تحدي SVG فريد بمسارات <path> فقط وحظر الاستجابة السريعة/نقص telemetry/المعرّف الوهمي',
     `unique=${svg1 !== svg2}, fast=${botFast.status}, noTel=${botNoTel.status}, missing=${botMissing.status}`);
 
-  // 6.4 Single-use captcha replay
+  // 6.4 Reject forged client-generated hcaptcha_* and invalid sc_bt_* tokens
   const capTok = `hcaptcha_${Date.now()}_full${runId}`;
   const c1 = await req(base, 'POST', '/api/security/verify-captcha', { token: capTok });
-  const c2 = await req(base, 'POST', '/api/security/verify-captcha', { token: capTok });
+  const c2 = await req(base, 'POST', '/api/security/verify-captcha', { token: 'sc_bt_forged_xyz' });
   const cForged = await req(base, 'POST', '/api/security/verify-captcha', { token: 'hcaptcha_forged_xyz' });
-  record('6.4', 6, c1.status === 200 && c2.status === 403 && cForged.status === 403,
-    'أحادية استخدام رمز التحقق البشري ورفض الرموز المزوّرة والمكررة', `${c1.status},${c2.status},${cForged.status}`);
+  record('6.4', 6,
+    c1.status === 403 && c2.status === 403 && cForged.status === 403 &&
+    c1.json?.invalidBotToken === true && c2.json?.invalidBotToken === true,
+    'رفض جميع رموز التحقق المصنّعة محلياً (hcaptcha_*) والرموز المزوّرة (sc_bt_*)',
+    `${c1.status},${c2.status},${cForged.status}`);
 
   // 6.3-rl bot-challenge 20/min IP rate limit & 6.8 verify-bot-challenge 8-fail IP lockout
   const bcRlIp = { 'X-Forwarded-For': '198.51.100.77' };
@@ -1512,9 +1525,283 @@ async function runDevSuite(base, getLogs = () => '') {
   record('4.20', 4, vEmHp.status === 403 && vEmHp.json?.isBot === true && vEmMismatch.status === 400,
     'حماية المسار البديل /api/auth/verify-email-change من مصيدة البوت وعدم تطابق البريد الجديد',
     `hp=${vEmHp.status}, mismatch=${vEmMismatch.status}`);
+
+  // 1.11 Owner checking their own email via check-availability does NOT conflict with self
+  const ownHs = await req(base, 'POST', '/api/auth/handshake', {});
+  const ownAvail = await req(base, 'GET', `/api/auth/check-availability?email=${encodeURIComponent(suEmU.user.email)}`, undefined, {
+    Cookie: suEmU.cookie,
+    'x-handshake-token': ownHs.json?.handshakeToken || ''
+  });
+  record('1.11', 1, ownAvail.status === 200 && ownAvail.json?.emailTaken === false,
+    'عدم تعارض البريد مع نفسه عند فحص المالك لبريده عبر check-availability',
+    `status=${ownAvail.status}, emailTaken=${ownAvail.json?.emailTaken}`);
+
+  // 2.60 Local HTTP cookie attributes (HttpOnly, Path=/, SameSite=Lax, no Partitioned)
+  const localLogin = await req(base, 'POST', '/api/auth/login', {
+    identifier: suEmU.user.username,
+    password: 'EmSu#Password1'
+  });
+  const localSc = getAllSetCookies(localLogin.res).find(c => c.startsWith('sc_session=')) || '';
+  record('2.60', 2,
+    localSc.includes('HttpOnly') && localSc.includes('Path=/') && localSc.includes('SameSite=Lax') && !localSc.includes('Partitioned'),
+    'سمات كوكي الجلسة على اتصال HTTP المحلي (HttpOnly, Path=/, SameSite=Lax بدون Partitioned)',
+    localSc.split(';').slice(1).join(';').trim());
+
+  // 2.15 / 2.47 New-device login security alert email (Arabic, English, HTML escape, UTC, no old 2FA advice, repeat skip, retired skip)
+  const alUser = await registerApiUser(base, {
+    displayName: 'Alert User',
+    username: `al_<x>_${runId}`.replace('<x>', 'u'),
+    email: `alert_${runId}@gmail.com`,
+    password: 'Alert#Password1'
+  });
+  const alNewDevAr = await req(base, 'POST', '/api/auth/login', {
+    identifier: alUser.user.username,
+    password: 'Alert#Password1',
+    lang: 'ar'
+  }, {
+    'x-live-test-secret': TEST_SECRET,
+    'x-inspect-security-alert': 'true',
+    'User-Agent': 'NewDeviceBrowserAr/1.0',
+    'X-Forwarded-For': '203.0.113.<script>alert(1)</script>'
+  });
+  const alRepeatSame = await req(base, 'POST', '/api/auth/login', {
+    identifier: alUser.user.username,
+    password: 'Alert#Password1',
+    lang: 'ar'
+  }, {
+    'x-live-test-secret': TEST_SECRET,
+    'x-inspect-security-alert': 'true',
+    'User-Agent': 'NewDeviceBrowserAr/1.0',
+    'X-Forwarded-For': '203.0.113.<script>alert(1)</script>'
+  });
+  const alNewDevEn = await req(base, 'POST', '/api/auth/login', {
+    identifier: alUser.user.username,
+    password: 'Alert#Password1',
+    lang: 'en'
+  }, {
+    'x-live-test-secret': TEST_SECRET,
+    'x-inspect-security-alert': 'true',
+    'User-Agent': 'NewDeviceBrowserEn/2.0',
+    'X-Forwarded-For': '198.51.100.42'
+  });
+  const arPrev = alNewDevAr.json?.securityAlertPreview || {};
+  const enPrev = alNewDevEn.json?.securityAlertPreview || {};
+  const arHtml = String(arPrev.html || '');
+  const enHtml = String(enPrev.html || '');
+  record('2.15/2.47', 2,
+    arPrev.wouldSend === true &&
+    arHtml.includes(alUser.user.username) &&
+    !arHtml.includes('<script>') &&
+    arHtml.includes('&lt;script&gt;') &&
+    arHtml.includes('UTC') &&
+    !/2FA|قفل التطبيق/i.test(arHtml) &&
+    alRepeatSame.json?.securityAlertPreview?.wouldSend === false &&
+    alRepeatSame.json?.securityAlertPreview?.skippedReason === 'known_device' &&
+    enPrev.wouldSend === true &&
+    enHtml.includes('198.51.100.42') &&
+    enHtml.includes('UTC') &&
+    !/2FA|app lock/i.test(enHtml),
+    'تنبيه الدخول من جهاز جديد (عربي/إنجليزي، تعقيم HTML، توقيت UTC، عدم التكرار لنفس الجهاز، وغياب نصيحة 2FA القديمة)',
+    `ar=${arPrev.wouldSend}, escaped=${arHtml.includes('&lt;script&gt;')}, repeat=${alRepeatSame.json?.securityAlertPreview?.skippedReason}, en=${enPrev.wouldSend}`);
+
+  // 2.6 Explicit rejection of login with old replaced email
+  const r26 = await registerVerifiedApiUser(base, {
+    displayName: 'RetiredLogin',
+    username: `r26_${runId}`,
+    email: `r26_old_${runId}@gmail.com`,
+    password: 'R26#StrongPassword1'
+  }, { 'X-Forwarded-For': '198.51.100.200' });
+  const r26NewEmail = `r26_new_${runId}@gmail.com`;
+  const r26Send = await req(base, 'POST', '/api/auth/send-email-change-otp', {
+    newEmail: r26NewEmail,
+    password: 'R26#StrongPassword1'
+  }, { Cookie: r26.cookie, 'x-live-test-secret': TEST_SECRET, 'X-Forwarded-For': '198.51.100.200' });
+  const r26Ver = await req(base, 'POST', '/api/auth/verify-email-change', {
+    newEmail: r26NewEmail,
+    otpCode: r26Send.json?.devPreviewCode || ''
+  }, { Cookie: r26.cookie, 'X-Forwarded-For': '198.51.100.200' });
+  const r26OldLogin = await req(base, 'POST', '/api/auth/login', {
+    identifier: `r26_old_${runId}@gmail.com`,
+    password: 'R26#StrongPassword1'
+  }, { 'X-Forwarded-For': '198.51.100.201' });
+  const r26NewLogin = await req(base, 'POST', '/api/auth/login', {
+    identifier: r26NewEmail,
+    password: 'R26#StrongPassword1'
+  }, { 'X-Forwarded-For': '198.51.100.201' });
+  record('2.6', 2,
+    r26Send.status === 200 && r26Ver.status === 200 && r26OldLogin.status === 401 && r26NewLogin.status === 200,
+    'رفض الدخول بالإيميل القديم المستبدل وقبول الإيميل الجديد فقط',
+    `send=${r26Send.status}, ver=${r26Ver.status}, old=${r26OldLogin.status}, new=${r26NewLogin.status}`);
+
+  // 2.7 Deleted account login rejected both BEFORE and with old password AFTER re-registration
+  const r27 = await registerVerifiedApiUser(base, {
+    displayName: 'DelReReg',
+    username: `r27_${runId}`,
+    email: `r27_${runId}@gmail.com`,
+    password: 'R27#OldPassword1'
+  }, { 'X-Forwarded-For': '198.51.100.202' });
+  const r27OtpReq = await req(base, 'POST', '/api/auth/delete-account/request-otp', {
+    userId: r27.user.id,
+    password: 'R27#OldPassword1'
+  }, { 'x-live-test-secret': TEST_SECRET, 'X-Forwarded-For': '198.51.100.202' });
+  const r27Del = await req(base, 'POST', '/api/auth/delete-account', {
+    userId: r27.user.id,
+    password: 'R27#OldPassword1',
+    otpCode: r27OtpReq.json?.devPreviewCode || ''
+  }, { 'X-Forwarded-For': '198.51.100.202' });
+  const r27Before = await req(base, 'POST', '/api/auth/login', {
+    identifier: r27.user.username,
+    password: 'R27#OldPassword1'
+  }, { 'X-Forwarded-For': '198.51.100.202' });
+  const r27ReReg = await registerApiUser(base, {
+    displayName: 'DelReRegNew',
+    username: r27.user.username,
+    email: r27.user.email,
+    password: 'R27#NewPassword2'
+  }, { 'X-Forwarded-For': '198.51.100.203' });
+  const r27AfterOldPw = await req(base, 'POST', '/api/auth/login', {
+    identifier: r27.user.username,
+    password: 'R27#OldPassword1'
+  }, { 'X-Forwarded-For': '198.51.100.202' });
+  const r27AfterNewPw = await req(base, 'POST', '/api/auth/login', {
+    identifier: r27.user.username,
+    password: 'R27#NewPassword2'
+  }, { 'X-Forwarded-For': '198.51.100.202' });
+  record('2.7', 2,
+    r27Del.status === 200 && r27Before.status === 401 && r27ReReg.status === 201 &&
+    r27ReReg.user?.id !== r27.user.id && r27AfterOldPw.status === 401 && r27AfterNewPw.status === 200,
+    'رفض الدخول لحساب محذوف قبل إعادة التسجيل وبكلمة السر القديمة بعد إعادة التسجيل',
+    `del=${r27Del.status}, before=${r27Before.status}, newId=${r27ReReg.user?.id !== r27.user.id}, oldAfter=${r27AfterOldPw.status}, newAfter=${r27AfterNewPw.status}`);
+
+  // 2.45 update-profile exact-ID mismatch (403), missing password (403), and password throttle (429)
+  const r45a = await registerApiUser(base, { displayName: 'UpA', username: `r45a_${runId}`, email: `r45a_${runId}@gmail.com`, password: 'R45#StrongPassword1' }, { 'X-Forwarded-For': '198.51.100.204' });
+  const r45b = await registerApiUser(base, { displayName: 'UpB', username: `r45b_${runId}`, email: `r45b_${runId}@gmail.com`, password: 'R45#StrongPassword1' }, { 'X-Forwarded-For': '198.51.100.205' });
+  const r45CrossUid = await req(base, 'POST', '/api/auth/update-profile', { userId: r45b.user.id, displayName: 'Hijack' }, { Cookie: r45a.cookie });
+  const r45CrossId = await req(base, 'POST', '/api/auth/update-profile', { id: r45b.user.id, displayName: 'Hijack2' }, { Cookie: r45a.cookie });
+  const r45NoPw = await req(base, 'POST', '/api/auth/update-profile', { username: `r45a_new_${runId}` }, { Cookie: r45a.cookie });
+  let r45Locked = false;
+  for (let i = 0; i < 6; i++) {
+    const rr = await req(base, 'POST', '/api/auth/update-profile', { username: `r45a_try_${runId}`, currentPassword: 'WrongPassword!' }, { Cookie: r45a.cookie, 'X-Forwarded-For': `198.51.100.${210 + i}` });
+    if (rr.status === 429) { r45Locked = true; break; }
+  }
+  record('2.45', 2,
+    r45CrossUid.status === 403 && r45CrossId.status === 403 &&
+    r45NoPw.status === 403 && r45NoPw.json?.requiresPassword === true && r45Locked,
+    'ضوابط update-profile للمطابقة الدقيقة للمعرّف وإلزام كلمة السر وقفل المحاولات',
+    `crossUid=${r45CrossUid.status}, crossId=${r45CrossId.status}, noPw=${r45NoPw.status}/${r45NoPw.json?.requiresPassword}, locked=${r45Locked}`);
+
+  // 2.46 Explicit progressive backoff curve, lockout, and clearing only successful user's fail target
+  const r46Vic = await registerApiUser(base, { displayName: 'BfVic', username: `r46v_${runId}`, email: `r46v_${runId}@gmail.com`, password: 'R46#VictimPass1' }, { 'X-Forwarded-For': '198.51.100.218' });
+  const r46Atk = await registerApiUser(base, { displayName: 'BfAtk', username: `r46a_${runId}`, email: `r46a_${runId}@gmail.com`, password: 'R46#AttackerPass1' }, { 'X-Forwarded-For': '198.51.100.219' });
+  const r46Fails = [];
+  for (let i = 1; i <= 5; i++) {
+    r46Fails.push(await req(base, 'POST', '/api/auth/login', { identifier: r46Vic.user.username, password: 'Wrong' }, { 'X-Forwarded-For': '198.51.100.220' }));
+  }
+  const r46AtkOk = await req(base, 'POST', '/api/auth/login', { identifier: r46Atk.user.username, password: 'R46#AttackerPass1' }, { 'X-Forwarded-For': '198.51.100.220' });
+  const r46VicAfter = await req(base, 'POST', '/api/auth/login', { identifier: r46Vic.user.username, password: 'R46#VictimPass1' }, { 'X-Forwarded-For': '198.51.100.220' });
+  const b2 = Number(r46Fails[1].json?.backoffSeconds || 0);
+  const b3 = Number(r46Fails[2].json?.backoffSeconds || 0);
+  record('2.46', 2,
+    r46Fails[0].status === 401 && r46Fails[1].json?.requiresCaptcha === true && b2 >= 1 && b3 >= b2 &&
+    r46Fails[4].status === 429 && r46AtkOk.status === 200 && r46VicAfter.status === 429,
+    'التأخير التصاعدي والقفل وتصفية فشل المستخدم الناجح فقط في تسجيل الدخول',
+    `b2=${b2}s, b3=${b3}s, f5=${r46Fails[4].status}, atk=${r46AtkOk.status}, vic=${r46VicAfter.status}`);
+
+  // 2.55 Recursive/nested XSS & dangerous protocol sanitization in update-profile
+  const r55 = await req(base, 'POST', '/api/auth/update-profile', {
+    displayName: '<scr<script>ipt>alert(1)</scr</script>ipt>SafeName',
+    bio: '<svg onload=alert(1)>javajavascript:script:alert(1) vbscript:msgbox(1) data:text/html,<iframe src=x></iframe>CleanBio'
+  }, { Cookie: r45b.cookie });
+  const r55Me = await req(base, 'GET', '/api/auth/me', undefined, { Cookie: r45b.cookie });
+  const cleanDn = String(r55Me.json?.user?.displayName || '');
+  const cleanBio = String(r55Me.json?.user?.bio || '');
+  const hasXss = /<script|<svg|<iframe|onload=|javascript:|vbscript:|data\s*:\s*text\/html/i.test(cleanDn + ' ' + cleanBio);
+  record('2.55', 2,
+    r55.status === 200 && cleanDn.includes('SafeName') && cleanBio.includes('CleanBio') && !hasXss,
+    'التطهير المتكرر للنصوص من XSS والبروتوكولات الخبيثة داخل الملف الشخصي',
+    `dn=${JSON.stringify(cleanDn)}, hasXss=${hasXss}`);
+
+  // 2.56 Prefix collision resistance in /api/auth/me (token suffix/prefix & similar userIds)
+  const rawSessTok = r45b.cookie.split('=').slice(1).join('=');
+  const meWithSuffix = await req(base, 'GET', '/api/auth/me', undefined, { Cookie: `sc_session=${rawSessTok}EXTRA` });
+  const meWithPrefix = await req(base, 'GET', '/api/auth/me', undefined, { Cookie: `sc_session=${rawSessTok.slice(0, Math.max(8, rawSessTok.length - 4))}` });
+  const meOtherUid = await req(base, 'GET', `/api/auth/me?userId=${encodeURIComponent(r45b.user.id + '2')}`, undefined, { Cookie: r45b.cookie });
+  record('2.56', 2,
+    meWithSuffix.status === 401 && meWithPrefix.status === 401 && meOtherUid.status === 403,
+    'منع تصادم بادئات التوكن والمعرّفات في /api/auth/me',
+    `suffix=${meWithSuffix.status}, prefix=${meWithPrefix.status}, otherUid=${meOtherUid.status}`);
+
+  // 2.61 DisplayName spoofing of another user's username cannot hijack login
+  const r61Target = await registerApiUser(base, { displayName: 'RealTarget', username: `r61tgt_${runId}`, email: `r61t_${runId}@gmail.com`, password: 'R61#TargetPass1' }, { 'X-Forwarded-For': '198.51.100.221' });
+  const r61Spoof = await registerApiUser(base, { displayName: r61Target.user.username, username: `r61sp_${runId}`, email: `r61s_${runId}@gmail.com`, password: 'R61#SpoofPass1' }, { 'X-Forwarded-For': '198.51.100.222' });
+  const r61Hijack = await req(base, 'POST', '/api/auth/login', { identifier: r61Target.user.username, password: 'R61#SpoofPass1' }, { 'X-Forwarded-For': '198.51.100.225' });
+  const r61UniqueDn = await registerApiUser(base, { displayName: `UniqueDisplay_${runId}`, username: `r61ud_${runId}`, email: `r61u_${runId}@gmail.com`, password: 'R61#UniquePass1' }, { 'X-Forwarded-For': '198.51.100.223' });
+  const r61DnOnly = await req(base, 'POST', '/api/auth/login', { identifier: r61UniqueDn.user.displayName, password: 'R61#UniquePass1' }, { 'X-Forwarded-For': '198.51.100.226' });
+  record('2.61', 2,
+    r61Spoof.status === 201 && r61Hijack.status === 401 && r61DnOnly.status === 401,
+    'منع انتحال اسم المستخدم عبر الاسم المعروض ورفض الدخول بالاسم المعروض فقط',
+    `spoofReg=${r61Spoof.status}, hijack=${r61Hijack.status}, dnOnly=${r61DnOnly.status}`);
+
+  // 5.27 Separate changepw_old throttle scope & absence of passwordHash in response
+  const r527a = await registerApiUser(base, { displayName: 'CpwA', username: `r527a_${runId}`, email: `r527a_${runId}@gmail.com`, password: 'R527#StrongPass1' }, { 'X-Forwarded-For': '198.51.100.227' });
+  const r527b = await registerApiUser(base, { displayName: 'CpwB', username: `r527b_${runId}`, email: `r527b_${runId}@gmail.com`, password: 'R527#StrongPass1' }, { 'X-Forwarded-For': '198.51.100.228' });
+  let r527Locked = false;
+  for (let i = 0; i < 6; i++) {
+    const cr = await req(base, 'POST', '/api/auth/change-password', {
+      oldPassword: 'WrongOldPassword!',
+      newPassword: 'R527#NewStrongPass2',
+      confirmPassword: 'R527#NewStrongPass2'
+    }, { Cookie: r527a.cookie, 'X-Forwarded-For': `198.51.100.${230 + i}` });
+    if (cr.status === 429) { r527Locked = true; break; }
+  }
+  const r527bOk = await req(base, 'POST', '/api/auth/change-password', {
+    oldPassword: 'R527#StrongPass1',
+    newPassword: 'R527#NewStrongPass2',
+    confirmPassword: 'R527#NewStrongPass2'
+  }, { Cookie: r527b.cookie });
+  record('5.27', 5,
+    r527Locked && r527bOk.status === 200 &&
+    !('passwordHash' in (r527bOk.json?.user || {})) && !('password' in (r527bOk.json?.user || {})),
+    'فصل مفاتيح تقييد كلمة السر القديمة في change-password وغياب passwordHash من الاستجابة',
+    `aLocked=${r527Locked}, bOk=${r527bOk.status}, noHash=${!('passwordHash' in (r527bOk.json?.user || {}))}`);
+
+  // 7.22 Separate delete throttle scopes (delotp_pwd vs delacc_pwd) & exact OTP flags
+  const r722 = await registerVerifiedApiUser(base, { displayName: 'DelScopes', username: `r722_${runId}`, email: `r722_${runId}@gmail.com`, password: 'R722#StrongPass1' }, { 'X-Forwarded-For': '198.51.100.238' });
+  let delOtpLocked = false;
+  for (let i = 0; i < 6; i++) {
+    const dr = await req(base, 'POST', '/api/auth/delete-account/request-otp', { userId: r722.user.id, password: 'Wrong' }, { 'X-Forwarded-For': `198.51.100.${240 + i}` });
+    if (dr.status === 429) { delOtpLocked = true; break; }
+  }
+  const delAccNotCrossLocked = await req(base, 'POST', '/api/auth/delete-account', { userId: r722.user.id, password: 'R722#StrongPass1' }, { 'X-Forwarded-For': '198.51.100.246' });
+  const delAccMissingFlag = await req(base, 'POST', '/api/auth/delete-account', { userId: r722.user.id, password: 'R722#StrongPass1', otpCode: '111111' }, { 'X-Forwarded-For': '198.51.100.246' });
+  record('7.22', 7,
+    delOtpLocked &&
+    delAccNotCrossLocked.status === 400 && delAccNotCrossLocked.json?.otpRequired === true &&
+    delAccMissingFlag.status === 400 && delAccMissingFlag.json?.otpMissing === true,
+    'فصل نطاقات التقييد الثلاثة والأعلام الدقيقة (otpRequired/otpMissing) في delete-account',
+    `otpReqLocked=${delOtpLocked}, notCrossLocked=${delAccNotCrossLocked.status}/${delAccNotCrossLocked.json?.otpRequired}, missing=${delAccMissingFlag.status}/${delAccMissingFlag.json?.otpMissing}`);
+
+  // 7.29 OTP required ONLY when email is verified (unverified account deletes with password only)
+  const r729Unver = await registerApiUser(base, { displayName: 'UnverDel', username: `r729u_${runId}`, email: `r729u_${runId}@gmail.com`, password: 'R729#StrongPass1' }, { 'X-Forwarded-For': '198.51.100.247' });
+  const r729PreU = await req(base, 'POST', '/api/auth/delete-account/preflight', { userId: r729Unver.user.id });
+  const r729DelU = await req(base, 'POST', '/api/auth/delete-account', { userId: r729Unver.user.id, password: 'R729#StrongPass1' });
+  const r729Ver = await registerVerifiedApiUser(base, { displayName: 'VerDel', username: `r729v_${runId}`, email: `r729v_${runId}@gmail.com`, password: 'R729#StrongPass1' }, { 'X-Forwarded-For': '198.51.100.248' });
+  const r729PreV = await req(base, 'POST', '/api/auth/delete-account/preflight', { userId: r729Ver.user.id });
+  const r729DelVNoOtp = await req(base, 'POST', '/api/auth/delete-account', { userId: r729Ver.user.id, password: 'R729#StrongPass1' });
+  record('7.29', 7,
+    r729PreU.status === 200 && r729PreU.json?.requiresEmailOtp === false && r729DelU.status === 200 &&
+    r729PreV.status === 200 && r729PreV.json?.requiresEmailOtp === true && r729DelVNoOtp.status === 400 && r729DelVNoOtp.json?.otpRequired === true,
+    'شرط OTP للحذف يطبق على البريد الموثّق فقط بينما غير الموثّق يُحذف بكلمة السر',
+    `unver=${r729PreU.json?.requiresEmailOtp}/${r729DelU.status}, ver=${r729PreV.json?.requiresEmailOtp}/${r729DelVNoOtp.status}`);
 }
 
-async function runProdSuite(base) {
+async function runProdSuite(base, devBase) {
+  // 1.50-prod Direct /api/auth/register disabled by default in production
+  const prodLegReg = await req(base, 'POST', '/api/auth/register', { displayName: 'ProdLeg', username: `pl_${runId}`, email: `pl_${runId}@gmail.com`, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET });
+  record('1.50-prod', 1, prodLegReg.status === 403 && prodLegReg.json?.error === 'LEGACY_REGISTER_DISABLED',
+    'تعطيل التسجيل المباشر /api/auth/register افتراضياً في بيئة الإنتاج',
+    `HTTP ${prodLegReg.status}/${prodLegReg.json?.error}`);
+
   // 1.6 Automation UAs (all 12 signatures) blocked on handshake in production
   const autoUas = [
     'curl/8.0.1', 'python-requests/2.31', 'Wget/1.21', 'Puppeteer/21',
@@ -1539,8 +1826,10 @@ async function runProdSuite(base) {
     `maxChecks=${phs.json?.maxChecks}, 8th=${pChecks[7].status}, 9th=${pChecks[8].status}`);
 
   // 1.44 No OTP code leaked in production
-  const pReg = await registerApiUser(base, { displayName: 'ProdUser', username: `pu_${runId}`, email: `pu_${runId}@gmail.com`, password: 'StrongPassword#123' });
-  const pOtp = await req(base, 'POST', '/api/auth/email/send-verify-otp', {}, { Cookie: pReg.cookie });
+  const pReg = await registerApiUser(devBase, { displayName: 'ProdUser', username: `pu_${runId}`, email: `pu_${runId}@gmail.com`, password: 'StrongPassword#123' });
+  const pLogin = await req(base, 'POST', '/api/auth/login', { identifier: pReg.user.username, password: 'StrongPassword#123' });
+  const pCookie = extractCookie(pLogin.res, 'sc_session');
+  const pOtp = await req(base, 'POST', '/api/auth/email/send-verify-otp', {}, { Cookie: pCookie });
   record('1.44-prod', 1, !pOtp.json?.devPreviewCode && !pOtp.json?.code,
     'عدم تسريب رمز OTP في استجابات بيئة الإنتاج', `status=${pOtp.status}, hasPreview=${Boolean(pOtp.json?.devPreviewCode)}`);
 
@@ -1574,20 +1863,22 @@ async function runProdSuite(base) {
     'رفض تشغيل الخادم في الإنتاج بمفتاح SESSION_SECRET أقل من 32 حرفاً', `exit=${exitCode}`);
 
   // 1.66-prod Verified account calling send-verify-otp returns alreadyVerified: true shortcut in production
-  const pvReg = await registerApiUser(base, { displayName: 'ProdVer', username: `pver_${runId}`, email: `pver_${runId}@gmail.com`, password: 'StrongPassword#123' });
+  const pvReg = await registerApiUser(devBase, { displayName: 'ProdVer', username: `pver_${runId}`, email: `pver_${runId}@gmail.com`, password: 'StrongPassword#123' });
   const pUsers = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'users.json'), 'utf8'));
   const pvIdx = pUsers.findIndex(u => u && u.id === pvReg.user.id);
   if (pvIdx >= 0) {
     pUsers[pvIdx].isEmailVerified = true;
     fs.writeFileSync(path.join(DATA_DIR, 'users.json'), JSON.stringify(pUsers, null, 2), 'utf8');
   }
-  const pvAlready = await req(base, 'POST', '/api/auth/email/send-verify-otp', {}, { Cookie: pvReg.cookie });
+  const pvLogin = await req(base, 'POST', '/api/auth/login', { identifier: pvReg.user.username, password: 'StrongPassword#123' });
+  const pvCookie = extractCookie(pvLogin.res, 'sc_session');
+  const pvAlready = await req(base, 'POST', '/api/auth/email/send-verify-otp', {}, { Cookie: pvCookie });
   record('1.66-prod', 1, pvAlready.status === 200 && pvAlready.json?.alreadyVerified === true,
     'إرجاع alreadyVerified: true مباشرة في الإنتاج للحساب الموثّق دون إرسال رمز جديد',
     `status=${pvAlready.status}, already=${pvAlready.json?.alreadyVerified}`);
 
   // 4.19/4.20-prod Automation UA blocked on change-email/request-otp & verify-email-change in production
-  const pAutoEc = await req(base, 'POST', '/api/auth/change-email/request-otp', { newEmail: `pe_${runId}@gmail.com` }, { Cookie: pvReg.cookie, 'User-Agent': 'curl/8.0.1' });
+  const pAutoEc = await req(base, 'POST', '/api/auth/change-email/request-otp', { newEmail: `pe_${runId}@gmail.com` }, { Cookie: pvCookie, 'User-Agent': 'curl/8.0.1' });
   const pAutoVc = await req(base, 'POST', '/api/auth/verify-email-change', { otpCode: '123456' }, { 'User-Agent': 'curl/8.0.1' });
   record('4.19-prod', 4, pAutoEc.status === 403 && pAutoEc.json?.isBot === true,
     'حظر بصمة الأتمتة (curl) على مسار طلب تغيير البريد في الإنتاج', `HTTP ${pAutoEc.status}`);
@@ -1607,8 +1898,8 @@ async function runProdSuite(base) {
     `badJson=${pBadJson.status}, apiCsp=${pApiCsp.includes("default-src 'none'")}, htmlCsp=${pHtmlCsp.includes("default-src 'self'")}`);
 
   // 4.15-prod-guard: x-skip-otp-cooldown MUST be ignored in production even with valid x-live-test-secret
-  const pSkip1 = await req(base, 'POST', '/api/auth/change-email/request-otp', { newEmail: `pskip1_${runId}@gmail.com` }, { Cookie: pvReg.cookie, 'x-live-test-secret': TEST_SECRET, 'x-skip-otp-cooldown': 'true' });
-  const pSkip2 = await req(base, 'POST', '/api/auth/change-email/request-otp', { newEmail: `pskip2_${runId}@gmail.com` }, { Cookie: pvReg.cookie, 'x-live-test-secret': TEST_SECRET, 'x-skip-otp-cooldown': 'true' });
+  const pSkip1 = await req(base, 'POST', '/api/auth/change-email/request-otp', { newEmail: `pskip1_${runId}@gmail.com` }, { Cookie: pvCookie, 'x-live-test-secret': TEST_SECRET, 'x-skip-otp-cooldown': 'true' });
+  const pSkip2 = await req(base, 'POST', '/api/auth/change-email/request-otp', { newEmail: `pskip2_${runId}@gmail.com` }, { Cookie: pvCookie, 'x-live-test-secret': TEST_SECRET, 'x-skip-otp-cooldown': 'true' });
   record('4.15-prod-guard', 4, (pSkip1.status === 200 || pSkip1.status === 503) && pSkip2.status === 429 && pSkip2.json?.reason === 'COOLDOWN',
     'تجاهل ترويسة x-skip-otp-cooldown كلياً في الإنتاج حتى مع وجود مفتاح الاختبار السري',
     `1st=${pSkip1.status}, 2nd=${pSkip2.status}/${pSkip2.json?.reason}`);
@@ -1684,11 +1975,201 @@ async function main() {
       waitForHealth(nginxSrv.base)
     ]);
     await runDevSuite(devSrv.base, devSrv.getLogs);
-    await runProdSuite(prodSrv.base);
+    await runProdSuite(prodSrv.base, devSrv.base);
     await runGlobalRateLimitTest(rlSrv.base);
     await runNginxProxyPrecedenceTest(nginxSrv.base);
   } finally {
     await Promise.all([devSrv.stop(), prodSrv.stop(), rlSrv.stop(), nginxSrv.stop()]);
+  }
+
+  // Dedicated restart & maintenance persistence suite (1.46/5.25/5.26, 8.13, 8.19, 2.47-retired)
+  try {
+    // 1.46 / 5.25 / 5.26: Pending OTPs & locks survive full server process restart
+    const rs1 = startServerInstance({
+      port: 3195,
+      env: { NODE_ENV: 'development', TRUST_PROXY: 'true', LIVE_TEST_BOT_SECRET: TEST_SECRET }
+    });
+    await waitForHealth(rs1.base);
+    const rsUser = await registerVerifiedApiUser(rs1.base, {
+      displayName: 'Restart User',
+      username: `rsu_${runId}`,
+      email: `rsu_${runId}@gmail.com`,
+      password: 'Restart#Password1'
+    });
+    const rsResetInit = await req(rs1.base, 'POST', '/api/auth/send-reset-otp', {
+      email: rsUser.user.email
+    }, { 'x-live-test-secret': TEST_SECRET });
+    const rsResetOtp = rsResetInit.json?.devPreviewCode || '';
+    // 6.5 / 6.12: Issue handshake (consume 1 check) + botChallenge before restart
+    const rsHsRes = await req(rs1.base, 'POST', '/api/auth/handshake', {}, { 'X-Forwarded-For': '198.51.100.250', 'User-Agent': 'RestartBotUA/1.0' });
+    const rsHsToken = rsHsRes.json?.handshakeToken || '';
+    await req(rs1.base, 'GET', `/api/auth/check-availability?username=rscheck_${runId}`, undefined, {
+      'x-handshake-token': rsHsToken,
+      'X-Forwarded-For': '198.51.100.250',
+      'User-Agent': 'RestartBotUA/1.0'
+    });
+    const rsChRes = await req(rs1.base, 'GET', '/api/auth/bot-challenge', undefined, { 'X-Forwarded-For': '198.51.100.250', 'User-Agent': 'RestartBotUA/1.0' });
+    const rsChId = rsChRes.json?.challengeId || '';
+    // Seed 1 idle throttle entry (>30m) + 5005 active throttle entries to verify 8.13 cleanup/pruning on next flush
+    await new Promise(r => setTimeout(r, 250));
+    await rs1.stop();
+
+    // Seed an email-less user while server is stopped to verify 7.18 emailMissing & preflight flags
+    const usersPath = path.join(DATA_DIR, 'users.json');
+    const diskUsers = JSON.parse(fs.readFileSync(usersPath, 'utf8'));
+    const noEmailId = `noemail_718_${runId}`;
+    diskUsers.push({ id: noEmailId, username: `noem_${runId}`, displayName: 'NoEmail718', email: '', isEmailVerified: false });
+    fs.writeFileSync(usersPath, JSON.stringify(diskUsers, null, 2), 'utf8');
+
+    const statePath = path.join(DATA_DIR, 'auth_security_state.json');
+    const diskState = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    const rsChAnswer = diskState.botChallenges?.[rsChId]?.answer;
+    const rsHsUsedBefore = diskState.handshakes?.[rsHsToken]?.usedChecks;
+    diskState.throttles = diskState.throttles || {};
+    const nowMs = Date.now();
+    diskState.throttles['idle_old_entry_813'] = { failures: 2, lockedUntil: nowMs - 60000, lastAttemptAt: nowMs - (35 * 60 * 1000) };
+    for (let i = 0; i < 5005; i++) {
+      diskState.throttles[`flood_813_${i}`] = { failures: 1, lockedUntil: 0, lastAttemptAt: nowMs - (5005 - i) };
+    }
+    // Also mark a retired email to verify 2.47 skips alert for retired emails
+    diskState.retiredEmails = diskState.retiredEmails || {};
+    diskState.retiredEmails[rsUser.user.email] = new Date().toISOString();
+    // Seed a pre-issued botToken to verify 6.5 botToken persistence & single-use across restart
+    const rsSeedBotToken = `sc_bt_rs_persist_${runId}`;
+    diskState.botTokens = diskState.botTokens || {};
+    diskState.botTokens[rsSeedBotToken] = {
+      token: rsSeedBotToken,
+      ip: '198.51.100.251',
+      userAgent: 'RestartBotUA/1.0',
+      createdAt: nowMs,
+      expiresAt: nowMs + 5 * 60 * 1000
+    };
+    fs.writeFileSync(statePath, JSON.stringify(diskState, null, 2), 'utf8');
+
+    // Seed 8.19: 5001 active revoked tokens + 1 expired revoked token, keeping rsUser's active token as revoked #1
+    const revPath = path.join(DATA_DIR, 'revoked_tokens.json');
+    const revObj = fs.existsSync(revPath) ? JSON.parse(fs.readFileSync(revPath, 'utf8')) : {};
+    const tok1Pair = rsUser.cookie;
+    const tok1Val = tok1Pair.includes('=') ? decodeURIComponent(tok1Pair.split('=').slice(1).join('=')) : '';
+    const futureExp = nowMs + 7 * 24 * 60 * 60 * 1000;
+    const pastExp = nowMs - 60000;
+    if (tok1Val) revObj[tok1Val] = futureExp;
+    revObj['expired_tok_819'] = pastExp;
+    for (let i = 0; i < 5001; i++) {
+      revObj[`active_revoked_819_${i}`] = futureExp;
+    }
+    fs.writeFileSync(revPath, JSON.stringify(revObj), 'utf8');
+
+    // Start fresh server instance against persisted disk state
+    const rs2 = startServerInstance({
+      port: 3196,
+      env: { NODE_ENV: 'development', TRUST_PROXY: 'true', LIVE_TEST_BOT_SECRET: TEST_SECRET }
+    });
+    try {
+      await waitForHealth(rs2.base);
+
+      // 8.19: Token #1 must still be rejected as revoked, and logout triggers pruneExpiredRevokedTokens()
+      const rsRevCheck = await req(rs2.base, 'GET', '/api/auth/me', undefined, { Cookie: rsUser.cookie });
+      // Trigger a fresh login + logout to run persistSessionsStore() -> pruneExpiredRevokedTokens()
+      const rsReLogin = await req(rs2.base, 'POST', '/api/auth/login', {
+        identifier: rsUser.user.username,
+        password: 'Restart#Password1'
+      }, { 'x-live-test-secret': TEST_SECRET, 'x-inspect-security-alert': 'true', 'User-Agent': 'RetiredCheckUA/1.0' });
+      const rsReCookie = extractCookie(rsReLogin.res, 'sc_session');
+      await req(rs2.base, 'POST', '/api/auth/logout', {}, { Cookie: rsReCookie });
+      await new Promise(r => setTimeout(r, 150));
+
+      const revAfter = JSON.parse(fs.readFileSync(revPath, 'utf8'));
+      const tok1StillRevoked = Boolean(tok1Val && revAfter[tok1Val] && revAfter[tok1Val] > Date.now());
+      const expiredPruned = !('expired_tok_819' in revAfter);
+      const countAfterPrune = Object.keys(revAfter).length;
+      record('8.19', 8,
+        rsRevCheck.status === 401 && rsRevCheck.json?.sessionRevoked === true &&
+        tok1StillRevoked && expiredPruned && countAfterPrune > 5000,
+        'عدم فقدان التوكنات المبطلة بعد تجاوز 5,000 توكن وحذف المنتهي فقط عند التنظيف',
+        `status=${rsRevCheck.status}, tok1=${tok1StillRevoked}, expiredPruned=${expiredPruned}, count=${countAfterPrune}`);
+
+      // 2.47-retired check
+      record('2.47-retired', 2,
+        rsReLogin.json?.securityAlertPreview?.wouldSend === false &&
+        rsReLogin.json?.securityAlertPreview?.skippedReason === 'retired_email',
+        'تخطي إرسال بريد تنبيه الدخول إذا كان البريد ضمن قائمة البريد المتقاعد',
+        `reason=${rsReLogin.json?.securityAlertPreview?.skippedReason}`);
+
+      // 1.46 / 5.25 / 5.26: Pending reset OTP survives full restart and succeeds once!
+      const rsResetDone = await req(rs2.base, 'POST', '/api/auth/reset-password-with-otp', {
+        email: rsUser.user.email,
+        otpCode: rsResetOtp,
+        newPassword: 'Restart#Password2'
+      });
+      const rsLoginNew = await req(rs2.base, 'POST', '/api/auth/login', {
+        identifier: rsUser.user.username,
+        password: 'Restart#Password2'
+      });
+      record('1.46/5.25/5.26', 5,
+        rsResetOtp.length === 6 && rsResetDone.status === 200 && rsLoginNew.status === 200,
+        'استمرارية بيانات OTP والأقفال عبر إعادة تشغيل الخادم فعلياً (استرداد من القرص المحلي)',
+        `otpLen=${rsResetOtp.length}, reset=${rsResetDone.status}, loginNew=${rsLoginNew.status}`);
+
+      // 8.13: Idle entry (>30m) cleaned & authThrottleStore pruned below 5000 on persistSecurityState
+      await new Promise(r => setTimeout(r, 200));
+      const stateAfter = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      const throttlesAfter = stateAfter.throttles || {};
+      const throttleCount = Object.keys(throttlesAfter).length;
+      record('8.13', 8,
+        !('idle_old_entry_813' in throttlesAfter) && throttleCount <= 4501,
+        'التنظيف التلقائي لسجلات التقييد الخاملة (>30 دقيقة) وتقليم الذاكرة عند تجاوز 5,000 سجل',
+        `idleRemoved=${!('idle_old_entry_813' in throttlesAfter)}, throttleCount=${throttleCount}`);
+
+      // 6.5 / 6.12: Handshake quota, botChallenge, and botToken survive full server restart and remain single-use
+      const rsHsAfter = await req(rs2.base, 'GET', `/api/auth/check-availability?username=rscheck2_${runId}`, undefined, {
+        'x-handshake-token': rsHsToken,
+        'X-Forwarded-For': '198.51.100.250',
+        'User-Agent': 'RestartBotUA/1.0'
+      });
+      await new Promise(r => setTimeout(r, 700));
+      const rsChVerify1 = await req(rs2.base, 'POST', '/api/auth/verify-bot-challenge', {
+        challengeId: rsChId,
+        answer: String(rsChAnswer),
+        elapsedMs: 900,
+        telemetry: { elapsedMs: 900, keystrokes: 2 }
+      }, { 'X-Forwarded-For': '198.51.100.250', 'User-Agent': 'RestartBotUA/1.0' });
+      const rsChReplay = await req(rs2.base, 'POST', '/api/auth/verify-bot-challenge', {
+        challengeId: rsChId,
+        answer: String(rsChAnswer),
+        elapsedMs: 900,
+        telemetry: { elapsedMs: 900, keystrokes: 2 }
+      }, { 'X-Forwarded-For': '198.51.100.250', 'User-Agent': 'RestartBotUA/1.0' });
+      const rsSeedBtUse1 = await req(rs2.base, 'POST', '/api/security/verify-captcha', { botToken: rsSeedBotToken }, {
+        'X-Forwarded-For': '198.51.100.251',
+        'User-Agent': 'RestartBotUA/1.0'
+      });
+      const rsSeedBtReplay = await req(rs2.base, 'POST', '/api/security/verify-captcha', { botToken: rsSeedBotToken }, {
+        'X-Forwarded-For': '198.51.100.251',
+        'User-Agent': 'RestartBotUA/1.0'
+      });
+      const stateAfterBot = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      const hsUsedAfter = stateAfterBot.handshakes?.[rsHsToken]?.usedChecks;
+      record('6.5/6.12', 6,
+        rsHsUsedBefore === 1 && rsHsAfter.status === 200 && hsUsedAfter === 2 &&
+        rsChVerify1.status === 200 && rsChReplay.status === 403 &&
+        rsSeedBtUse1.status === 200 && rsSeedBtReplay.status === 403,
+        'استمرارية تصريح Handshake وتحدي البوت ورمز botToken على القرص عبر إعادة التشغيل مع منع إعادة الاستخدام',
+        `hsUsed=${rsHsUsedBefore}->${hsUsedAfter}, ch=${rsChVerify1.status}/${rsChReplay.status}, bt=${rsSeedBtUse1.status}/${rsSeedBtReplay.status}`);
+
+      // 7.18: Delete preflight flags & emailMissing rejection when account has no email
+      const pre718 = await req(rs2.base, 'POST', '/api/auth/delete-account/preflight', { userId: noEmailId });
+      const reqOtp718 = await req(rs2.base, 'POST', '/api/auth/delete-account/request-otp', { userId: noEmailId });
+      record('7.18', 7,
+        pre718.status === 200 && pre718.json?.canDelete === true && pre718.json?.hasEmail === false &&
+        pre718.json?.hasVerifiedEmail === false && pre718.json?.requiresEmailOtp === false &&
+        reqOtp718.status === 400 && reqOtp718.json?.emailMissing === true,
+        'أعلام فحص ما قبل الحذف (preflight) ورفض request-otp عند غياب البريد الإلكتروني',
+        `pre=${pre718.status}/hasEmail=${pre718.json?.hasEmail}, reqOtp=${reqOtp718.status}/${reqOtp718.json?.emailMissing}`);
+    } finally {
+      await rs2.stop();
+    }
+  } finally {
     restoreDataDir(snap);
   }
 
