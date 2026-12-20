@@ -1923,15 +1923,18 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       recordBotStrike(ip);
       return res.status(403).json({ success: false, isBot: true, message: "تم رفض الطلب الآلي." });
     }
-    const perMin = checkSlidingWindow(handshakeIpRates, `m:${ip}`, 60 * 1000, 3);
-    if (!perMin.allowed) {
-      res.setHeader("Retry-After", String(perMin.retryAfter));
-      return res.status(429).json({ success: false, rateLimitExceeded: true, retryAfter: perMin.retryAfter, message: "تم تجاوز حد طلبات التصريح في الدقيقة." });
-    }
-    const per15m = checkSlidingWindow(handshakeIpRates, `q:${ip}`, 15 * 60 * 1000, 10);
-    if (!per15m.allowed) {
-      res.setHeader("Retry-After", String(per15m.retryAfter));
-      return res.status(429).json({ success: false, rateLimitExceeded: true, retryAfter: per15m.retryAfter, message: "تم تجاوز حد طلبات التصريح خلال 15 دقيقة." });
+    const skipTestRateLimit = process.env.NODE_ENV !== "production" && isAuthorizedLiveTestBot(req);
+    if (!skipTestRateLimit) {
+      const perMin = checkSlidingWindow(handshakeIpRates, `m:${ip}`, 60 * 1000, 3);
+      if (!perMin.allowed) {
+        res.setHeader("Retry-After", String(perMin.retryAfter));
+        return res.status(429).json({ success: false, rateLimitExceeded: true, retryAfter: perMin.retryAfter, message: "تم تجاوز حد طلبات التصريح في الدقيقة." });
+      }
+      const per15m = checkSlidingWindow(handshakeIpRates, `q:${ip}`, 15 * 60 * 1000, 10);
+      if (!per15m.allowed) {
+        res.setHeader("Retry-After", String(per15m.retryAfter));
+        return res.status(429).json({ success: false, rateLimitExceeded: true, retryAfter: per15m.retryAfter, message: "تم تجاوز حد طلبات التصريح خلال 15 دقيقة." });
+      }
     }
 
     // Memory cap at 5,000 tokens
@@ -2049,16 +2052,19 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
 
     const users = readJsonFile<any[]>(USERS_FILE, []);
     const session = getAuthenticatedSession(req, users);
-    const ipLimit = session.user ? 30 : 12;
-    const ipRate = checkSlidingWindow(availIpRates, `${session.user ? "auth" : "anon"}:${ip}`, 10 * 60 * 1000, ipLimit);
-    if (!ipRate.allowed) {
-      return res.status(429).json({
-        success: false,
-        requiresCaptcha: true,
-        rateLimitExceeded: true,
-        retryAfter: ipRate.retryAfter,
-        message: "تم تجاوز الحد المسموح لفحص التوفر مؤقتاً. يرجى إتمام التحقق البشري."
-      });
+    const skipTestRateLimit = process.env.NODE_ENV !== "production" && isAuthorizedLiveTestBot(req);
+    if (!skipTestRateLimit) {
+      const ipLimit = session.user ? 30 : 12;
+      const ipRate = checkSlidingWindow(availIpRates, `${session.user ? "auth" : "anon"}:${ip}`, 10 * 60 * 1000, ipLimit);
+      if (!ipRate.allowed) {
+        return res.status(429).json({
+          success: false,
+          requiresCaptcha: true,
+          rateLimitExceeded: true,
+          retryAfter: ipRate.retryAfter,
+          message: "تم تجاوز الحد المسموح لفحص التوفر مؤقتاً. يرجى إتمام التحقق البشري."
+        });
+      }
     }
 
     hs.usedChecks += 1;

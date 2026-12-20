@@ -119,6 +119,14 @@ async function enableHumanUiContext(context) {
     const headers = { ...route.request().headers(), 'x-live-test-secret': TEST_SECRET };
     await route.continue({ headers });
   });
+  await context.route('**/api/auth/handshake', async (route) => {
+    const headers = { ...route.request().headers(), 'x-live-test-secret': TEST_SECRET };
+    await route.continue({ headers });
+  });
+  await context.route('**/api/auth/check-availability*', async (route) => {
+    const headers = { ...route.request().headers(), 'x-live-test-secret': TEST_SECRET };
+    await route.continue({ headers });
+  });
 }
 
 async function newHumanContext(browser, opts = { viewport: { width: 1280, height: 900 } }) {
@@ -1837,13 +1845,17 @@ async function runSecurityAndUniquenessSuite(browser, trackers, errors, runId) {
   }
 
   // Server check-unique (with Handshake) & POST /api/users 409 checks
-  const hsRes = await fetch(`${BASE_URL}/api/auth/handshake`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  const hsRes = await fetch(`${BASE_URL}/api/auth/handshake`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-live-test-secret': TEST_SECRET },
+    body: '{}'
+  });
   const hsJson = await hsRes.json();
   const hsTok = hsJson?.handshakeToken || '';
   assert(Boolean(hsTok), '[SuiteG] Failed to obtain handshake token for check-unique');
   const uniqCheck = await (await fetch(
     `${BASE_URL}/api/auth/check-unique?username=${encodeURIComponent(userPrimary.username.toUpperCase())}&email=${encodeURIComponent(userPrimary.email.toUpperCase())}`,
-    { headers: { 'x-handshake-token': hsTok } }
+    { headers: { 'x-handshake-token': hsTok, 'x-live-test-secret': TEST_SECRET } }
   )).json();
   assert(uniqCheck.emailTaken === true && uniqCheck.usernameTaken === true && uniqCheck.available === false, '[SuiteG] /api/auth/check-unique failed to detect case-insensitive duplicates');
 
