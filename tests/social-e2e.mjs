@@ -430,6 +430,13 @@ async function runEdgeCaseSuite(browser, trackers, errors, runId) {
     await pageA.locator(`div.rounded-2xl:has-text("تحقق تزامن أول ${runId}") button[title="حذف هذا المنشور"]`).first().click();
     await pageA.getByRole('button', { name: 'نعم، احذف نهائياً' }).click();
     await pageB.locator(`[data-post-id="${post1Id}"]`).waitFor({ state: 'detached', timeout: 11000 });
+    const postsAfterSuiteADel = await (await fetch(`${BASE_URL}/api/posts`)).json();
+    assert(
+      Array.isArray(postsAfterSuiteADel) &&
+      !postsAfterSuiteADel.some(p => p.id === post1Id) &&
+      !postsAfterSuiteADel.some(p => p.id === post2Id),
+      `Deleted Suite A posts still exist on server: ${post1Id}, ${post2Id}`
+    );
     trackers.createdPostIds.delete(post1Id);
     trackers.createdPostIds.delete(post2Id);
 
@@ -526,6 +533,7 @@ async function runScale10x10x10Suite(browser, trackers, errors, runId) {
       while (inFlightMutations > 0 && Date.now() - flushStart < 20000) {
         await page.waitForTimeout(100);
       }
+      assert(inFlightMutations === 0, `[Suite B] Account ${a + 1}/10 still had ${inFlightMutations} in-flight mutations after 20s`);
       await page.waitForTimeout(400);
     } finally {
       await ctx.close();
@@ -830,7 +838,12 @@ async function runMessagesE2ESuite(browser, trackers, errors, runId) {
     await pageSeller.locator('[data-testid="messages-hub-social"]').waitFor({ timeout: 8000 });
     assert((await pageSeller.locator(`[data-testid="conv-card-${socialConvId}"]`).count()) === 0, 'Deleted social conversation resurrected after reload!');
 
-    console.log('Suite C passed: Social & Market messages verified across 6 reloads / 15s + clean BrowserContext!');
+    const srvConvsSeller = await (await fetch(`${BASE_URL}/api/conversations?username=${encodeURIComponent(sellerUser.username)}`)).json();
+    assert(Array.isArray(srvConvsSeller) && !srvConvsSeller.some(c => c.id === socialConvId), 'Deleted social conversation still exists on server for seller!');
+    const srvConvsBuyer = await (await fetch(`${BASE_URL}/api/conversations?username=${encodeURIComponent(buyerUser.username)}`)).json();
+    assert(Array.isArray(srvConvsBuyer) && !srvConvsBuyer.some(c => c.id === socialConvId), 'Deleted social conversation still exists on server for buyer!');
+
+    console.log('Suite C passed: Social & Market messages verified across 6 reloads / 15s + clean BrowserContext + server deletion!');
   } finally {
     await ctxSeller.close();
     await ctxBuyer.close();
@@ -864,7 +877,7 @@ async function runMarketplaceAndCartE2ESuite(browser, trackers, errors, runId) {
   const prod2Title = `حزمة_برمجية_${runId}`;
 
   try {
-    // 1. Seller registers and creates 2 products + verifies double-submit guard & self-purchase prevention
+    // 1. Seller registers and creates 2 distinct products (past the 1500ms submit guard) + verifies exact count 1 each & self-purchase prevention
     await pageSeller.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
     await registerUser(pageSeller, sellerUser, trackers);
 
@@ -1038,7 +1051,7 @@ async function runMarketplaceAndCartE2ESuite(browser, trackers, errors, runId) {
 }
 
 async function runCheckoutPurchasesReviewsSuite(browser, trackers, errors, runId) {
-  console.log('=== Suite E: Checkout (Decline 0002 & 3DS Success), Purchases, Reviews & Refund Sync (6 Reloads / 15s, Clean Context) ===');
+  console.log('=== Suite E: Checkout (Stubbed Gateway Decline 0002 & 3DS Success), Purchases, Reviews & Refund Sync (6 Reloads / 15s, Clean Context) ===');
   const sellerUser = {
     displayName: `بائع_الشراء_${runId}`,
     username: `e2e_chk_seller_${runId}`,
@@ -1253,6 +1266,7 @@ async function runCheckoutPurchasesReviewsSuite(browser, trackers, errors, runId
       await cleanBuyer.locator(`[data-testid="product-card-${prodId}"]`).waitFor({ timeout: 10000 });
       assert((await cleanBuyer.locator(`[data-testid="product-sales-${prodId}"]`).innerText()).includes('3'), 'CleanContext salesCount mismatch');
       await cleanBuyer.locator(`[data-testid="product-reviews-btn-${prodId}"]`).click();
+      await cleanBuyer.locator('[data-testid="product-reviews-modal"]').waitFor({ timeout: 5000 });
       assert((await cleanBuyer.locator('[data-testid="reviews-avg-rating"]').innerText()).trim() === '4', 'CleanContext avgRating mismatch');
       assert((await cleanBuyer.locator('[data-testid="product-reviews-modal"]').innerText()).includes(reviewComment), 'CleanContext review missing');
       await cleanBuyer.locator('[data-testid="reviews-modal-close"]').click();
@@ -1311,7 +1325,7 @@ async function runCheckoutPurchasesReviewsSuite(browser, trackers, errors, runId
 }
 
 async function runGlobalInspectorSuite(browser, trackers, errors, runId) {
-  console.log('=== Suite F: Global Inspector Account Auditing ALL Active Posts, Comments, Likes, Products & Reviews Across 6 Reloads / 15s ===');
+  console.log('=== Suite F: Global Inspector Account Auditing ALL Active Posts, Comments, Likes & Products in DOM (+ Reviews on Server) Across 6 Reloads / 15s ===');
   let postsToVerify = Array.from(trackers.activePosts.values());
   let productsToVerify = Array.from(trackers.activeProducts.values());
 
@@ -1401,7 +1415,7 @@ async function runGlobalInspectorSuite(browser, trackers, errors, runId) {
       assert(postFailures.length === 0, `[${stageLabel}] Global Inspector post failures:\n${postFailures.slice(0, 10).join('\n')}`);
     }
 
-    // 2. Inspect ALL active Marketplace products, prices, sales counts, and reviews in DOM
+    // 2. Inspect ALL active Marketplace products, prices, and sales counts in DOM (reviews count verified against /api/products below)
     if (productsToVerify.length > 0) {
       await pageInsp.locator('[data-testid="nav-section-market"]').first().click();
       await pageInsp.locator(`[data-testid="product-card-${productsToVerify[0].id}"]`).waitFor({ timeout: 10000 });
@@ -1696,6 +1710,8 @@ async function runSecurityAndUniquenessSuite(browser, trackers, errors, runId) {
     body: JSON.stringify({ token: 'invalid_captcha_token' })
   });
   assert(badCaptcha.status === 403, `[SuiteG] Expected 403 for invalid captcha, got ${badCaptcha.status}`);
+  const badCaptchaData = await badCaptcha.json().catch(() => ({}));
+  assert(badCaptchaData.isBot === true && badCaptchaData.invalidBotToken === true, `[SuiteG] Invalid captcha missing bot rejection flags: ${JSON.stringify(badCaptchaData)}`);
 
   const unissuedCaptcha = await fetch(`${BASE_URL}/api/security/verify-captcha`, {
     method: 'POST',
@@ -1703,6 +1719,8 @@ async function runSecurityAndUniquenessSuite(browser, trackers, errors, runId) {
     body: JSON.stringify({ token: `hcaptcha_${Date.now()}` })
   });
   assert(unissuedCaptcha.status === 403, `[SuiteG] Expected 403 for unissued captcha token, got ${unissuedCaptcha.status}`);
+  const unissuedCaptchaData = await unissuedCaptcha.json().catch(() => ({}));
+  assert(unissuedCaptchaData.isBot === true && unissuedCaptchaData.invalidBotToken === true, `[SuiteG] Unissued captcha missing bot rejection flags: ${JSON.stringify(unissuedCaptchaData)}`);
 
   // 1b. Security content scanner (/api/security/scan-content)
   const safeContentRes = await fetch(`${BASE_URL}/api/security/scan-content`, {
@@ -1767,7 +1785,10 @@ async function runSecurityAndUniquenessSuite(browser, trackers, errors, runId) {
     })
   });
   const xssSaved = await xssRes.json();
-  assert(xssRes.ok && !String(xssSaved.title || '').includes('<script>'), `[SuiteG] XSS script tag was not stripped: ${xssSaved.title}`);
+  assert(xssRes.ok && !String(xssSaved.title || '').includes('<script>'), `[SuiteG] XSS script tag was not stripped in response: ${xssSaved.title}`);
+  const xssPersistedPosts = await (await fetch(`${BASE_URL}/api/posts`)).json();
+  const xssPersisted = Array.isArray(xssPersistedPosts) ? xssPersistedPosts.find(p => p.id === xssPostId) : null;
+  assert(xssPersisted && !String(xssPersisted.title || '').includes('<script>'), `[SuiteG] XSS script tag leaked into persisted /api/posts: ${xssPersisted?.title}`);
 
   // 4. Duplicate Gmail & Username Protection (Playwright UI + Server API)
   const userPrimary = {
@@ -1819,13 +1840,13 @@ async function runSecurityAndUniquenessSuite(browser, trackers, errors, runId) {
     await page1.keyboard.press('Escape');
     await page1.locator('button[title="تكبير"]').waitFor({ state: 'detached', timeout: 5000 });
 
-    // UI Check: ReportModal open & submit
+    // UI Check: ReportModal open & submit (UI confirmation toast only; no /api/reports server route)
     await mediaArticle.locator('button[title="إبلاغ عن محتوى أو شبهة احتيال"]').click();
     await page1.locator('textarea[placeholder*="اذكر ما حدث بالتفصيل"]').fill('اختبار نموذج الإبلاغ التلقائي');
     await page1.getByRole('button', { name: 'إرسال البلاغ وتفعيل حماية الضمان' }).click();
     await page1.getByText(/تم استلام البلاغ وتجميد المعاملة بنجاح/).waitFor({ timeout: 5000 });
 
-    // UI Check: Seller Product Deletion via ProfileView (delete-product-*)
+    // UI Check: Seller Product Deletion via ProfileView (delete-product-*) + server verification
     suiteGProdId = await createProduct(page1, {
       title: `منتج_للحذف_${runId}`,
       description: 'منتج مخصص للتحقق من الحذف عبر الملف الشخصي.',
@@ -1839,6 +1860,8 @@ async function runSecurityAndUniquenessSuite(browser, trackers, errors, runId) {
     await page1.locator(`[data-testid="delete-product-${suiteGProdId}"]`).click();
     await page1.getByRole('button', { name: 'نعم، احذف نهائياً' }).click();
     await page1.locator(`[data-testid="delete-product-${suiteGProdId}"]`).waitFor({ state: 'detached', timeout: 8000 });
+    const prodsAfterDel = await (await fetch(`${BASE_URL}/api/products`)).json();
+    assert(Array.isArray(prodsAfterDel) && !prodsAfterDel.some(p => p.id === suiteGProdId), `[SuiteG] Product ${suiteGProdId} still exists on server after UI deletion!`);
     trackers.createdProductIds.delete(suiteGProdId);
   } finally {
     await ctx1.close();
@@ -1857,21 +1880,23 @@ async function runSecurityAndUniquenessSuite(browser, trackers, errors, runId) {
     `${BASE_URL}/api/auth/check-unique?username=${encodeURIComponent(userPrimary.username.toUpperCase())}&email=${encodeURIComponent(userPrimary.email.toUpperCase())}`,
     { headers: { 'x-handshake-token': hsTok, 'x-live-test-secret': TEST_SECRET } }
   )).json();
-  assert(uniqCheck.emailTaken === true && uniqCheck.usernameTaken === true && uniqCheck.available === false, '[SuiteG] /api/auth/check-unique failed to detect case-insensitive duplicates');
+  assert(uniqCheck.serverVerified === true && uniqCheck.emailTaken === true && uniqCheck.usernameTaken === true && uniqCheck.available === false, '[SuiteG] /api/auth/check-unique failed to detect case-insensitive duplicates');
 
   const dupEmailApi = await fetch(`${BASE_URL}/api/users`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ id: `e2e_dup_e_${runId}`, username: userAlt.username, email: userPrimary.email })
   });
-  assert(dupEmailApi.status === 409, `[SuiteG] Expected 409 for duplicate email, got ${dupEmailApi.status}`);
+  const dupEmailJson = await dupEmailApi.json().catch(() => ({}));
+  assert(dupEmailApi.status === 409 && dupEmailJson.error === 'EMAIL_EXISTS', `[SuiteG] Expected 409 EMAIL_EXISTS for duplicate email, got ${dupEmailApi.status}/${dupEmailJson.error}`);
 
   const dupUserApi = await fetch(`${BASE_URL}/api/users`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ id: `e2e_dup_u_${runId}`, username: userPrimary.username, email: userAlt.email })
   });
-  assert(dupUserApi.status === 409, `[SuiteG] Expected 409 for duplicate username, got ${dupUserApi.status}`);
+  const dupUserJson = await dupUserApi.json().catch(() => ({}));
+  assert(dupUserApi.status === 409 && dupUserJson.error === 'USERNAME_EXISTS', `[SuiteG] Expected 409 USERNAME_EXISTS for duplicate username, got ${dupUserApi.status}/${dupUserJson.error}`);
 
   // Playwright clean context trying duplicate Gmail & duplicate Username in Registration UI
   const ctx2 = await newHumanContext(browser);
@@ -1896,12 +1921,16 @@ async function runSecurityAndUniquenessSuite(browser, trackers, errors, runId) {
     await passRobotWidget(page2);
     await page2.locator('form button[type="submit"]').click();
     await page2.getByText(/مسجل مسبقاً|لا يمكن تكرار البريد/).first().waitFor({ timeout: 5000 });
+    assert(!(await page2.locator('[data-testid="register-otp-input"]').isVisible().catch(() => false)), '[SuiteG] OTP step opened despite duplicate email');
 
     // Now switch email to unique and try duplicate username
     await page2.locator('input[type="email"]').fill(userAlt.email);
     await page2.locator('[data-testid="register-username-input"]').fill(userPrimary.username); // duplicate username
     await page2.locator('form button[type="submit"]').click();
     await page2.getByText(/محجوز بالفعل|محجوز ومستخدم/).first().waitFor({ timeout: 5000 });
+    assert(!(await page2.locator('[data-testid="register-otp-input"]').isVisible().catch(() => false)), '[SuiteG] OTP step opened despite duplicate username');
+    const altCheckRes = await fetch(`${BASE_URL}/api/users/${encodeURIComponent(userAlt.username)}`);
+    assert(altCheckRes.status === 404, `[SuiteG] Duplicate registration UI unexpectedly created ${userAlt.username} (HTTP ${altCheckRes.status})`);
   } finally {
     await ctx2.close();
   }

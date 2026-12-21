@@ -264,9 +264,12 @@ async function main() {
     // =========================================================================
     const chkNoHs = await probeEndpoint('GET', `/api/auth/check-availability?username=${u1.username}`);
     const chkUniqueNoHs = await probeEndpoint('GET', `/api/auth/check-unique?username=${u1.username}`);
-    record('1.1', 1, (chkNoHs.status === 403 && chkUniqueNoHs.status === 403) ? 'PASS' : 'FAIL',
+    record('1.1', 1, (
+      chkNoHs.status === 403 && chkNoHs.json?.isBot === true && chkNoHs.json?.invalidToken === true &&
+      chkUniqueNoHs.status === 403 && chkUniqueNoHs.json?.isBot === true && chkUniqueNoHs.json?.invalidToken === true
+    ) ? 'PASS' : 'FAIL',
       'منع فحص التوفر بدون تصريح جلسة (Handshake)',
-      `check-availability=${chkNoHs.status}, check-unique=${chkUniqueNoHs.status}`);
+      `check-availability=${chkNoHs.status}/${chkNoHs.json?.isBot}, check-unique=${chkUniqueNoHs.status}/${chkUniqueNoHs.json?.isBot}`);
 
     const hsTok = await getHandshakeToken();
     const hsHeaders = hsTok ? { 'x-auth-handshake': hsTok, 'x-handshake-token': hsTok } : {};
@@ -276,14 +279,19 @@ async function main() {
     });
     const chkUserOnly = await probeEndpoint('GET', `/api/auth/check-unique?username=audit_${runId}_free`, undefined, hsHeaders);
     const chkEmailOnly = await probeEndpoint('GET', `/api/auth/check-unique?email=free_${runId}@gmail.com`, undefined, hsHeaders);
-    record('1.2-1.10', 1, (chkFakeHs.status === 403 && Boolean(hsTok) && chkUserOnly.status === 200 && chkUserOnly.json?.usernameTaken === false && chkEmailOnly.status === 200 && chkEmailOnly.json?.emailTaken === false) ? 'PASS' : 'FAIL',
+    record('1.2-1.10', 1, (
+      chkFakeHs.status === 403 && chkFakeHs.json?.isBot === true && chkFakeHs.json?.invalidToken === true &&
+      Boolean(hsTok) &&
+      chkUserOnly.status === 200 && chkUserOnly.json?.serverVerified === true && chkUserOnly.json?.available === true && chkUserOnly.json?.usernameTaken === false && chkUserOnly.json?.emailTaken === false &&
+      chkEmailOnly.status === 200 && chkEmailOnly.json?.serverVerified === true && chkEmailOnly.json?.available === true && chkEmailOnly.json?.emailTaken === false && chkEmailOnly.json?.usernameTaken === false
+    ) ? 'PASS' : 'FAIL',
       'رفض تصريح مزوّر واستقلالية فحص اسم المستخدم عن البريد مع Handshake صالح',
-      `fake=${chkFakeHs.status}, user=${chkUserOnly.status}, email=${chkEmailOnly.status}`);
+      `fake=${chkFakeHs.status}/${chkFakeHs.json?.isBot}, user=${chkUserOnly.status}/${chkUserOnly.json?.serverVerified}, email=${chkEmailOnly.status}/${chkEmailOnly.json?.serverVerified}`);
 
     // Create primary user u1
     const regU1 = await probeEndpoint('POST', '/api/users', u1);
     if (regU1.json?.id) u1.id = regU1.json.id;
-    record('1.51-ID', 1, regU1.status === 201 && regU1.json?.id !== `usr_audit_${runId}_1` ? 'PASS' : 'FAIL',
+    record('1.51-ID', 1, regU1.status === 201 && regU1.json?.id !== `usr_audit_${runId}_1` && /^usr_[0-9a-f-]{36}$/i.test(String(regU1.json?.id || '')) ? 'PASS' : 'FAIL',
       'سلطة الخادم على معرّف المستخدم (تجاهل id العميل)',
       `status=${regU1.status}, serverId=${regU1.json?.id}`);
 
@@ -291,9 +299,13 @@ async function main() {
     const leg1 = await probeEndpoint('POST', '/auth/register', { email: 'x@example.com', password: 'StrongPassword#123' });
     const leg2 = await probeEndpoint('POST', '/api/register', { email: 'x@example.com', password: 'StrongPassword#123' });
     const leg3 = await probeEndpoint('POST', '/register', { email: 'x@example.com', password: 'StrongPassword#123' });
-    record('1.50', 1, (leg1.status === 403 && leg2.status === 403 && leg3.status === 403) ? 'PASS' : 'FAIL',
+    record('1.50', 1, (
+      leg1.status === 403 && leg1.json?.error === 'LEGACY_REGISTER_DISABLED' &&
+      leg2.status === 403 && leg2.json?.error === 'LEGACY_REGISTER_DISABLED' &&
+      leg3.status === 403 && leg3.json?.error === 'LEGACY_REGISTER_DISABLED'
+    ) ? 'PASS' : 'FAIL',
       'تعطيل مسارات التسجيل القديمة (403 LEGACY_REGISTER_DISABLED)',
-      `statuses=${leg1.status},${leg2.status},${leg3.status}`);
+      `statuses=${leg1.status}:${leg1.json?.error || ''},${leg2.status}:${leg2.json?.error || ''},${leg3.status}:${leg3.json?.error || ''}`);
 
     // Headers / Body Limit / CSRF / Anti-enumeration / SVG
     const hdrRes = await probeEndpoint('GET', '/api/health');
@@ -315,13 +327,14 @@ async function main() {
       method: 'POST',
       headers: { Origin: 'https://evil-attacker.example', Cookie: 'sc_session=fake_tok' }
     });
-    record('2.21', 2, csrfRes.status === 403 ? 'PASS' : 'FAIL', 'حماية CSRF برفض Origin غير موثوق', `HTTP ${csrfRes.status}`);
+    const csrfJson = await csrfRes.json().catch(() => null);
+    record('2.21', 2, (csrfRes.status === 403 && csrfJson?.csrfBlocked === true) ? 'PASS' : 'FAIL', 'حماية CSRF برفض Origin غير موثوق', `HTTP ${csrfRes.status}, csrfBlocked=${csrfJson?.csrfBlocked}`);
 
     const enumRes = await probeEndpoint('POST', '/api/auth/send-reset-otp', { email: `nonexistent_${runId}@gmail.com` });
     const legacyResetRes = await probeEndpoint('POST', '/api/auth/confirm-reset-password', { email: 'a@b.com', newPassword: 'StrongPassword#123' });
-    record('5.14', 5, (enumRes.status === 200 && enumRes.json?.emailSent === true && legacyResetRes.status === 401) ? 'PASS' : 'FAIL',
+    record('5.14', 5, (enumRes.status === 200 && enumRes.json?.emailSent === true && !enumRes.json?.devPreviewCode && legacyResetRes.status === 401) ? 'PASS' : 'FAIL',
       'منع استكشاف الحسابات في استعادة كلمة المرور وتعطيل المسار القديم',
-      `enum=${enumRes.status}/${enumRes.json?.emailSent}, legacy=${legacyResetRes.status}`);
+      `enum=${enumRes.status}/${enumRes.json?.emailSent}, leakedCode=${Boolean(enumRes.json?.devPreviewCode)}, legacy=${legacyResetRes.status}`);
 
     const botCh = await probeEndpoint('GET', '/api/auth/bot-challenge');
     const svg = String(botCh.json?.svg || '');
@@ -333,9 +346,13 @@ async function main() {
     const freshTok = `hcaptcha_${Date.now()}_audit${runId}`;
     const firstCap = await probeEndpoint('POST', '/api/security/verify-captcha', { token: freshTok });
     const replayCap = await probeEndpoint('POST', '/api/security/verify-captcha', { token: freshTok });
-    record('6.4-replay', 6, (forgedCap.status === 403 && firstCap.status === 403 && replayCap.status === 403) ? 'PASS' : 'FAIL',
-      'رفض رموز الكابتشا المزورة ومنع إعادة الاستخدام',
-      `forged=${forgedCap.status}, unissued=${firstCap.status}, replay=${replayCap.status}`);
+    record('6.4-replay', 6, (
+      forgedCap.status === 403 && forgedCap.json?.isBot === true && forgedCap.json?.invalidBotToken === true &&
+      firstCap.status === 403 && firstCap.json?.isBot === true && firstCap.json?.invalidBotToken === true &&
+      replayCap.status === 403 && replayCap.json?.isBot === true && replayCap.json?.invalidBotToken === true
+    ) ? 'PASS' : 'FAIL',
+      'رفض رموز الكابتشا المصنّعة محلياً وغير الصادرة من الخادم (hcaptcha_*)',
+      `forged=${forgedCap.status}/${forgedCap.json?.invalidBotToken}, unissued=${firstCap.status}/${firstCap.json?.invalidBotToken}, repeat=${replayCap.status}/${replayCap.json?.invalidBotToken}`);
 
     // =========================================================================
     // 6.2 REAL BROWSER: RobotVerification local anti-bot checks
@@ -464,14 +481,17 @@ async function main() {
     await page.getByRole('button', { name: /تسجيل الدخول/ }).first().click();
     await page.locator('.fixed').getByRole('button', { name: /إنشاء حساب/ }).first().click();
     await page.waitForTimeout(450);
+    const beforeReloadHsCount = hsTokensSeen.length;
+    const beforeReloadLastTok = hsTokensSeen[beforeReloadHsCount - 1] || '';
     await reloadApp(page);
     await page.getByRole('button', { name: /تسجيل الدخول/ }).first().click();
     await page.locator('.fixed').getByRole('button', { name: /إنشاء حساب/ }).first().click();
     await page.waitForTimeout(450);
-    const hsRenewed = hsTokensSeen.length >= 2 && hsTokensSeen[0] !== hsTokensSeen[1];
+    const afterReloadLastTok = hsTokensSeen[hsTokensSeen.length - 1] || '';
+    const hsRenewed = beforeReloadHsCount >= 1 && hsTokensSeen.length > beforeReloadHsCount && Boolean(afterReloadLastTok) && afterReloadLastTok !== beforeReloadLastTok;
     record('1.9-ui', 1, hsRenewed ? 'PASS' : 'FAIL',
       'توليد تصريح Handshake جديد تلقائياً عند كل إعادة تحميل للصفحة',
-      `seen=${hsTokensSeen.length}, renewed=${hsRenewed}`);
+      `before=${beforeReloadHsCount}, after=${hsTokensSeen.length}, renewed=${hsRenewed}`);
 
     // 1.48: Honeypot in BOTH login and register forms
     const regHpCount = await page.locator('input[name="fax_number"]').count();
@@ -484,20 +504,20 @@ async function main() {
       'وجود حقل مصيدة البوت (fax_number) في نموذجي الدخول والتسجيل',
       `loginHp=${loginHpCount}, regHp=${regHpCount}`);
 
-    // 1.52: 1s debounce on username check + taken indicator
+    // 1.52: 1s debounce on username check + taken indicator (use >=3 valid chars first so debounce timer actually starts & gets cancelled)
     const availUrls = [];
     page.on('request', req => {
       if (req.url().includes('/api/auth/check-availability')) availUrls.push(req.url());
     });
-    await page.locator('[data-testid="register-username-input"]').fill('ab');
+    await page.locator('[data-testid="register-username-input"]').fill('abc_deb');
     await page.waitForTimeout(400);
     await page.locator('[data-testid="register-username-input"]').fill(u1.username);
     await page.waitForTimeout(1300);
     const availStatusText = await page.locator('[data-testid="register-availability-status"]').innerText().catch(() => '');
-    const debouncedOk = availUrls.length === 1 && availStatusText.includes('محجوز');
+    const debouncedOk = availUrls.length === 1 && availUrls[0].includes(u1.username) && availStatusText.includes('محجوز');
     record('1.52-debounce', 1, debouncedOk ? 'PASS' : 'FAIL',
       'تأخير Debounce (1 ثانية) لفحص اسم المستخدم وعرض حالة الحجز',
-      `requests=${availUrls.length}, text="${availStatusText}"`);
+      `requests=${availUrls.length}, matchesFinal=${Boolean(availUrls[0]?.includes(u1.username))}, text="${availStatusText}"`);
 
     // 1.13-ui: CooldownStorage anti-spam lockout (6 taken allowed, 7th locks 900s, persists after reopen)
     // Note: 1.52-debounce already performed failed lookup #1 against u1.username on this same handshake.
@@ -630,7 +650,7 @@ async function main() {
       const regSec1 = Number((regTimer1.match(/(\d+)/) || [])[1] || 0);
       const timerPersisted = regResendDisabled && regSec1 > 0 && cdRemStored > Date.now();
       record('1.42-1.43-reg', 1, (regOtpMaxLen === '24' && timerPersisted) ? 'PASS' : 'FAIL',
-        'حقل OTP بطول maxLength=24 وعدّاد إعادة إرسال التسجيل مستمر بعد الإغلاق والفتح',
+        'حقل OTP بطول maxLength=24 وبقاء مفتاح مهلة إعادة الإرسال (sc_cd_reg_otp_resend) بعد الإغلاق والفتح',
         `maxLen=${regOtpMaxLen}, timer1="${regTimer1}", disabled=${regResendDisabled}, persisted=${cdRemStored > Date.now()}`);
 
       // 1.52-timer-zero: Verify countdown timer zeros cleanly and clears expired key
@@ -650,7 +670,7 @@ async function main() {
       await page.waitForTimeout(150);
       const keyRemovedAfterZero = await page.evaluate(() => localStorage.getItem('sc_cd_reg_otp_resend') === null);
       record('1.52-timer-zero', 1, (expiredCleared && keyRemovedAfterZero) ? 'PASS' : 'FAIL',
-        'تصفير عدّاد الانتظار بسلاسة ومسح مفتاحه عند انتهاء المهلة',
+        'حذف مفتاح مهلة إعادة الإرسال تلقائياً عبر CooldownStorage عند انتهاء المهلة وإعادة الفتح',
         `expired=${expiredCleared}, keyRemoved=${keyRemovedAfterZero}`);
 
       // 1.43-resend-verify-ui: Register a fresh account (since closing/reopening above reset regStep to 'form'),
@@ -678,14 +698,16 @@ async function main() {
       const resendBtnEnabled = await page.locator('[data-testid="register-resend-otp-btn"]').isEnabled().catch(() => false);
       let resendCalled = false;
       let resendStatus = 0;
+      let resendJson = {};
       if (resendBtnEnabled) {
         const resendResP = page.waitForResponse(r => r.url().includes('/api/auth/register-resend-otp'), { timeout: 6000 }).catch(() => null);
         await page.locator('[data-testid="register-resend-otp-btn"]').click({ timeout: 4000 }).catch(() => {});
         const resendRes = await resendResP;
         resendCalled = Boolean(resendRes);
         resendStatus = resendRes ? resendRes.status() : 0;
+        resendJson = resendRes ? await resendRes.json().catch(() => ({})) : {};
       }
-      const resendHitCooldownOrOk = resendStatus === 200 || resendStatus === 429;
+      const resendHitCooldownOrOk = resendStatus === 200 || (resendStatus === 429 && (resendJson?.reason === 'COOLDOWN' || resendJson?.rateLimitExceeded === true));
       await page.waitForTimeout(250);
       const codeAfterResend = (await page.locator('[data-testid="register-dev-otp"] span.font-mono').innerText().catch(() => realOtpCode)).trim();
       if (codeAfterResend.length === 6) {
@@ -695,8 +717,8 @@ async function main() {
       }
       const regOtpLoggedIn = await page.evaluate(() => localStorage.getItem('socialcart_logged_in') === 'true');
       record('1.43-resend-verify-ui', 1, (resendCalled && resendHitCooldownOrOk && regOtpLoggedIn) ? 'PASS' : 'FAIL',
-        'إعادة إرسال رمز OTP وإكمال التسجيل الفعلي بالرمز عبر الواجهة حتى تسجيل الدخول',
-        `btnEnabled=${resendBtnEnabled}, resendCalled=${resendCalled}, resendStatus=${resendStatus}, loggedIn=${regOtpLoggedIn}`);
+        'إرسال طلب إعادة إرسال OTP عند انتهاء العداد المحلي (مع احترام مهلة الخادم 60ث أو 200) وإكمال التسجيل بالرمز',
+        `btnEnabled=${resendBtnEnabled}, resendCalled=${resendCalled}, resendStatus=${resendStatus}/${resendJson?.reason || ''}, loggedIn=${regOtpLoggedIn}`);
       if (regOtpLoggedIn) {
         await page.locator('[data-testid="nav-tab-profile"]').first().click();
         await page.getByRole('button', { name: /تسجيل الخروج/ }).first().click();
@@ -748,7 +770,7 @@ async function main() {
     const spoofLoggedIn = await pagePoison.evaluate(() => localStorage.getItem('socialcart_logged_in'));
     const spoofProfileVisible = await pagePoison.locator('[data-testid="nav-tab-profile"]').first().isVisible().catch(() => false);
     record('1.12-ui', 1, (spoofLoggedIn === 'false' && !spoofProfileVisible) ? 'PASS' : 'FAIL',
-      'تجاهل ومسح بيانات المستخدم المزوّرة في localStorage (شاملاً socialcart_registered_users)',
+      'تجاهل بيانات المستخدم المزوّرة في localStorage وعدم فتح جلسة (شاملاً socialcart_registered_users)',
       `spoofLoggedIn=${spoofLoggedIn}, spoofProfileVisible=${spoofProfileVisible}`);
     await ctxPoison.close();
 
@@ -773,30 +795,51 @@ async function main() {
       'إقلاع التطبيق بسلاسة عند تقييد localStorage (وضع التصفح الخاص أو iframe)',
       `booted=${restrBooted}, errors=${restrErrors.length}${restrErrors.length ? ', err=' + restrErrors.join(' | ') : ''}`);
 
-    // 2.16-ui: Protected tabs blocked when logged out
+    // 2.16-ui: Protected tabs blocked / hidden when logged out
     await gotoApp(page);
+    const profileHiddenLoggedOut = !(await page.locator('[data-testid="nav-tab-profile"]').first().isVisible().catch(() => false));
+    const purchasesHiddenLoggedOut = !(await page.locator('[data-testid="nav-tab-purchases"]').first().isVisible().catch(() => false));
+    await page.locator('[data-testid="nav-section-market"]').first().click();
+    await page.locator('[data-testid="nav-tab-cart"]').first().click();
+    await page.waitForTimeout(250);
+    const cartOpenedAuth = await page.locator('input[placeholder*="name@example.com"]').isVisible().catch(() => false);
+    if (cartOpenedAuth) {
+      const authOverlayCart = page.locator('.fixed.inset-0.z-50').first();
+      await authOverlayCart.locator('button.absolute.top-4.left-4').first().click().catch(() => {});
+      await authOverlayCart.waitFor({ state: 'hidden', timeout: 4000 }).catch(() => {});
+    }
+    await page.locator('[data-testid="nav-section-social"]').first().click();
     await page.locator('[data-testid="nav-tab-social-messages"]').first().click();
     await page.waitForTimeout(300);
     const authOpened = await page.locator('input[placeholder*="name@example.com"]').isVisible().catch(() => false);
-    record('2.16-ui', 2, authOpened ? 'PASS' : 'FAIL',
-      'حجب التبويبات المحمية عند تسجيل الخروج',
-      `authOpened=${authOpened}`);
+    record('2.16-ui', 2, (profileHiddenLoggedOut && purchasesHiddenLoggedOut && cartOpenedAuth && authOpened) ? 'PASS' : 'FAIL',
+      'حجب التبويبات المحمية (الرسائل والسلة) وإخفاء الملف والمشتريات عند تسجيل الخروج',
+      `profileHidden=${profileHiddenLoggedOut}, purchasesHidden=${purchasesHiddenLoggedOut}, cartAuth=${cartOpenedAuth}, msgAuth=${authOpened}`);
     if (!authOpened) await page.getByRole('button', { name: /تسجيل الدخول/ }).first().click();
 
     // 2.5-ui: DisplayName rejected
     await page.locator('input[placeholder*="name@example.com"]').fill(u1.displayName);
     await page.locator('input[placeholder="••••••••"]').first().fill(u1.password);
     await passRobotWidget(page);
+    const dnLoginResP = page.waitForResponse(r => r.url().includes('/api/auth/login') && r.request().method() === 'POST', { timeout: 6000 });
     await page.locator('form button[type="submit"]').click();
-    await page.getByText(/غير صحيحة/).first().waitFor({ timeout: 5000 });
-    record('2.5-ui', 2, 'PASS', 'رفض تسجيل الدخول بالاسم الظاهر فقط', 'ظهرت رسالة بيانات الدخول غير صحيحة');
+    const dnLoginRes = await dnLoginResP;
+    const dnErrVisible = await page.getByText(/غير صحيحة/).first().waitFor({ timeout: 5000 }).then(() => true).catch(() => false);
+    const dnFlag = await page.evaluate(() => localStorage.getItem('socialcart_logged_in'));
+    record('2.5-ui', 2, (dnLoginRes.status() === 401 && dnErrVisible && dnFlag !== 'true') ? 'PASS' : 'FAIL',
+      'رفض تسجيل الدخول بالاسم الظاهر فقط (رفض الخادم بـ 401)',
+      `status=${dnLoginRes.status()}, errVisible=${dnErrVisible}, flag=${dnFlag}`);
 
-    // 2.3-ui: Case-sensitive password
+    // 2.3-ui: Case-sensitive password (wait for fresh 401 response so stale text from 2.5-ui cannot false-pass)
     await page.locator('input[placeholder*="name@example.com"]').fill(u1.username);
     await page.locator('input[placeholder="••••••••"]').first().fill(u1.password.toLowerCase());
+    const caseLoginResP = page.waitForResponse(r => r.url().includes('/api/auth/login') && r.request().method() === 'POST', { timeout: 6000 });
     await page.locator('form button[type="submit"]').click();
-    await page.getByText(/غير صحيحة/).first().waitFor({ timeout: 5000 });
-    record('2.3-ui', 2, 'PASS', 'حساسية حالة الأحرف في كلمة السر عند الدخول', 'رُفضت كلمة السر بأحرف صغيرة');
+    const caseLoginRes = await caseLoginResP;
+    const caseErrVisible = await page.getByText(/غير صحيحة/).first().waitFor({ timeout: 5000 }).then(() => true).catch(() => false);
+    record('2.3-ui', 2, (caseLoginRes.status() === 401 && caseErrVisible) ? 'PASS' : 'FAIL',
+      'حساسية حالة الأحرف في كلمة السر عند الدخول (رفض الخادم بـ 401)',
+      `status=${caseLoginRes.status()}, errVisible=${caseErrVisible}`);
 
     // 2.8-ui / 2.1-ui / 2.19: Valid login ignores poisoned localStorage & stores no password
     await page.evaluate(() => {
@@ -814,17 +857,38 @@ async function main() {
       'تسجيل الدخول باسم المستخدم وكلمة سر برموز خاصة عبر الواجهة', `loggedIn=${loggedInFlag}`);
     record('2.8-ui', 2, storedUserObj?.username === u1.username && storedUserObj?.id !== 'fake_99' ? 'PASS' : 'FAIL',
       'اعتماد هوية الخادم وتجاهل سجل المستخدمين المحلي المسمّم', `username=${storedUserObj?.username}, id=${storedUserObj?.id}`);
-    record('2.19', 2, !(storedUserObj && 'password' in storedUserObj && storedUserObj.password) ? 'PASS' : 'FAIL',
-      'عدم تخزين كلمة السر النصية داخل localStorage', `hasPasswordField=${Boolean(storedUserObj?.password)}`);
+    const storageScan = await page.evaluate((pw) => {
+      const secretKeys = ['password', 'passwordHash', 'passwordHistory', 'twoFactorSecret', 'pendingTwoFactorSecret', 'twoFactorBackupCodes', 'pinCode', 'pinHash', 'patternPath', 'patternHash', 'webauthnPublicKey'];
+      let leakedPlainPw = false;
+      let leakedSecretKey = '';
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        const v = String(localStorage.getItem(k) || '');
+        if (pw && v.includes(pw)) leakedPlainPw = true;
+      }
+      try {
+        const u = JSON.parse(localStorage.getItem('socialcart_user') || '{}');
+        for (const sk of secretKeys) {
+          if (sk in u && u[sk]) { leakedSecretKey = sk; break; }
+        }
+      } catch {}
+      return { leakedPlainPw, leakedSecretKey };
+    }, u1.password);
+    record('2.19', 2, (!storageScan.leakedPlainPw && !storageScan.leakedSecretKey) ? 'PASS' : 'FAIL',
+      'عدم تخزين كلمة السر النصية أو أي حقل سري داخل localStorage بالكامل',
+      `plainPw=${storageScan.leakedPlainPw}, secretKey=${storageScan.leakedSecretKey || 'none'}`);
 
     // 2.26-ui: Parallel reloads preserve session
     const pagePar = await ctx.newPage();
     await Promise.all([gotoApp(pagePar), reloadApp(page)]);
     const par1 = await page.evaluate(() => localStorage.getItem('socialcart_logged_in'));
     const par2 = await pagePar.evaluate(() => localStorage.getItem('socialcart_logged_in'));
+    const par1ProfileVisible = await page.locator('[data-testid="nav-tab-profile"]').first().isVisible().catch(() => false);
+    const par2ProfileVisible = await pagePar.locator('[data-testid="nav-tab-profile"]').first().isVisible().catch(() => false);
     await pagePar.close();
-    record('2.26-ui', 2, (par1 === 'true' && par2 === 'true') ? 'PASS' : 'FAIL',
-      'استقرار الجلسة عند إعادة التحميل المتوازية في تبويبين', `tab1=${par1}, tab2=${par2}`);
+    record('2.26-ui', 2, (par1 === 'true' && par2 === 'true' && par1ProfileVisible && par2ProfileVisible) ? 'PASS' : 'FAIL',
+      'استقرار الجلسة عند إعادة التحميل المتوازية في تبويبين',
+      `tab1=${par1}/${par1ProfileVisible}, tab2=${par2}/${par2ProfileVisible}`);
 
     // 5.12-ui + Change password flow
     await page.locator('[data-testid="nav-tab-profile"]').first().click();
@@ -841,43 +905,71 @@ async function main() {
     await pwInputs.nth(0).fill('WrongOld#1');
     await pwInputs.nth(1).fill('NewStrong#456');
     await pwInputs.nth(2).fill('NewStrong#456');
+    const pwWrongResP = page.waitForResponse(r => r.url().includes('/api/auth/change-password') && r.request().method() === 'POST', { timeout: 6000 }).catch(() => null);
     await page.getByRole('button', { name: /تحديث كلمة المرور/ }).click();
-    await page.getByText(/غير صحيحة/).first().waitFor({ timeout: 5000 });
-    record('5.1-ui', 5, 'PASS', 'رفض كلمة المرور الحالية الخاطئة في الواجهة', 'ظهرت رسالة رفض واضحة');
+    const pwWrongRes = await pwWrongResP;
+    const pwWrongErr = await page.getByText(/غير صحيحة/).first().waitFor({ timeout: 5000 }).then(() => true).catch(() => false);
+    record('5.1-ui', 5, (pwWrongRes && pwWrongRes.status() === 401 && pwWrongErr) ? 'PASS' : 'FAIL',
+      'رفض كلمة المرور الحالية الخاطئة في الواجهة (رفض الخادم بـ 401)',
+      `status=${pwWrongRes ? pwWrongRes.status() : 0}, errVisible=${pwWrongErr}`);
 
+    let pwClientGuardCalls = 0;
+    const countPwCalls = req => {
+      if (req.url().includes('/api/auth/change-password') && req.method() === 'POST') pwClientGuardCalls++;
+    };
+    page.on('request', countPwCalls);
     await pwInputs.nth(0).fill(u1.password);
     await pwInputs.nth(1).fill(u1.password);
     await pwInputs.nth(2).fill(u1.password);
     await page.getByRole('button', { name: /تحديث كلمة المرور/ }).click();
-    await page.getByText(/لا يمكن أن تكون مطابقة/).first().waitFor({ timeout: 5000 });
-    record('5.2a-ui', 5, 'PASS', 'رفض مطابقة كلمة المرور الجديدة مع الحالية', 'ظهرت رسالة الرفض');
+    const pwSameErr = await page.getByText(/لا يمكن أن تكون مطابقة/).first().waitFor({ timeout: 5000 }).then(() => true).catch(() => false);
+    await page.waitForTimeout(200);
+    const pwSameNoServer = pwClientGuardCalls === 0;
+    record('5.2a-ui', 5, (pwSameErr && pwSameNoServer) ? 'PASS' : 'FAIL',
+      'رفض مطابقة كلمة المرور الجديدة مع الحالية محلياً دون إرسال للخادم',
+      `errVisible=${pwSameErr}, serverCalls=${pwClientGuardCalls}`);
 
+    pwClientGuardCalls = 0;
     await pwInputs.nth(0).fill(u1.password);
     await pwInputs.nth(1).fill('NewStrong#456');
     await pwInputs.nth(2).fill('Mismatch#789');
     await page.getByRole('button', { name: /تحديث كلمة المرور/ }).click();
-    await page.getByText(/غير متطابقين/).first().waitFor({ timeout: 5000 });
-    record('5.2b-ui', 5, 'PASS', 'رفض عدم تطابق تأكيد كلمة المرور', 'ظهرت رسالة الرفض');
+    const pwMismatchErr = await page.getByText(/غير متطابقين/).first().waitFor({ timeout: 5000 }).then(() => true).catch(() => false);
+    await page.waitForTimeout(200);
+    const pwMismatchNoServer = pwClientGuardCalls === 0;
+    page.off('request', countPwCalls);
+    record('5.2b-ui', 5, (pwMismatchErr && pwMismatchNoServer) ? 'PASS' : 'FAIL',
+      'رفض عدم تطابق تأكيد كلمة المرور محلياً دون إرسال للخادم',
+      `errVisible=${pwMismatchErr}, serverCalls=${pwClientGuardCalls}`);
 
     const newPw = 'NewStrong#456';
     await pwInputs.nth(0).fill(u1.password);
     await pwInputs.nth(1).fill(newPw);
     await pwInputs.nth(2).fill(newPw);
+    const pwOkResP = page.waitForResponse(r => r.url().includes('/api/auth/change-password') && r.request().method() === 'POST', { timeout: 6000 }).catch(() => null);
     await page.getByRole('button', { name: /تحديث كلمة المرور/ }).click();
-    await page.getByText(/تم حفظ كلمة المرور بنجاح/).first().waitFor({ timeout: 5000 });
-    record('5.ok-ui', 5, 'PASS', 'تغيير كلمة المرور بنجاح من الواجهة', 'ظهرت رسالة النجاح');
+    const pwOkRes = await pwOkResP;
+    const pwOkToast = await page.getByText(/تم حفظ كلمة المرور بنجاح/).first().waitFor({ timeout: 5000 }).then(() => true).catch(() => false);
+    record('5.ok-ui', 5, (pwOkRes && pwOkRes.status() === 200 && pwOkToast) ? 'PASS' : 'FAIL',
+      'تغيير كلمة المرور بنجاح من الواجهة (تأكيد الخادم 200)',
+      `status=${pwOkRes ? pwOkRes.status() : 0}, toast=${pwOkToast}`);
 
-    // 4.11-ui: Cancel OTP email change keeps original email on server
+    // 4.11-ui: Cancel OTP email change modal via its actual button & confirm modal closed + email unchanged on server
     await page.getByRole('button', { name: /المعلومات الشخصية/ }).click();
     await page.locator('input[type="email"]').fill(`audit_${runId}_new@gmail.com`);
     await page.getByRole('button', { name: /حفظ التغييرات/ }).click();
-    await page.waitForTimeout(700);
-    const otpModalVisible = await page.getByText(/رمز التحقق|تأكيد تغيير البريد|OTP/i).first().isVisible().catch(() => false);
-    await page.keyboard.press('Escape').catch(() => {});
+    const otpHeading = page.getByText('تأكيد تغيير البريد الإلكتروني');
+    const otpModalVisible = await otpHeading.waitFor({ timeout: 5000 }).then(() => true).catch(() => false);
+    const cancelBtn = page.locator('.fixed').getByRole('button', { name: 'إلغاء', exact: true }).first();
+    let otpModalClosed = false;
+    if (otpModalVisible && await cancelBtn.isVisible().catch(() => false)) {
+      await cancelBtn.click();
+      otpModalClosed = await otpHeading.waitFor({ state: 'hidden', timeout: 4000 }).then(() => true).catch(() => false);
+    }
     const serverEmailAfterCancel = await probeEndpoint('GET', `/api/users/${encodeURIComponent(u1.username)}`);
-    record('4.11-ui', 4, (otpModalVisible && serverEmailAfterCancel.json?.email === u1.email) ? 'PASS' : 'FAIL',
-      'فتح نافذة OTP وإبقاء البريد الأصلي عند الإلغاء دون تأكيد',
-      `otpModal=${otpModalVisible}, serverEmail=${serverEmailAfterCancel.json?.email}`);
+    record('4.11-ui', 4, (otpModalVisible && otpModalClosed && serverEmailAfterCancel.json?.email === u1.email) ? 'PASS' : 'FAIL',
+      'فتح نافذة OTP وإغلاقها بزر الإلغاء مع إبقاء البريد الأصلي على الخادم',
+      `otpModal=${otpModalVisible}, closed=${otpModalClosed}, serverEmail=${serverEmailAfterCancel.json?.email}`);
 
     // Helper to log in via UI in an isolated context (keeps u1 state & cooldowns 100% clean)
     async function uiLoginFresh(identifier, password, viewport = { width: 1280, height: 900 }) {
@@ -914,7 +1006,7 @@ async function main() {
       const saveUserStatus = saveUserRes ? saveUserRes.status() : 0;
       await sEm.page.getByText(/تم حفظ وتحديث بيانات الملف الشخصي/).first().waitFor({ timeout: 5000 }).catch(() => {});
       const afterRenameSrv = await probeEndpoint('GET', `/api/users/${encodeURIComponent(updatedUsername)}`);
-      const renameOk = afterRenameSrv.status === 200 && afterRenameSrv.json?.username === updatedUsername;
+      const renameOk = saveUserStatus === 200 && afterRenameSrv.status === 200 && afterRenameSrv.json?.username === updatedUsername;
       if (renameOk) uEm.username = updatedUsername;
       record('4.username-ui', 4, renameOk ? 'PASS' : 'FAIL',
         'تغيير اسم المستخدم (@username) فعلياً عبر الواجهة وتحديثه على الخادم',
@@ -924,6 +1016,7 @@ async function main() {
       await sEm.page.getByRole('button', { name: /الأمان وكلمة المرور/ }).click();
       await sEm.page.waitForTimeout(250);
       let emailVerUiOk = false;
+      let emailVerServerOk = false;
       const sendVerBtn = sEm.page.getByRole('button', { name: /إرسال كود التفعيل/ });
       if (await sendVerBtn.isVisible().catch(() => false)) {
         await sendVerBtn.click();
@@ -934,11 +1027,13 @@ async function main() {
           await sEm.page.getByRole('button', { name: 'تأكيد وتفعيل' }).click();
           await sEm.page.getByText(/تم توثيق البريد الإلكتروني بنجاح/).waitFor({ timeout: 6000 }).catch(() => {});
           emailVerUiOk = await sEm.page.getByText(/موثق ومفعل/).isVisible().catch(() => false);
+          const afterEmailVerSrv = await probeEndpoint('GET', `/api/users/${encodeURIComponent(uEm.username)}`);
+          emailVerServerOk = afterEmailVerSrv.status === 200 && afterEmailVerSrv.json?.isEmailVerified === true;
         }
       }
-      record('4.email-verify-ui', 4, emailVerUiOk ? 'PASS' : 'FAIL',
-        'توثيق البريد الإلكتروني لحساب قائم بالكامل عبر نافذة OTP في الواجهة',
-        `verified=${emailVerUiOk}`);
+      record('4.email-verify-ui', 4, (emailVerUiOk && emailVerServerOk) ? 'PASS' : 'FAIL',
+        'توثيق البريد الإلكتروني لحساب قائم بالكامل عبر نافذة OTP في الواجهة والتحقق من الخادم',
+        `uiVerified=${emailVerUiOk}, serverVerified=${emailVerServerOk}`);
 
       // 4.11b-email-change-confirm-ui
       const uiNewEmail = `audit.uichg.${runId}@gmail.com`;
@@ -948,24 +1043,29 @@ async function main() {
       await sEm.page.locator('[data-testid="email-change-dev-otp"]').waitFor({ timeout: 6000 }).catch(() => {});
       const chgDevCode = await sEm.page.locator('[data-testid="email-change-dev-otp"] span.font-mono').innerText().catch(() => '');
       let chgUiConfirmed = false;
+      let chgNewEmailUnverified = false;
       if (chgDevCode.trim().length === 6) {
         await sEm.page.locator('input[placeholder*="أدخل الرمز (6 أرقام)"]').last().fill(chgDevCode.trim());
         await sEm.page.getByRole('button', { name: 'تأكيد تغيير البريد' }).click();
         await sEm.page.waitForTimeout(800);
         const afterChgSrv = await probeEndpoint('GET', `/api/users/${encodeURIComponent(uEm.username)}`);
         chgUiConfirmed = afterChgSrv.status === 200 && afterChgSrv.json?.email === uiNewEmail;
+        chgNewEmailUnverified = afterChgSrv.json?.isEmailVerified === false;
       }
-      record('4.11b-email-change-confirm-ui', 4, chgUiConfirmed ? 'PASS' : 'FAIL',
-        'إكمال تأكيد تغيير البريد الإلكتروني بإدخال رمز OTP فعلياً داخل الواجهة',
-        `confirmed=${chgUiConfirmed}, newEmail=${uiNewEmail}`);
+      record('4.11b-email-change-confirm-ui', 4, (chgUiConfirmed && chgNewEmailUnverified) ? 'PASS' : 'FAIL',
+        'إكمال تأكيد تغيير البريد الإلكتروني بإدخال رمز OTP في الواجهة وإعادة حالة التوثيق إلى غير موثّق',
+        `confirmed=${chgUiConfirmed}, newEmailUnverified=${chgNewEmailUnverified}, newEmail=${uiNewEmail}`);
 
       // 4.14-retired-ui
       const sRet = await uiLoginFresh(uEm.email, uEm.password);
-      const retiredUiRejected = await sRet.page.getByText(/غير صحيحة/).first().waitFor({ timeout: 5000 }).then(() => true).catch(() => false);
+      const retiredUiErr = await sRet.page.getByText(/غير صحيحة/).first().waitFor({ timeout: 5000 }).then(() => true).catch(() => false);
+      const retiredFlag = await sRet.page.evaluate(() => localStorage.getItem('socialcart_logged_in'));
+      const retiredProfileVisible = await sRet.page.locator('[data-testid="nav-tab-profile"]').first().isVisible().catch(() => false);
+      const retiredUiRejected = retiredUiErr && retiredFlag !== 'true' && !retiredProfileVisible;
       await sRet.ctx.close();
       record('4.14-retired-ui', 4, (chgUiConfirmed && retiredUiRejected) ? 'PASS' : 'FAIL',
         'رفض تسجيل الدخول بالبريد القديم المتقاعد عبر واجهة المتصفح',
-        `emailChanged=${chgUiConfirmed}, retiredRejected=${retiredUiRejected}`);
+        `emailChanged=${chgUiConfirmed}, err=${retiredUiErr}, flag=${retiredFlag}, profileVisible=${retiredProfileVisible}`);
     } finally {
       await sEm.ctx.close();
     }
@@ -983,6 +1083,8 @@ async function main() {
       const pwViaEmailRes = await pwViaEmailResP;
       const pwEmailJson = pwViaEmailRes ? await pwViaEmailRes.json().catch(() => ({})) : {};
       let emailTabPwOk = false;
+      let etNewStatus = 0;
+      let etOldStatus = 0;
       const emailTabNewPw = 'EmailTab#NewPw2';
       if (pwEmailJson?.devPreviewCode) {
         await sEt.page.locator('input[placeholder="000000"]').first().fill(String(pwEmailJson.devPreviewCode));
@@ -990,10 +1092,16 @@ async function main() {
         await sEt.page.locator('input[placeholder="أعد كتابة كلمة المرور الجديدة"]').fill(emailTabNewPw);
         await sEt.page.getByRole('button', { name: /تحديث كلمة المرور/ }).click();
         emailTabPwOk = await sEt.page.getByText(/تم حفظ كلمة المرور بنجاح/).first().waitFor({ timeout: 6000 }).then(() => true).catch(() => false);
+        if (emailTabPwOk) {
+          const etLoginNew = await probeEndpoint('POST', '/api/auth/login', { identifier: uEt.username, password: emailTabNewPw });
+          const etLoginOld = await probeEndpoint('POST', '/api/auth/login', { identifier: uEt.username, password: uEt.password });
+          etNewStatus = etLoginNew.status;
+          etOldStatus = etLoginOld.status;
+        }
       }
-      record('5.email-tab-ui', 5, emailTabPwOk ? 'PASS' : 'FAIL',
-        'تغيير كلمة المرور عبر تبويب «عبر الإيميل» وإدخال OTP فعلياً في الواجهة',
-        `status=${pwViaEmailRes ? pwViaEmailRes.status() : 0}, otpIssued=${Boolean(pwEmailJson?.devPreviewCode)}, saved=${emailTabPwOk}`);
+      record('5.email-tab-ui', 5, (emailTabPwOk && etNewStatus === 200 && etOldStatus === 401) ? 'PASS' : 'FAIL',
+        'تغيير كلمة المرور عبر تبويب «عبر الإيميل» وإدخال OTP فعلياً في الواجهة والتحقق من الخادم',
+        `status=${pwViaEmailRes ? pwViaEmailRes.status() : 0}, otpIssued=${Boolean(pwEmailJson?.devPreviewCode)}, saved=${emailTabPwOk}, newLogin=${etNewStatus}, oldLogin=${etOldStatus}`);
     } finally {
       await sEt.ctx.close();
     }
@@ -1054,8 +1162,12 @@ async function main() {
       const totpSecretText = (await s2fa.page.locator('div.select-all.break-all').first().innerText().catch(() => '')).trim();
       if (totpSecretText.length >= 16) {
         await s2fa.page.locator('input[placeholder="أدخل رمز 6 أرقام من التطبيق"]').fill(generateTotpCode(totpSecretText));
+        const enable2faResP = s2fa.page.waitForResponse(r => r.url().includes('/api/auth/2fa/enable') && r.request().method() === 'POST', { timeout: 6000 }).catch(() => null);
         await s2fa.page.getByRole('button', { name: 'تفعيل 2FA' }).click();
-        twoFaEnabledUi = await s2fa.page.getByText(/تم تفعيل المصادقة الثنائية بنجاح/).waitFor({ timeout: 6000 }).then(() => true).catch(() => false);
+        const enable2faRes = await enable2faResP;
+        const enable2faJson = enable2faRes ? await enable2faRes.json().catch(() => ({})) : {};
+        const twoFaEnabledToast = await s2fa.page.getByText(/تم تفعيل المصادقة الثنائية بنجاح/).waitFor({ timeout: 6000 }).then(() => true).catch(() => false);
+        twoFaEnabledUi = Boolean(twoFaEnabledToast && enable2faRes?.status() === 200 && enable2faJson?.twoFactorEnabled === true);
         if (twoFaEnabledUi) {
           // Read one-time backup codes rendered on enable (avoids TOTP replay rejection on same 30s window AND verifies backup codes in real UI)
           const backupCodes = await s2fa.page.locator('div[dir="ltr"].grid.grid-cols-2.font-mono span').allInnerTexts().catch(() => []);
@@ -1071,24 +1183,34 @@ async function main() {
           await passRobotWidget(page2fa);
           await page2fa.locator('form button[type="submit"]').click();
           await page2fa.locator('[data-testid="login-totp-input"]').waitFor({ timeout: 6000 }).catch(() => {});
-          if (await page2fa.locator('[data-testid="login-totp-input"]').isVisible().catch(() => false)) {
-            await page2fa.locator('[data-testid="login-totp-input"]').fill(bc1 || generateTotpCode(totpSecretText));
+          if (bc1 && await page2fa.locator('[data-testid="login-totp-input"]').isVisible().catch(() => false)) {
+            await page2fa.locator('[data-testid="login-totp-input"]').fill(bc1);
             await page2fa.locator('form button[type="submit"]').click();
             twoFaLoginUi = await page2fa.locator('[data-testid="nav-tab-profile"]').first().waitFor({ timeout: 8000 }).then(() => true).catch(() => false);
           }
-          // Disable 2FA while s2fa.page is still authenticated (before logout-all unmounts ProfileView)
-          await s2fa.page.locator('input[placeholder="كلمة المرور الحالية"]').first().fill(u2fa.password);
-          await s2fa.page.locator('input[placeholder="رمز 2FA أو استرداد"]').fill(bc2 || generateTotpCode(totpSecretText));
-          await s2fa.page.getByRole('button', { name: 'تعطيل المصادقة الثنائية' }).click();
-          twoFaDisabledUi = await s2fa.page.getByText(/تم تعطيل المصادقة الثنائية بنجاح/).waitFor({ timeout: 6000 }).then(() => true).catch(() => false);
+          // Disable 2FA using the second rendered backup code while s2fa.page is still authenticated (before logout-all unmounts ProfileView)
+          if (bc2) {
+            await s2fa.page.locator('input[placeholder="كلمة المرور الحالية"]').first().fill(u2fa.password);
+            await s2fa.page.locator('input[placeholder="رمز 2FA أو استرداد"]').fill(bc2);
+            const disable2faResP = s2fa.page.waitForResponse(r => r.url().includes('/api/auth/2fa/disable') && r.request().method() === 'POST', { timeout: 6000 }).catch(() => null);
+            await s2fa.page.getByRole('button', { name: 'تعطيل المصادقة الثنائية' }).click();
+            const disable2faRes = await disable2faResP;
+            const disable2faJson = disable2faRes ? await disable2faRes.json().catch(() => ({})) : {};
+            const twoFaDisabledToast = await s2fa.page.getByText(/تم تعطيل المصادقة الثنائية بنجاح/).waitFor({ timeout: 6000 }).then(() => true).catch(() => false);
+            twoFaDisabledUi = Boolean(twoFaDisabledToast && disable2faRes?.status() === 200 && disable2faJson?.twoFactorEnabled === false);
+          }
 
-          // 3.sessions-logout-all-ui: Verify logout-all revokes BOTH current session and active session in page2fa
+          // 3.sessions-logout-all-ui: Confirm active sessions list renders, then verify logout-all revokes BOTH current session and active session in page2fa
+          const sessionsHeadingText = await s2fa.page.getByText(/الجلسات النشطة \(\d+\)/).first().innerText().catch(() => '');
+          const sessionsCountShown = Number((sessionsHeadingText.match(/\((\d+)\)/) || [])[1] || 0);
+          const currentBadgeVisible = await s2fa.page.getByText('الجلسة الحالية', { exact: true }).first().isVisible().catch(() => false);
+          const sessionsListShown = sessionsCountShown >= 1 && currentBadgeVisible;
           const logoutAllResP = s2fa.page.waitForResponse(r => r.url().includes('/api/auth/logout-all') && r.request().method() === 'POST', { timeout: 6000 }).catch(() => null);
           await s2fa.page.getByRole('button', { name: 'تسجيل الخروج من جميع الأجهزة' }).click();
           const logoutAllRes = await logoutAllResP;
           await s2fa.page.waitForFunction(() => localStorage.getItem('socialcart_logged_in') === 'false', { timeout: 6000 }).catch(() => {});
           const currentLoggedOut = await s2fa.page.evaluate(() => localStorage.getItem('socialcart_logged_in') === 'false');
-          logoutAllMsg = Boolean(logoutAllRes && logoutAllRes.status() === 200 && currentLoggedOut);
+          logoutAllMsg = Boolean(sessionsListShown && logoutAllRes && logoutAllRes.status() === 200 && currentLoggedOut);
           await reloadApp(page2fa);
           await page2fa.waitForFunction(() => localStorage.getItem('socialcart_logged_in') === 'false', { timeout: 8000 }).catch(() => {});
           const otherFlag = await page2fa.evaluate(() => localStorage.getItem('socialcart_logged_in'));
@@ -1108,7 +1230,7 @@ async function main() {
       `enabled=${twoFaEnabledUi}, login=${twoFaLoginUi}, disabled=${twoFaDisabledUi}`);
     record('3.sessions-logout-all-ui', 3, (logoutAllMsg && otherLoggedOut) ? 'PASS' : 'FAIL',
       'عرض الجلسات النشطة وخروج جميع الأجهزة فعلياً (الجلسة الحالية والمتصفح الثاني) عبر الواجهة',
-      `apiAndCurrent=${logoutAllMsg}, otherLoggedOut=${otherLoggedOut}`);
+      `listAndCurrent=${logoutAllMsg}, otherLoggedOut=${otherLoggedOut}`);
 
     // ui-mobile-accountmenu: Mobile viewport (390x844) BottomNavBar & login check
     const ctxMob = await browser.newContext({ viewport: { width: 390, height: 844 } });
@@ -1128,7 +1250,7 @@ async function main() {
       'التأكد من عمل شريط التنقل السفلي (BottomNavBar) وتسجيل الدخول على شاشة الجوال (390×844)',
       `loginBtn=${mobLoginVisible}, profileTab=${mobProfileTabOk}`);
 
-    // 4.13-ui: Two separate browser contexts — account 1 changes email to E2, context 2 tries E2 alias/uppercase -> 409
+    // 4.13-ui: Two separate authenticated browser contexts — account 1 changes email to E2, logged-in account 2 tries E2 alias/uppercase -> 409
     const e2Email = `audit.alias.${runId}@gmail.com`;
     const e2Variant = `Audit.Alias.${runId}+tag@googlemail.com`;
     const ctx2 = await browser.newContext({ viewport: { width: 1280, height: 900 } });
@@ -1139,19 +1261,25 @@ async function main() {
       password: 'OtherPassword#456'
     };
     const r2Api = await probeEndpoint('POST', '/api/users', reg2User);
+    const u2LoginCtx2 = await ctx2.request.post(`${BASE}/api/auth/login`, {
+      data: { identifier: reg2User.username, password: reg2User.password }
+    });
     const u1LoginApi = await probeEndpoint('POST', '/api/auth/login', { identifier: u1.username, password: newPw });
     const u1Cookie = (u1LoginApi.res.headers.get('set-cookie') || '').split(';')[0];
     const reqChE2 = await probeEndpoint('POST', '/api/auth/change-email/request-otp', { newEmail: e2Email, currentPassword: newPw }, { Cookie: u1Cookie, 'x-skip-otp-cooldown': 'true', 'x-live-test-secret': TEST_SECRET });
     let chOk = false;
     let aliasBlocked409 = false;
+    let ctx2Error = '';
     if (reqChE2.json?.devPreviewCode) {
       const verChE2 = await probeEndpoint('POST', '/api/auth/change-email/confirm', { newEmail: e2Email, otpCode: reqChE2.json.devPreviewCode }, { Cookie: u1Cookie });
       chOk = verChE2.status === 200;
-      // Context 2 attempts registering with uppercase/plus/googlemail variant of E2
-      const ctx2Res = await ctx2.request.post(`${BASE}/api/users`, {
-        data: { username: `audit_${runId}_dupv`, email: e2Variant, password: 'StrongPassword#789', displayName: 'Alias Test' }
+      // Authenticated Context 2 (reg2User) attempts changing its email to uppercase/plus/googlemail variant of E2
+      const ctx2Res = await ctx2.request.post(`${BASE}/api/auth/change-email/request-otp`, {
+        data: { newEmail: e2Variant, currentPassword: reg2User.password }
       });
-      aliasBlocked409 = ctx2Res.status() === 409;
+      const ctx2Json = await ctx2Res.json().catch(() => ({}));
+      ctx2Error = String(ctx2Json?.error || '');
+      aliasBlocked409 = u2LoginCtx2.status() === 200 && ctx2Res.status() === 409 && ctx2Json?.error === 'EMAIL_EXISTS';
       // Revert u1 back to original email so subsequent tests stay consistent
       const reqRev = await probeEndpoint('POST', '/api/auth/change-email/request-otp', { newEmail: u1.email, currentPassword: newPw }, { Cookie: u1Cookie, 'x-skip-otp-cooldown': 'true', 'x-live-test-secret': TEST_SECRET });
       if (reqRev.json?.devPreviewCode) {
@@ -1160,8 +1288,8 @@ async function main() {
     }
     await ctx2.close();
     record('4.13-ui', 4, (chOk && aliasBlocked409) ? 'PASS' : 'FAIL',
-      'جلسة متصفح ثانية تُرفض بـ 409 عند محاولة استخدام صيغة Gmail مكافئة/أحرف كبيرة لبريد مملوك',
-      `u1Changed=${chOk}, alias409=${aliasBlocked409}, u2Created=${r2Api.status === 201}`);
+      'جلسة متصفح ثانية مسجّلة تُرفض بـ 409 EMAIL_EXISTS عند محاولة استخدام صيغة Gmail مكافئة/أحرف كبيرة لبريد مملوك',
+      `u1Changed=${chOk}, u2Login=${u2LoginCtx2.status()}, alias409=${aliasBlocked409}, error=${ctx2Error}, u2Created=${r2Api.status === 201}`);
 
     // 3.5-ui + 3.7-ui + 3.3-ui + 3.4-ui: LogoutConfirmModal, cancel safety, sync abort, draft isolation
     await gotoApp(page);
@@ -1250,22 +1378,29 @@ async function main() {
     // 3.4-ui: Reload after logout stays logged out
     await reloadApp(page);
     const afterReloadFlag = await page.evaluate(() => localStorage.getItem('socialcart_logged_in'));
-    record('3.4-ui', 3, afterReloadFlag === 'false' ? 'PASS' : 'FAIL',
+    const afterReloadProfileHidden = !(await page.locator('[data-testid="nav-tab-profile"]').first().isVisible().catch(() => false));
+    record('3.4-ui', 3, (afterReloadFlag === 'false' && afterReloadProfileHidden) ? 'PASS' : 'FAIL',
       'عدم عودة الجلسة بعد إعادة التحميل عقب تسجيل الخروج', `flag=${afterReloadFlag}`);
 
-    // 5.relogin-ui: Re-login with NEW password succeeds, OLD password fails
+    // 5.relogin-ui: Re-login with NEW password succeeds (200), OLD password fails (401)
     await page.getByRole('button', { name: /تسجيل الدخول/ }).first().click();
     await page.locator('input[placeholder*="name@example.com"]').fill(u1.username);
     await page.locator('input[placeholder="••••••••"]').first().fill(u1.password);
     await passRobotWidget(page);
+    const oldReloginResP = page.waitForResponse(r => r.url().includes('/api/auth/login') && r.request().method() === 'POST', { timeout: 6000 }).catch(() => null);
     await page.locator('form button[type="submit"]').click();
-    await page.getByText(/غير صحيحة/).first().waitFor({ timeout: 5000 });
+    const oldReloginRes = await oldReloginResP;
+    const oldReloginErr = await page.getByText(/غير صحيحة/).first().waitFor({ timeout: 5000 }).then(() => true).catch(() => false);
     await page.locator('input[placeholder="••••••••"]').first().fill(newPw);
+    const newReloginResP = page.waitForResponse(r => r.url().includes('/api/auth/login') && r.request().method() === 'POST', { timeout: 6000 }).catch(() => null);
     await page.locator('form button[type="submit"]').click();
-    await page.locator('[data-testid="nav-tab-profile"]').first().waitFor({ timeout: 10000 });
-    record('5.relogin-ui', 5, 'PASS', 'رفض كلمة السر القديمة وقبول الجديدة بعد التغيير', 'تم تسجيل الدخول بكلمة السر الجديدة');
+    const newReloginRes = await newReloginResP;
+    const newReloginOk = await page.locator('[data-testid="nav-tab-profile"]').first().waitFor({ timeout: 10000 }).then(() => true).catch(() => false);
+    record('5.relogin-ui', 5, (oldReloginRes?.status() === 401 && oldReloginErr && newReloginRes?.status() === 200 && newReloginOk) ? 'PASS' : 'FAIL',
+      'رفض كلمة السر القديمة (401) وقبول الجديدة (200) بعد التغيير',
+      `old=${oldReloginRes?.status() || 0}, oldErr=${oldReloginErr}, new=${newReloginRes?.status() || 0}, uiIn=${newReloginOk}`);
 
-    // 2.27-ui: Persistent 502 HTML gateway error retries once and shows polite Arabic banner (no raw HTML)
+    // 2.27-ui: Persistent 502 HTML gateway error retries EXACTLY once (2 hits) and shows polite Arabic banner (no raw HTML)
     let count502 = 0;
     await page.route(`**/api/users/${u1.id}**`, async (route) => {
       count502 += 1;
@@ -1276,11 +1411,11 @@ async function main() {
     const gwBannerText = await page.locator('[data-testid="gateway-error-banner"]').innerText().catch(() => '');
     const pageBody502 = await page.locator('body').innerText().catch(() => '');
     await page.unroute(`**/api/users/${u1.id}**`);
-    record('2.27-ui', 2, (count502 >= 2 && gwBannerText.includes('الخدمة غير متاحة مؤقتاً') && !pageBody502.includes('502 Bad Gateway')) ? 'PASS' : 'FAIL',
-      'إعادة المحاولة مرة واحدة عند خطأ بوابة 502 HTML وعرض رسالة عربية مهذبة دون HTML خام',
+    record('2.27-ui', 2, (count502 === 2 && gwBannerText.includes('الخدمة غير متاحة مؤقتاً') && !pageBody502.includes('502 Bad Gateway')) ? 'PASS' : 'FAIL',
+      'إعادة المحاولة مرة واحدة فقط عند خطأ بوابة 502 HTML وعرض رسالة عربية مهذبة دون HTML خام',
       `hits=${count502}, banner="${gwBannerText}", leakedHtml=${pageBody502.includes('502 Bad Gateway')}`);
 
-    // 2.9-ui: Brute force lockout UI check (dedicated account so u1 stays unlocked for 3.6-ui/7.12-ui)
+    // 2.9-ui: Brute force lockout UI + real server 429 check (dedicated account so u1 stays unlocked for 3.6-ui/7.12-ui)
     const uBf = {
       displayName: `اختبار قفل ${runId}`,
       username: `audit_${runId}_ubf`,
@@ -1296,14 +1431,31 @@ async function main() {
     await pageBf.locator('input[placeholder*="name@example.com"]').fill(uBf.username);
     await pageBf.locator('input[placeholder="••••••••"]').first().fill('BadPassword#0');
     await passRobotWidget(pageBf);
+    const bfStatuses = [];
+    let bfLockedFlag = false;
     for (let i = 0; i < 5; i++) {
-      await pageBf.locator('form button[type="submit"]').click();
-      await pageBf.waitForTimeout(160);
+      const submitBtn = pageBf.locator('form button[type="submit"]');
+      await pageBf.waitForFunction(() => {
+        const b = document.querySelector('form button[type="submit"]');
+        return b && !b.hasAttribute('disabled');
+      }, { timeout: 5000 }).catch(() => {});
+      const loginResP = pageBf.waitForResponse(r => r.url().includes('/api/auth/login') && r.request().method() === 'POST', { timeout: 6000 }).catch(() => null);
+      await submitBtn.click();
+      const loginRes = await loginResP;
+      if (loginRes) {
+        bfStatuses.push(loginRes.status());
+        if (loginRes.status() === 429) {
+          const j = await loginRes.json().catch(() => ({}));
+          if (j?.locked === true) bfLockedFlag = true;
+        }
+      }
     }
+    const serverReturned429 = bfStatuses.includes(429) && bfLockedFlag;
     const lockedMsg = await pageBf.getByText(/تم قفل تسجيل الدخول/).isVisible().catch(() => false);
     await ctxBf.close();
-    record('2.9-ui', 2, lockedMsg ? 'PASS' : 'FAIL',
-      'قفل تسجيل الدخول مؤقتاً بعد 5 محاولات خاطئة', `lockedMsg=${lockedMsg}`);
+    record('2.9-ui', 2, (serverReturned429 && lockedMsg) ? 'PASS' : 'FAIL',
+      'قفل تسجيل الدخول مؤقتاً بعد 5 محاولات خاطئة (تحقق الخادم 429 والواجهة معاً)',
+      `statuses=${bfStatuses.join(',')}, lockedFlag=${bfLockedFlag}, lockedMsg=${lockedMsg}`);
 
     // 5.22-ui / 5.13-ui: Forgot password Arabic validation & complete OTP reset on pre-verified dedicated account uFp
     const fpCooldownWait = Math.max(0, 61500 - (Date.now() - preVerifiedAt));
@@ -1329,6 +1481,8 @@ async function main() {
     const fpOtpVisible = await pageFp.locator('[data-testid="forgot-reset-otp-input"]').isVisible().catch(() => false);
     const fpDevOtp = await pageFp.locator('[data-testid="forgot-reset-dev-otp"] span.font-mono').innerText().catch(() => '');
     let fpResetCompleted = false;
+    let fpNewStatus = 0;
+    let fpOldStatus = 0;
     const fpNewPw = 'ForgotReset#2026!';
     if (fpOtpVisible && fpDevOtp.trim().length === 6) {
       await pageFp.locator('[data-testid="forgot-reset-otp-input"]').fill(fpDevOtp.trim());
@@ -1338,15 +1492,18 @@ async function main() {
       fpResetCompleted = await pageFp.getByText(/تم تغيير كلمة المرور|بنجاح/).first().waitFor({ timeout: 6000 }).then(() => true).catch(() => false);
       if (fpResetCompleted) {
         const loginCheck = await probeEndpoint('POST', '/api/auth/login', { identifier: uFp.username, password: fpNewPw });
-        fpResetCompleted = loginCheck.status === 200;
+        const oldLoginCheck = await probeEndpoint('POST', '/api/auth/login', { identifier: uFp.username, password: uFp.password });
+        fpNewStatus = loginCheck.status;
+        fpOldStatus = oldLoginCheck.status;
+        fpResetCompleted = fpNewStatus === 200 && fpOldStatus === 401;
       }
     }
     await ctxFp.close();
     record('5.22-ui', 5, fpValidErr ? 'PASS' : 'FAIL',
       'سلامة رسالة التحقق العربية في استعادة كلمة السر وعدم ترجمتها خطأً', `validErr=${fpValidErr}`);
     record('5.13-ui', 5, (fpOtpVisible && fpResetCompleted) ? 'PASS' : 'FAIL',
-      'إكمال استعادة كلمة المرور عبر رمز البريد (OTP) وتفعيل الكلمة الجديدة فعلياً من الواجهة',
-      `sendStatus=${fpSendStatus}, otpVisible=${fpOtpVisible}, completed=${fpResetCompleted}`);
+      'إكمال استعادة كلمة المرور عبر رمز البريد (OTP) وتفعيل الكلمة الجديدة ورفض القديمة (401)',
+      `sendStatus=${fpSendStatus}, otpVisible=${fpOtpVisible}, completed=${fpResetCompleted}, new=${fpNewStatus}, old=${fpOldStatus}`);
 
     // =========================================================================
     // SECTION 7 UI: 7.16, 7.19, 7.21, 7.26, 7.31, 1.42/1.43, full delete + multi-tab logout
@@ -1363,7 +1520,7 @@ async function main() {
     await page.locator('[data-testid="delete-account-password-input"]').waitFor({ timeout: 5000 });
     const hasBackupBtn = await page.locator('[data-testid="delete-account-backup-btn"]').isVisible().catch(() => false);
 
-    // 7.26-ui: Backup JSON download stripped of secrets/internal IDs
+    // 7.26-ui: Backup JSON download stripped of secrets & card data
     let backupClean = false;
     try {
       const [download] = await Promise.all([
@@ -1373,7 +1530,7 @@ async function main() {
       const dlPath = await download.path();
       if (dlPath) {
         const raw = fs.readFileSync(dlPath, 'utf8');
-        const hasSecrets = /password|totpSecret|backupCodes|savedCard|cardNumber|cvv|pinHash|patternHash/i.test(raw);
+        const hasSecrets = /password|passwordHash|passwordHistory|totpSecret|twoFactorSecret|pendingTwoFactorSecret|backupCodes|twoFactorBackupCodes|savedCard|cardNumber|cvv|pinCode|pinHash|patternPath|patternHash|webauthnPublicKey/i.test(raw);
         backupClean = !hasSecrets && raw.includes(u1.username);
       }
     } catch {}
@@ -1388,18 +1545,23 @@ async function main() {
     await page.waitForTimeout(250);
     const delOfflineErr = await page.locator('[data-testid="delete-account-error"]').innerText().catch(() => '');
     await ctx.setOffline(false);
-    record('7.19-ui', 7, delOfflineErr.includes('إنترنت') || delOfflineErr.length > 0 ? 'PASS' : 'FAIL',
+    record('7.19-ui', 7, delOfflineErr.includes('إنترنت') ? 'PASS' : 'FAIL',
       'منع طلب حذف الحساب عند انقطاع الإنترنت وإظهار خطأ واضح', `err="${delOfflineErr}"`);
 
-    // 7.21-ui: Wrong password error shown, cleared upon closing & reopening modal
+    // 7.21-ui: Wrong password error shown (fresh 401 response, not stale offline error from 7.19-ui), cleared upon closing & reopening modal
     await page.locator('[data-testid="delete-account-password-input"]').fill('WrongDeletePwd#1');
+    const delWrongPwdResP = page.waitForResponse(r => r.url().includes('/api/auth/delete-account/request-otp') && r.request().method() === 'POST', { timeout: 6000 }).catch(() => null);
     await page.locator('[data-testid="request-delete-otp-btn"]').click();
-    await page.locator('[data-testid="delete-account-error"]').waitFor({ timeout: 5000 });
+    const delWrongPwdRes = await delWrongPwdResP;
+    const delWrongPwdErrShown = await page.waitForFunction(() => {
+      const el = document.querySelector('[data-testid="delete-account-error"]');
+      return el && el.textContent && el.textContent.includes('غير صحيحة');
+    }, { timeout: 5000 }).then(() => true).catch(() => false);
     await page.keyboard.press('Escape');
     await page.waitForTimeout(200);
     await page.locator('[data-testid="open-delete-account-btn"]').click();
     await page.locator('[data-testid="delete-account-password-input"]').waitFor({ timeout: 5000 });
-    const errClearedOnReopen = !(await page.locator('[data-testid="delete-account-error"]').isVisible().catch(() => false));
+    const errClearedOnReopen = Boolean(delWrongPwdRes?.status() === 401 && delWrongPwdErrShown) && !(await page.locator('[data-testid="delete-account-error"]').isVisible().catch(() => false));
 
     // Request OTP cleanly
     await page.locator('[data-testid="delete-account-password-input"]').fill(newPw);
@@ -1424,9 +1586,12 @@ async function main() {
 
     // 7.21-ui (cont): Block Escape & backdrop click while deleting
     let routeMode = 'slow';
+    let delSlowInFlight = false;
     await page.route('**/api/auth/delete-account', async (route) => {
       if (routeMode === 'slow') {
-        await new Promise(r => setTimeout(r, 700));
+        delSlowInFlight = true;
+        await new Promise(r => setTimeout(r, 1500));
+        delSlowInFlight = false;
         await route.fulfill({ status: 429, contentType: 'application/json', body: JSON.stringify({ success: false, message: 'تم تجاوز الحد مؤقتاً.' }) });
       } else if (routeMode === '503html') {
         await route.fulfill({ status: 503, contentType: 'text/html', body: '<!doctype html><html><body>503 Service Unavailable</body></html>' });
@@ -1437,14 +1602,17 @@ async function main() {
       }
     });
     await page.locator('[data-testid="confirm-delete-account-btn"]').click();
-    await page.waitForTimeout(120);
+    await page.waitForTimeout(150);
+    const inFlightWhenBlocked = delSlowInFlight;
     await page.keyboard.press('Escape');
-    const stillOpenMidDelete = await page.locator('[data-testid="delete-account-otp-input"]').isVisible().catch(() => false);
+    const stillOpenAfterEscMid = await page.locator('[data-testid="delete-account-otp-input"]').isVisible().catch(() => false);
+    await page.locator('[role="dialog"][aria-labelledby="delete-account-modal-title"]').click({ position: { x: 10, y: 10 } }).catch(() => {});
+    const stillOpenAfterBackdropMid = await page.locator('[data-testid="delete-account-otp-input"]').isVisible().catch(() => false);
     await page.locator('[data-testid="delete-account-error"]').waitFor({ timeout: 5000 }).catch(() => {});
     const aliveAfter429 = (await probeEndpoint('GET', `/api/users/${encodeURIComponent(u1.username)}`)).status === 200;
-    record('7.21-ui', 7, (errClearedOnReopen && stillOpenMidDelete) ? 'PASS' : 'FAIL',
-      'منع إغلاق نافذة الحذف بـ Escape أثناء التنفيذ ومسح الخطأ عند إعادة الفتح',
-      `errCleared=${errClearedOnReopen}, blockedMid=${stillOpenMidDelete}`);
+    record('7.21-ui', 7, (errClearedOnReopen && inFlightWhenBlocked && stillOpenAfterEscMid && stillOpenAfterBackdropMid) ? 'PASS' : 'FAIL',
+      'منع إغلاق نافذة الحذف بـ Escape والنقر خارجاً أثناء التنفيذ ومسح الخطأ عند إعادة الفتح',
+      `errCleared=${errClearedOnReopen}, inFlight=${inFlightWhenBlocked}, escBlockedMid=${stillOpenAfterEscMid}, backdropBlockedMid=${stillOpenAfterBackdropMid}`);
 
     // 7.11-ui: Transient 503 HTML response during delete keeps account intact and modal open
     routeMode = '503html';
@@ -1463,12 +1631,17 @@ async function main() {
     // 7.31-ui: Offline abort resilience before final real deletion
     routeMode = 'abort';
     await page.locator('[data-testid="confirm-delete-account-btn"]').click();
-    await page.waitForTimeout(350);
+    await page.waitForFunction(() => {
+      const el = document.querySelector('[data-testid="delete-account-error"]');
+      return el && el.textContent && el.textContent.includes('لم يتم حذف حسابك');
+    }, { timeout: 5000 }).catch(() => {});
+    const abortErrText = await page.locator('[data-testid="delete-account-error"]').innerText().catch(() => '');
+    const modalOpenAfterAbort = await page.locator('[data-testid="delete-account-otp-input"]').isVisible().catch(() => false);
     const aliveAfterAbort = (await probeEndpoint('GET', `/api/users/${encodeURIComponent(u1.username)}`)).status === 200;
     await page.unroute('**/api/auth/delete-account');
-    record('7.31-ui', 7, (aliveAfter429 && aliveAfterAbort) ? 'PASS' : 'FAIL',
-      'صمود واجهة حذف الحساب أمام 429 وانقطاع الشبكة دون حذف جزئي',
-      `alive429=${aliveAfter429}, aliveAbort=${aliveAfterAbort}`);
+    record('7.31-ui', 7, (aliveAfter429 && aliveAfterAbort && modalOpenAfterAbort && abortErrText.includes('لم يتم حذف حسابك')) ? 'PASS' : 'FAIL',
+      'صمود واجهة حذف الحساب أمام 429 وانقطاع الشبكة مع إبقاء النافذة وإظهار خطأ واضح دون حذف جزئي',
+      `alive429=${aliveAfter429}, aliveAbort=${aliveAfterAbort}, modalOpen=${modalOpenAfterAbort}, err="${abortErrText}"`);
 
     // Capture old u1 identity & open an ISOLATED second BrowserContext (simulating a second physical device) for 3.6/7.12
     const oldU1Obj = await page.evaluate(() => {

@@ -310,14 +310,26 @@ async function runClientUtilsTests() {
       out.pwGood = validatePasswordStrength('Str0ng#Pass2026').valid;
       out.entropyOk = computePasswordEntropyBits('Str0ng#Pass2026') >= 32;
 
-      // 1.69 CSPRNG hex
-      const h1 = generateSecureRandomHex(16);
-      const h2 = generateSecureRandomHex(16);
-      out.csprngOk = h1.length === 32 && h2.length === 32 && h1 !== h2;
+      // 1.69 CSPRNG hex (verify hex format & Math.random() is never called)
+      const origRandom = Math.random;
+      let mathRandCalls = 0;
+      Math.random = () => { mathRandCalls++; return origRandom(); };
+      let h1 = '';
+      let h2 = '';
+      try {
+        h1 = generateSecureRandomHex(16);
+        h2 = generateSecureRandomHex(16);
+      } finally {
+        Math.random = origRandom;
+      }
+      out.csprngOk = mathRandCalls === 0 && /^[0-9a-f]{32}$/.test(h1) && /^[0-9a-f]{32}$/.test(h2) && h1 !== h2;
 
-      // 8.1 PBKDF2-SHA256
+      // 8.1 PBKDF2-SHA256 (100,000 iterations + unique 16-byte random salt)
       const hash = await hashLocalSecretPBKDF2('4829');
-      out.pbkdf2Ok = hash.startsWith('pbkdf2$100000$') && (await verifyLocalSecretPBKDF2('4829', hash)) && !(await verifyLocalSecretPBKDF2('0000', hash));
+      const hash2 = await hashLocalSecretPBKDF2('4829');
+      const hParts = hash.split('$');
+      const saltLen = hParts.length === 4 ? Buffer.from(hParts[2], 'base64').length : 0;
+      out.pbkdf2Ok = hParts.length === 4 && hParts[0] === 'pbkdf2' && hParts[1] === '100000' && saltLen === 16 && hash !== hash2 && (await verifyLocalSecretPBKDF2('4829', hash)) && !(await verifyLocalSecretPBKDF2('0000', hash));
 
       // 2.52 CooldownStorage 7-failure 900s lockout & reset
       CooldownStorage.resetFailedUsernameAttempts('t');
@@ -356,7 +368,7 @@ async function runClientUtilsTests() {
   record('8.1-util', 8, o.pbkdf2Ok,
     'تشفير PIN/النمط محلياً عبر PBKDF2-SHA256 (100,000 دورة + ملح 16 بايت)', JSON.stringify(o.pbkdf2Ok));
   record('2.52-util', 2, o.cooldownOk,
-    'استمرارية CooldownStorage وقفل مكافحة السبام في المحاولة 7 لمدة 900 ثانية', JSON.stringify(o.cooldownOk));
+    'قفل مكافحة السبام في CooldownStorage بالمحاولة 7 لمدة 900 ثانية وتصفيره (وضع الذاكرة)', JSON.stringify(o.cooldownOk));
   record('8.17-util', 8, o.rpOk,
     'التحقق من نطاق WebAuthn rpId (رفض IP الخام والمنافذ)', JSON.stringify(o.rpOk));
 }
@@ -378,7 +390,10 @@ async function runDevSuite(base, getLogs = () => '') {
   const fakeHs1 = await req(base, 'GET', `/api/auth/check-availability?username=free_${runId}`, undefined, { 'x-handshake-token': 'sc_hs_fake' });
   const fakeHs2 = await req(base, 'GET', `/api/auth/check-availability?username=free_${runId}`, undefined, { 'x-registration-session-token': 'sc_hs_fake2' });
   const fakeHs3 = await req(base, 'GET', `/api/auth/check-availability?username=free_${runId}`, undefined, { 'x-auth-handshake': 'sc_hs_fake3' });
-  record('1.2', 1, fakeHs1.status === 403 && fakeHs2.status === 403 && fakeHs3.status === 403,
+  record('1.2', 1,
+    fakeHs1.status === 403 && fakeHs1.json?.isBot === true && fakeHs1.json?.invalidToken === true &&
+    fakeHs2.status === 403 && fakeHs2.json?.isBot === true && fakeHs2.json?.invalidToken === true &&
+    fakeHs3.status === 403 && fakeHs3.json?.isBot === true && fakeHs3.json?.invalidToken === true,
     'رفض تصريح Handshake مزوّر عبر جميع الترويسات', `${fakeHs1.status},${fakeHs2.status},${fakeHs3.status}`);
 
   const hs1 = await req(base, 'POST', '/api/auth/handshake', {});
@@ -391,8 +406,8 @@ async function runDevSuite(base, getLogs = () => '') {
     'x-handshake-token': hsTok1,
     'User-Agent': 'DifferentBrowser/9.9'
   });
-  record('1.4', 1, hsUaMismatch.status === 403,
-    'ربط تصريح Handshake ببصمة المتصفح (User-Agent)', `HTTP ${hsUaMismatch.status}`);
+  record('1.4', 1, hsUaMismatch.status === 403 && hsUaMismatch.json?.isBot === true && hsUaMismatch.json?.invalidToken === true,
+    'ربط تصريح Handshake ببصمة المتصفح (User-Agent)', `HTTP ${hsUaMismatch.status}/${hsUaMismatch.json?.isBot}`);
 
   const hsBadBot = await req(base, 'GET', `/api/auth/check-availability?username=free_${runId}`, undefined, {
     'x-handshake-token': hsTok1,
@@ -404,18 +419,23 @@ async function runDevSuite(base, getLogs = () => '') {
   const availEmpty = await req(base, 'GET', '/api/auth/check-availability', undefined, { 'x-handshake-token': hsTok1 });
   const availUserOnly = await req(base, 'GET', `/api/auth/check-availability?username=free_u_${runId}`, undefined, { 'x-handshake-token': hsTok1 });
   const availEmailOnly = await req(base, 'GET', `/api/auth/check-availability?email=free_e_${runId}@gmail.com`, undefined, { 'x-handshake-token': hsTok1 });
-  record('1.10', 1, availEmpty.status === 400 && availEmpty.json?.serverVerified === false && availUserOnly.status === 200 && availEmailOnly.status === 200,
-    'رفض فحص التوفر الفارغ واستقلالية فحص اسم المستخدم عن البريد', `empty=${availEmpty.status}, u=${availUserOnly.status}, e=${availEmailOnly.status}`);
+  record('1.10', 1,
+    availEmpty.status === 400 && availEmpty.json?.serverVerified === false &&
+    availUserOnly.status === 200 && availUserOnly.json?.serverVerified === true && availUserOnly.json?.available === true && availUserOnly.json?.usernameTaken === false && availUserOnly.json?.emailTaken === false &&
+    availEmailOnly.status === 200 && availEmailOnly.json?.serverVerified === true && availEmailOnly.json?.available === true && availEmailOnly.json?.usernameTaken === false && availEmailOnly.json?.emailTaken === false,
+    'رفض فحص التوفر الفارغ واستقلالية فحص اسم المستخدم عن البريد',
+    `empty=${availEmpty.status}, u=${availUserOnly.status}/${availUserOnly.json?.usernameTaken}/${availUserOnly.json?.emailTaken}, e=${availEmailOnly.status}/${availEmailOnly.json?.usernameTaken}/${availEmailOnly.json?.emailTaken}`);
 
   // 1.15 WAF checks (scanners & URL injection payloads)
   const wafSqlmap = await req(base, 'GET', '/api/health', undefined, { 'User-Agent': 'sqlmap/1.8' });
   const wafNikto = await req(base, 'GET', '/api/health', undefined, { 'User-Agent': 'Nikto/2.1.6' });
   const wafJndi = await req(base, 'GET', '/api/health?q=${jndi:ldap://evil/a}');
   const wafTrav = await req(base, 'GET', '/api/users?p=../../etc/passwd');
+  const wafSqli = await req(base, 'GET', "/api/health?id=1'%20UNION%20SELECT%20*%20FROM%20users--");
   const wafXss = await req(base, 'GET', '/api/health?x=<script>alert(1)</script>');
-  record('1.15', 1, [wafSqlmap, wafNikto, wafJndi, wafTrav, wafXss].every(r => r.status === 403 && r.json?.wafBlocked === true),
+  record('1.15', 1, [wafSqlmap, wafNikto, wafJndi, wafTrav, wafSqli, wafXss].every(r => r.status === 403 && r.json?.wafBlocked === true),
     'حجب الماسحات الضوئية وحقن الروابط (Log4j / Traversal / SQLi / XSS) عبر WAF',
-    [wafSqlmap, wafNikto, wafJndi, wafTrav, wafXss].map(r => r.status).join(','));
+    [wafSqlmap, wafNikto, wafJndi, wafTrav, wafSqli, wafXss].map(r => r.status).join(','));
 
   // 1.50 Legacy register aliases disabled
   const l1 = await req(base, 'POST', '/auth/register', { email: 'a@gmail.com', password: 'StrongPassword#123' });
@@ -432,10 +452,10 @@ async function runDevSuite(base, getLogs = () => '') {
   const rMinDn = await registerApiUser(base, { id: 'client_spoof_id', displayName: 'AB', username: `dn3_${runId}`, email: `dn3_${runId}@gmail.com`, password: 'StrongPassword#123' });
   const rMaxDn = await registerApiUser(base, { displayName: 'م'.repeat(50), username: `dn4_${runId}`, email: `dn4_${runId}@gmail.com`, password: 'StrongPassword#123' });
   record('1.16/1.51/1.67', 1,
-    rNoBot.status === 403 && rShortDn.status === 400 && rLongDn.status === 400 && rMinDn.status === 201 && rMaxDn.status === 201 &&
+    rNoBot.status === 403 && rNoBot.json?.isBot === true && rShortDn.status === 400 && rLongDn.status === 400 && rMinDn.status === 201 && rMaxDn.status === 201 &&
     rMinDn.user?.id !== 'client_spoof_id' && /^usr_[0-9a-f-]{36}$/i.test(rMinDn.user?.id || ''),
     'إلزام التحقق البشري وحدود الاسم الظاهر (2-50) وسلطة الخادم على معرّف UUIDv4',
-    `noBot=${rNoBot.status}, short=${rShortDn.status}, long=${rLongDn.status}, min=${rMinDn.status}, max=${rMaxDn.status}, id=${rMinDn.user?.id}`);
+    `noBot=${rNoBot.status}/${rNoBot.json?.isBot}, short=${rShortDn.status}, long=${rLongDn.status}, min=${rMinDn.status}, max=${rMaxDn.status}, id=${rMinDn.user?.id}`);
 
   // 1.17 Duplicate displayName allowed
   const rDupDn = await registerApiUser(base, { displayName: 'AB', username: `dn5_${runId}`, email: `dn5_${runId}@gmail.com`, password: 'StrongPassword#123' });
@@ -509,11 +529,11 @@ async function runDevSuite(base, getLogs = () => '') {
   });
   const regVerifyReplay = await req(base, 'POST', '/api/auth/register-verify', { email: `otp.reg.${runId}@gmail.com`, otpCode: regVerifyCode });
   record('1.34-1.36/1.41/8.22', 1,
-    regNoBot.status === 403 && regInitOk.status === 200 && regVerifyCode.length === 6 &&
-    regVerifyHp.status === 403 && regVerifyOk.status === 201 && regVerifyOk.json?.user?.isEmailVerified === true &&
+    regNoBot.status === 403 && regNoBot.json?.isBot === true && regInitOk.status === 200 && regVerifyCode.length === 6 &&
+    regVerifyHp.status === 403 && regVerifyHp.json?.isBot === true && regVerifyOk.status === 201 && regVerifyOk.json?.user?.isEmailVerified === true &&
     regVerifyReplay.status === 400 && regVerifyReplay.json?.otpMissing === true,
     'تدفق register-init -> register-verify (رمز بشري، honeypot، أرقام عربية/فارسية، منع Replay)',
-    `noBot=${regNoBot.status}, init=${regInitOk.status}, hp=${regVerifyHp.status}, verify=${regVerifyOk.status}/${regVerifyOk.json?.user?.isEmailVerified}, replay=${regVerifyReplay.status}`);
+    `noBot=${regNoBot.status}/${regNoBot.json?.isBot}, init=${regInitOk.status}, hp=${regVerifyHp.status}/${regVerifyHp.json?.isBot}, verify=${regVerifyOk.status}/${regVerifyOk.json?.user?.isEmailVerified}, replay=${regVerifyReplay.status}`);
 
   // 1.37 Exhaust 5 wrong OTPs on register-verify
   const regExInit = await req(base, 'POST', '/api/auth/register-init', {
@@ -523,11 +543,14 @@ async function runDevSuite(base, getLogs = () => '') {
   for (let i = 0; i < 5; i++) {
     exRes.push(await req(base, 'POST', '/api/auth/register-verify', { email: `exreg_${runId}@gmail.com`, otpCode: '000000' }));
   }
+  const exRealAfterExhaust = await req(base, 'POST', '/api/auth/register-verify', { email: `exreg_${runId}@gmail.com`, otpCode: regExInit.json?.devPreviewCode });
   const exResendHp = await req(base, 'POST', '/api/auth/register-resend-otp', { email: `exreg_${runId}@gmail.com`, hp_website: 'spam' });
   record('1.37/1.58', 1,
-    regExInit.status === 200 && exRes[0].status === 401 && exRes[4].status === 400 && exRes[4].json?.otpExhausted === true && exResendHp.status === 403,
-    'استنفاد رمز التسجيل بعد 5 محاولات خاطئة (otpExhausted) ومصيدة register-resend-otp',
-    `1st=${exRes[0].status}, 5th=${exRes[4].status}/${exRes[4].json?.otpExhausted}, resendHp=${exResendHp.status}`);
+    regExInit.status === 200 && exRes[0].status === 401 && exRes[4].status === 400 && exRes[4].json?.otpExhausted === true &&
+    exRealAfterExhaust.status === 400 && exRealAfterExhaust.json?.otpMissing === true &&
+    exResendHp.status === 403 && exResendHp.json?.isBot === true,
+    'استنفاد رمز التسجيل بعد 5 محاولات خاطئة (otpExhausted) ورفض الرمز الحقيقي بعدها ومصيدة register-resend-otp',
+    `1st=${exRes[0].status}, 5th=${exRes[4].status}/${exRes[4].json?.otpExhausted}, after=${exRealAfterExhaust.status}/${exRealAfterExhaust.json?.otpMissing}, resendHp=${exResendHp.status}`);
 
   // 1.54 Race collision right before register-verify activation
   const raceOtpInit = await req(base, 'POST', '/api/auth/register-init', {
@@ -549,11 +572,11 @@ async function runDevSuite(base, getLogs = () => '') {
   const vConfirm = await req(base, 'POST', '/api/auth/email/confirm-verify-otp', { otpCode: toFullwidthDigits(vUnauthSim.json?.devPreviewCode) }, { Cookie: vUser.cookie });
   record('1.47/1.53/1.55/1.61/8.22', 1,
     vBeforeSend.status === 400 && vBeforeSend.json?.otpMissing === true &&
-    vHp1.status === 403 && vHp2.status === 403 && vCross.status === 403 &&
-    vUnauthSim.status === 200 && vCooldown.status === 429 &&
+    vHp1.status === 403 && vHp1.json?.isBot === true && vHp2.status === 403 && vHp2.json?.isBot === true && vCross.status === 403 &&
+    vUnauthSim.status === 200 && vCooldown.status === 429 && vCooldown.json?.reason === 'COOLDOWN' &&
     vConfirm.status === 200 && vConfirm.json?.user?.isEmailVerified === true,
     'توثيق البريد عبر OTP (otpMissing قبل الإرسال، honeypot، منع استهداف الغير، تجاهل محاكاة SMTP غير المصرحة، مهلة الانتظار، وأرقام عريضة)',
-    `pre=${vBeforeSend.status}, hp=${vHp1.status}/${vHp2.status}, cross=${vCross.status}, unauthSim=${vUnauthSim.status}, cd=${vCooldown.status}, ok=${vConfirm.status}`);
+    `pre=${vBeforeSend.status}, hp=${vHp1.status}/${vHp1.json?.isBot}:${vHp2.status}/${vHp2.json?.isBot}, cross=${vCross.status}, unauthSim=${vUnauthSim.status}, cd=${vCooldown.status}, ok=${vConfirm.status}`);
 
   // 5.21 / 5.33 / 8.23 Authorized SMTP fault simulation (504 timeout & 502 failure)
   const smtpU1 = await registerApiUser(base, { displayName: 'Smtp1', username: `smtp1_${runId}`, email: `smtp1_${runId}@gmail.com`, password: 'StrongPassword#123' });
@@ -587,6 +610,7 @@ async function runDevSuite(base, getLogs = () => '') {
   const emColVerify = await req(base, 'POST', '/api/auth/register-verify', { email: `emcol_${runId}@gmail.com`, otpCode: emColInit.json?.devPreviewCode });
   record('1.59/1.62', 1,
     riConc.filter(r => r.status === 200).length === 1 &&
+    riConc.every(r => r.status === 200 || r.status === 409 || r.status === 429) &&
     emColVerify.status === 409 && emColVerify.json?.error === 'EMAIL_EXISTS',
     'أقفال التزامن لـ register-init بمرادفات Gmail وإعادة فحص تصادم البريد لحظة register-verify',
     `initConc=${riConc.map(r => r.status).join(',')}, emailCol=${emColVerify.status}/${emColVerify.json?.error}`);
@@ -614,20 +638,21 @@ async function runDevSuite(base, getLogs = () => '') {
   for (let i = 0; i < 13; i++) {
     anonChecks.push(await req(base, 'GET', `/api/auth/check-availability?username=an_${i}_${runId}`, undefined, { 'x-handshake-token': anonTok, ...anonIp }));
   }
-  // 1.56 Bot quarantine after 10+ bot strikes
+  // 1.56 Bot quarantine after 10+ bot strikes (and blocks subsequent legitimate handshake from same IP)
   const qIp = { 'X-Forwarded-For': '198.51.100.12' };
   let quarantinedHit = false;
   for (let i = 0; i < 13; i++) {
     const r = await req(base, 'GET', `/api/auth/check-availability?username=bot_${i}`, undefined, qIp);
     if (r.status === 403 && r.json?.quarantined === true) { quarantinedHit = true; break; }
   }
+  const qHsBlocked = await req(base, 'POST', '/api/auth/handshake', {}, qIp);
   record('1.7/1.8-dev/1.56/1.57', 1,
     availChecks[24].status === 200 && availChecks[25].status === 403 && availChecks[25].json?.quotaExceeded === true &&
-    hs2.status === 200 && hs3.status === 200 && hs4.status === 429 &&
+    hs2.status === 200 && hs3.status === 200 && hs4.status === 429 && hs4.json?.rateLimitExceeded === true &&
     anonChecks[11].status === 200 && anonChecks[12].status === 429 && anonChecks[12].json?.requiresCaptcha === true &&
-    quarantinedHit,
-    'كوتا التوفر (25/تصريح، 12/10د غير مصادق)، حد Handshake (3/د)، والحجر الصحي بعد 10 مخالفات بوت',
-    `25/26=${availChecks[24].status}/${availChecks[25].status}, hs4=${hs4.status}, anon12/13=${anonChecks[11].status}/${anonChecks[12].status}, q=${quarantinedHit}`);
+    quarantinedHit && qHsBlocked.status === 403 && qHsBlocked.json?.quarantined === true,
+    'كوتا التوفر (25/تصريح، 12/10د غير مصادق)، حد Handshake (3/د)، والحجر الصحي بعد 10 مخالفات بوت (ومنع handshake بعدها)',
+    `25/26=${availChecks[24].status}/${availChecks[25].status}, hs4=${hs4.status}, anon12/13=${anonChecks[11].status}/${anonChecks[12].status}, q=${quarantinedHit}/hs=${qHsBlocked.status}`);
 
   // =========================================================================
   // SECTION 2: Login, Brute-Force, Sessions, Cookies, CSRF, Sanitization, Profile
@@ -670,10 +695,11 @@ async function runDevSuite(base, getLogs = () => '') {
   const victimStillLocked = await req(base, 'POST', '/api/auth/login', { identifier: bfUser.user.username, password: 'StrongPassword#123' }, { 'X-Forwarded-For': '203.0.113.99' });
   record('2.9-2.11', 2,
     bfResults[1].json?.requiresCaptcha === true && bfResults[1].json?.backoffSeconds >= 1 &&
+    bfResults[2].json?.backoffSeconds >= bfResults[1].json?.backoffSeconds &&
     bfResults[4].status === 429 && bfResults[4].json?.locked === true && Number(bfResults[4].res.headers.get('retry-after')) >= 15 &&
     atkOk.status === 200 && victimStillLocked.status === 429 && victimStillLocked.json?.locked === true,
     'التأخير التصاعدي والقفل العالمي عبر IPs متغيرة وعدم تصفير قفل الضحية بدخول المهاجم',
-    `2nd=${bfResults[1].json?.requiresCaptcha}/${bfResults[1].json?.backoffSeconds}s, 5th=${bfResults[4].status}, atk=${atkOk.status}, victim=${victimStillLocked.status}`);
+    `2nd=${bfResults[1].json?.requiresCaptcha}/${bfResults[1].json?.backoffSeconds}s, 3rd=${bfResults[2].json?.backoffSeconds}s, 5th=${bfResults[4].status}, atk=${atkOk.status}, victim=${victimStillLocked.status}`);
 
   // 2.35 Unknown username triggers same progressive backoff & lockout (anti-enumeration)
   const ghostUser = `ghost_none_${runId}`;
@@ -703,7 +729,7 @@ async function runDevSuite(base, getLogs = () => '') {
     `cross=${meCross.status}/${meCrossHdr.status}, bad=${meBadTok.status}, ok=${meOk.status}, secretLeak=${exposesSecret}`);
 
   // 2.20 Cookie attributes on HTTP vs HTTPS (via x-forwarded-proto)
-  const httpSetCookie = lByUser.res.headers.get('set-cookie') || '';
+  const httpSetCookie = getAllSetCookies(lByUser.res).find(c => c.startsWith('sc_session=')) || '';
   const httpsLogin = await req(base, 'POST', '/api/auth/login', { identifier: prefA.user.username, password: 'StrongPassword#123' }, { 'X-Forwarded-Proto': 'https' });
   const httpsSetCookie = getAllSetCookies(httpsLogin.res).find(c => c.startsWith('sc_session=')) || '';
   record('2.20/2.48', 2,
@@ -732,12 +758,12 @@ async function runDevSuite(base, getLogs = () => '') {
   record('2.25', 2, syncCred.status === 404,
     'تأكيد إزالة مسار /api/auth/sync-credentials (404)', `HTTP ${syncCred.status}`);
 
-  // 2.28 Prototype pollution stripped & secret fields preserved verbatim (raw JSON wire payload!)
+  // 2.28 Prototype pollution stripped (raw JSON wire payload!)
   const ppRaw = JSON.stringify({ displayName: 'Clean Name' }).slice(0, -1) + ',"__proto__":{"polluted":true},"constructor":{"prototype":{"polluted":true}}}';
   const ppRes = await reqRaw(base, 'POST', '/api/auth/update-profile', ppRaw, { Cookie: prefA.cookie });
-  record('2.28', 2, ppRes.status === 200 && !({}).polluted,
-    'منع تلويث النماذج الأولية (__proto__/constructor/prototype) مع حفظ حقول المصادقة الـ 28',
-    `HTTP ${ppRes.status}, polluted=${Boolean(({}).polluted)}`);
+  record('2.28', 2, ppRes.status === 200 && ppRes.json?.user?.displayName === 'Clean Name' && !({}).polluted,
+    'منع تلويث النماذج الأولية (__proto__/constructor/prototype) عند تحديث الملف الشخصي',
+    `HTTP ${ppRes.status}, dn=${ppRes.json?.user?.displayName}, polluted=${Boolean(({}).polluted)}`);
 
   // 2.28-all28 All 28 LITERAL_SECRET_FIELDS with XSS/special chars preserved verbatim while normal fields sanitized
   const literalPwd = 'A<script>1</script>onclick="x"&#\\;Z9';
@@ -775,7 +801,7 @@ async function runDevSuite(base, getLogs = () => '') {
     litUser.status === 201 && !String(litUser.user?.displayName || '').includes('<script>') &&
     litLoginOk.status === 200 && litLoginSanitized.status === 401 &&
     litChgPw.status === 200 && litProfUn.status === 200 && !({}).polluted28,
-    'تمرير حقول الأسرار الـ 28 كاملة مع رموز XSS الخاصة حرفياً (password/oldPassword/newPassword/confirmPassword/currentPassword) وتطهير الحقول العادية فقط',
+    'تمرير حقول كلمات السر الـ 5 حرفياً عبر المسارات الفعلية مع رموز XSS (وتضمين بقية الـ 28 في الطلب) وتطهير الحقول العادية ومنع تلويث prototype',
     `reg=${litUser.status}, dnClean=${!String(litUser.user?.displayName || '').includes('<script>')}, exactLogin=${litLoginOk.status}, strippedLogin=${litLoginSanitized.status}, chgPw=${litChgPw.status}, profCurPw=${litProfUn.status}`);
 
   // 2.21 CSRF Origin check on cookie-authenticated mutation + 2.38 Baseline security headers
@@ -785,7 +811,7 @@ async function runDevSuite(base, getLogs = () => '') {
   });
   const hdrs = csrfBlocked.res.headers;
   record('2.21/2.38', 2,
-    csrfBlocked.status === 403 &&
+    csrfBlocked.status === 403 && csrfBlocked.json?.csrfBlocked === true &&
     hdrs.get('x-content-type-options') === 'nosniff' &&
     hdrs.get('x-xss-protection') === '1; mode=block' &&
     hdrs.get('referrer-policy') === 'strict-origin-when-cross-origin' &&
@@ -794,7 +820,7 @@ async function runDevSuite(base, getLogs = () => '') {
     hdrs.get('expires') === '0' &&
     Boolean(hdrs.get('content-security-policy')),
     'حماية CSRF Origin على الكوكي وترويسات الأمان الأساسية (nosniff / CSP / no-store / Referrer-Policy)',
-    `csrf=${csrfBlocked.status}, xcto=${hdrs.get('x-content-type-options')}, csp=${Boolean(hdrs.get('content-security-policy'))}`);
+    `csrf=${csrfBlocked.status}/${csrfBlocked.json?.csrfBlocked}, xcto=${hdrs.get('x-content-type-options')}, csp=${Boolean(hdrs.get('content-security-policy'))}`);
 
   // 6.10 Nested accounts[] honeypot check
   const nestedHpLogin = await req(base, 'POST', '/api/auth/login', {
@@ -871,9 +897,9 @@ async function runDevSuite(base, getLogs = () => '') {
   }
   record('1.14/2.43/2.53', 2,
     riOther.status === 200 && !riOther.json?.email && riSelf.status === 200 && riSelf.json?.email === prefA.user.email &&
-    riLoop.some(r => r.status === 429) && riIpLoop[24].status === 200 && riIpLoop[25].status === 429,
+    riLoop.some(r => r.status === 429 && r.json?.rateLimitExceeded === true) && riIpLoop[24].status === 200 && riIpLoop[25].status === 429 && riIpLoop[25].json?.rateLimitExceeded === true,
     'خصوصية resolve-identifier (حجب البريد عن الغير) وحد المعدل 15/دقيقة للمستخدم و25/دقيقة للـ IP',
-    `otherEmail=${riOther.json?.email || 'hidden'}, selfEmail=${Boolean(riSelf.json?.email)}, u429=${riLoop.some(r => r.status === 429)}, ip26=${riIpLoop[25].status}`);
+    `otherEmail=${riOther.json?.email || 'hidden'}, selfEmail=${Boolean(riSelf.json?.email)}, u429=${riLoop.some(r => r.status === 429 && r.json?.rateLimitExceeded === true)}, ip26=${riIpLoop[25].status}/${riIpLoop[25].json?.rateLimitExceeded}`);
 
   // 2.58 Body limits: 1MB rejected on standard route, >1MB allowed on update-profile (up to 5MB)
   const bigStd = await req(base, 'POST', '/api/auth/login', { pad: 'x'.repeat(1024 * 1024 + 5000) });
@@ -943,13 +969,16 @@ async function runDevSuite(base, getLogs = () => '') {
   const eSame = await req(base, 'POST', '/api/auth/change-email/request-otp', { newEmail: `emaorig${runId}+t@googlemail.com`, password: 'StrongPassword#123' }, { Cookie: emA.cookie });
   const eNoPwdSpoof = await req(base, 'POST', '/api/auth/change-email/request-otp', { newEmail: `ema_new1_${runId}@gmail.com`, isUnverified: false }, { Cookie: emA.cookie });
   const eLitSpace = await req(base, 'POST', '/api/auth/send-email-change-otp', { newEmail: `ema_new1_${runId}@gmail.com`, password: 'StrongPassword#123 ' }, { Cookie: emA.cookie });
-  const eDirect = await req(base, 'POST', '/api/users', { id: emA.user.id, email: `ema_hack_${runId}@gmail.com` });
+  const eDirect = await req(base, 'POST', '/api/users', { id: emA.user.id, email: `ema_hack_${runId}@gmail.com` }, { Cookie: emA.cookie });
   const eDirectProf = await req(base, 'POST', '/api/auth/update-profile', { email: `ema_hack_${runId}@gmail.com` }, { Cookie: emA.cookie });
   record('4.1-4.4/4.26/8.24', 4,
-    eBad1.status === 400 && eSame.status === 400 && eNoPwdSpoof.status === 401 && eLitSpace.status === 401 &&
-    eDirect.status === 403 && eDirectProf.status === 400 && eDirectProf.json?.requiresEmailOtpVerification === true,
+    eBad1.status === 400 && String(eBad1.json?.message || '').includes('المؤقت') &&
+    eSame.status === 400 && String(eSame.json?.message || '').includes('مطابق') &&
+    eNoPwdSpoof.status === 401 && eLitSpace.status === 401 &&
+    eDirect.status === 403 && eDirect.json?.requiresEmailOtpVerification === true &&
+    eDirectProf.status === 400 && eDirectProf.json?.requiresEmailOtpVerification === true,
     'شروط تغيير الإيميل (المؤقت، المكرر/Gmail، تجاهل isUnverified المزور، المطابقة الحرفية لكلمة السر، منع التجاوز المباشر)',
-    `bad=${eBad1.status}, same=${eSame.status}, spoof=${eNoPwdSpoof.status}, space=${eLitSpace.status}, users=${eDirect.status}, prof=${eDirectProf.status}`);
+    `bad=${eBad1.status}, same=${eSame.status}, spoof=${eNoPwdSpoof.status}, space=${eLitSpace.status}, users=${eDirect.status}/${eDirect.json?.requiresEmailOtpVerification}, prof=${eDirectProf.status}`);
 
   // 4.6 / 4.10 Pending 15-min lock on target email + unverified routes OTP to new email
   const targetNewEmail = `ema.target.${runId}@gmail.com`;
@@ -974,7 +1003,7 @@ async function runDevSuite(base, getLogs = () => '') {
   record('4.14/4.18', 4,
     oldLoginFail.status === 401 && oldResolveHidden.status === 404 && newLoginOk.status === 200 && reuseOld.status === 201 &&
     rstOldEmail.status === 200 && !rstOldEmail.json?.devPreviewCode,
-    'رفض الدخول بالبريد القديم وإخفاؤه في resolve-identifier وreset-otp وقبول الجديد وتحرير القديم فوراً',
+    'رفض الدخول بالبريد القديم وإخفاؤه في resolve-identifier وعدم كشف OTP في reset-otp (لحساب غير موثق؛ الموثق المتقاعد في 4.18-reset-old-vs-new) وتحرير القديم فوراً',
     `oldLogin=${oldLoginFail.status}, resolve=${oldResolveHidden.status}, newLogin=${newLoginOk.status}, rstOld=${Boolean(rstOldEmail.json?.devPreviewCode)}, reuse=${reuseOld.status}`);
 
   // 4.12 Verified account changing email -> OTP goes to OLD email, account becomes unverified after change
@@ -1000,12 +1029,14 @@ async function runDevSuite(base, getLogs = () => '') {
   }
   const ecgAfterLock = await req(base, 'POST', '/api/auth/verify-email-change', { newEmail: `ecg_new_${runId}@gmail.com`, otpCode: ecgValidReq.json?.devPreviewCode }, { Cookie: ecgU.cookie });
   record('4.5/4.8/4.19/4.21-4.23', 4,
-    ecgHp.status === 403 && ecgCrossUid.status === 403 && ecgCrossUn.status === 403 &&
+    ecgHp.status === 403 && ecgHp.json?.isBot === true &&
+    ecgCrossUid.status === 403 && !ecgCrossUid.json?.isBot &&
+    ecgCrossUn.status === 403 && !ecgCrossUn.json?.isBot &&
     ecgNoPwd.status === 401 && ecgNoPwd.json?.requiresPassword === true &&
-    ecgValidReq.status === 200 && ecgCooldown.status === 429 &&
+    ecgValidReq.status === 200 && ecgCooldown.status === 429 && ecgCooldown.json?.reason === 'COOLDOWN' &&
     ecgLockRes?.status === 429 && ecgLockRes?.json?.otpLocked === true && ecgAfterLock.status === 429,
     'حماية طلب وتأكيد تغيير البريد (Honeypot، تعارض المعرّفات قبل الكوتا، إلزام كلمة السر، مهلة الانتظار، وقفل 5 أخطاء OTP)',
-    `hp=${ecgHp.status}, cross=${ecgCrossUid.status}/${ecgCrossUn.status}, noPwd=${ecgNoPwd.status}, req=${ecgValidReq.status}, cd=${ecgCooldown.status}, lock5=${ecgLockRes?.status}/${ecgLockRes?.json?.otpLocked}, after=${ecgAfterLock.status}`);
+    `hp=${ecgHp.status}/${ecgHp.json?.isBot}, cross=${ecgCrossUid.status}/${ecgCrossUn.status}, noPwd=${ecgNoPwd.status}, req=${ecgValidReq.status}, cd=${ecgCooldown.status}, lock5=${ecgLockRes?.status}/${ecgLockRes?.json?.otpLocked}, after=${ecgAfterLock.status}`);
 
   // Helper for sequential email-change tests using strictly non-prod authorized test header
   const skipCdHeaders = (cookie) => ({
@@ -1072,7 +1103,7 @@ async function runDevSuite(base, getLogs = () => '') {
   const pnd2 = await req(base, 'POST', '/api/auth/change-email/request-otp', { newEmail: pndT2, password: 'Pnd#StrongPassword1' }, skipCdHeaders(pndU.cookie));
   const pndT1NowFree = await registerApiUser(base, { displayName: 'GrabT1', username: `grabt1_${runId}`, email: pndT1, password: 'Grab#StrongPassword1' });
   record('4.24', 4,
-    pnd1.status === 200 && pndUnauthSkip.status === 429 && pnd2.status === 200 && pndT1NowFree.status === 201,
+    pnd1.status === 200 && pndUnauthSkip.status === 429 && pndUnauthSkip.json?.reason === 'COOLDOWN' && pnd2.status === 200 && pndT1NowFree.status === 201,
     'مسح حجز البريد المعلّق السابق عند طلب بريد جديد وتجاهل ترويسة تخطي المهلة بدون المفتاح السري',
     `p1=${pnd1.status}, unauthSkip=${pndUnauthSkip.status}, p2=${pnd2.status}, t1Free=${pndT1NowFree.status}`);
 
@@ -1108,9 +1139,12 @@ async function runDevSuite(base, getLogs = () => '') {
   const pwHp = await req(base, 'POST', '/api/auth/change-password', { oldPassword: 'P1#StrongPassword', newPassword: 'P2#StrongPassword', fax_number: 'bot' }, { Cookie: pwU.cookie });
   const pwCross = await req(base, 'POST', '/api/auth/change-password', { userId: pwOther.user.id, oldPassword: 'P1#StrongPassword', newPassword: 'P2#StrongPassword' }, { Cookie: pwU.cookie });
   record('5.1/5.2/5.10/5.11', 5,
-    pwWrongOld.status === 401 && pwSame.status === 400 && pwMismatch.status === 400 && pwHp.status === 403 && pwCross.status === 403,
+    pwWrongOld.status === 401 && String(pwWrongOld.json?.message || '').includes('غير صحيحة') &&
+    pwSame.status === 400 && String(pwSame.json?.message || '').includes('مطابقة') &&
+    pwMismatch.status === 400 && String(pwMismatch.json?.message || '').includes('غير متطابقين') &&
+    pwHp.status === 403 && pwHp.json?.isBot === true && pwCross.status === 403,
     'رفض كلمة السر القديمة الخاطئة/المطابقة/غير المتطابقة/Honeypot واستهداف حساب آخر',
-    `wrong=${pwWrongOld.status}, same=${pwSame.status}, mismatch=${pwMismatch.status}, hp=${pwHp.status}, cross=${pwCross.status}`);
+    `wrong=${pwWrongOld.status}, same=${pwSame.status}, mismatch=${pwMismatch.status}, hp=${pwHp.status}/${pwHp.json?.isBot}, cross=${pwCross.status}`);
 
   // 5.4 / 5.7 / 5.23 Password strength rules on change-password, no bypass via POST /api/users, and reset-OTP honeypot
   const pwWeakRes = await Promise.all(['short1!', 'Password123', `My_pwu_${runId}#1`].map(np =>
@@ -1121,9 +1155,11 @@ async function runDevSuite(base, getLogs = () => '') {
   const rstHpSend = await req(base, 'POST', '/api/auth/send-reset-otp', { email: pwU.user.email, fax_number: 'bot' });
   const rstHpConfirm = await req(base, 'POST', '/api/auth/reset-password-with-otp', { email: pwU.user.email, otpCode: '123456', newPassword: 'New#StrongPass9', hp_website: 'bot' });
   record('5.4/5.7/5.23', 5,
-    pwWeakRes.every(r => r.status === 400) && pwBypassFail.status === 401 && rstHpSend.status === 403 && rstHpConfirm.status === 403,
+    pwWeakRes.every(r => r.status === 400) && pwBypassFail.status === 401 &&
+    rstHpSend.status === 403 && rstHpSend.json?.isBot === true &&
+    rstHpConfirm.status === 403 && rstHpConfirm.json?.isBot === true,
     'قوة كلمة السر في التغيير، منع تجاوز حد التغيير عبر POST /api/users، ومصائد Honeypot في إعادة التعيين',
-    `weak=${pwWeakRes.map(r => r.status).join(',')}, bypass=${pwBypassFail.status}, hp=${rstHpSend.status}/${rstHpConfirm.status}`);
+    `weak=${pwWeakRes.map(r => r.status).join(',')}, bypass=${pwBypassFail.status}, hp=${rstHpSend.status}/${rstHpSend.json?.isBot}:${rstHpConfirm.status}/${rstHpConfirm.json?.isBot}`);
 
   // 5.5 / 5.8 P1 -> P2 -> P3 (check P1 refused, other device revoked, current device rotated)
   const chg1 = await req(base, 'POST', '/api/auth/change-password', { oldPassword: 'P1#StrongPassword', newPassword: 'P2#StrongPassword' }, { Cookie: pwU.cookie });
@@ -1141,9 +1177,11 @@ async function runDevSuite(base, getLogs = () => '') {
   record('5.5/5.6-trusted/5.8/5.31', 5,
     chg1.status === 200 && chg1.json?.sessionsRotated === true && oldDevCheck.status === 401 &&
     reuseP1.status === 400 && reuseP1.json?.passwordReused === true &&
-    chg2.status === 200 && chg3.status === 200 && chg4Blocked.status === 429 && otherCanUseP1.status === 200,
+    chg2.status === 200 && chg3.status === 200 &&
+    chg4Blocked.status === 429 && chg4Blocked.json?.rateLimitExceeded === true &&
+    otherCanUseP1.status === 200,
     'تاريخ آخر 3 كلمات سر، تدوير الجلسات، حد 3 تغييرات/24 ساعة للجهاز الموثوق، واستقلال التاريخ بين الحسابات',
-    `c1=${chg1.status}, oldDev=${oldDevCheck.status}, reuse=${reuseP1.status}, c2=${chg2.status}, c3=${chg3.status}, c4=${chg4Blocked.status}, other=${otherCanUseP1.status}`);
+    `c1=${chg1.status}, oldDev=${oldDevCheck.status}, reuse=${reuseP1.status}, c2=${chg2.status}, c3=${chg3.status}, c4=${chg4Blocked.status}/${chg4Blocked.json?.rateLimitExceeded}, other=${otherCanUseP1.status}`);
 
   // 5.6 New device limit (1 change / 48h)
   const ndU = await registerApiUser(base, { displayName: 'ND User', username: `ndu_${runId}`, email: `ndu_${runId}@gmail.com`, password: 'Nd1#StrongPassword' });
@@ -1180,28 +1218,34 @@ async function runDevSuite(base, getLogs = () => '') {
   const legacyConfirm = await req(base, 'POST', '/api/auth/confirm-reset-password', { email: rstU.user.email, newPassword: 'Rst3#StrongPassword' });
   // 5.30 Exhaust 5 wrong OTPs on reset-password-with-otp
   const rstExU = await registerVerifiedApiUser(base, { displayName: 'RstEx', username: `rstex_${runId}`, email: `rstex_${runId}@gmail.com`, password: 'RstEx1#StrongPassword' });
-  await req(base, 'POST', '/api/auth/send-reset-otp', { email: rstExU.user.email });
+  const rstExSend = await req(base, 'POST', '/api/auth/send-reset-otp', { email: rstExU.user.email });
   let rstEx5 = null;
   for (let i = 0; i < 5; i++) {
     rstEx5 = await req(base, 'POST', '/api/auth/reset-password-with-otp', { email: rstExU.user.email, otpCode: '000000', newPassword: 'RstEx2#StrongPassword' });
   }
+  const rstExRealAfter = await req(base, 'POST', '/api/auth/reset-password-with-otp', { email: rstExU.user.email, otpCode: rstExSend.json?.devPreviewCode, newPassword: 'RstEx2#StrongPassword' });
   record('5.13-5.16/5.18/5.30', 5,
     rstBad.status === 400 && rstEnum.status === 200 && rstEnum.json?.emailSent === true && !rstEnum.json?.devPreviewCode &&
     rstSend.status === 200 && rstCrossId.status === 403 && rstDone.status === 200 && rstOldFail.status === 401 && rstNewOk.status === 200 && legacyConfirm.status === 401 &&
-    rstEx5?.status === 400 && rstEx5?.json?.otpExhausted === true,
-    'إعادة تعيين كلمة السر بـ OTP (Gmail alias، منع تعداد، منع تعارض المعرّفات، استنفاد 5 أخطاء، وتعطيل المسار القديم)',
-    `bad=${rstBad.status}, enum=${rstEnum.status}, cross=${rstCrossId.status}, done=${rstDone.status}, ex5=${rstEx5?.status}/${rstEx5?.json?.otpExhausted}, leg=${legacyConfirm.status}`);
+    rstEx5?.status === 400 && rstEx5?.json?.otpExhausted === true &&
+    rstExRealAfter.status === 400 && rstExRealAfter.json?.otpMissing === true,
+    'إعادة تعيين كلمة السر بـ OTP (Gmail alias، منع تعداد، منع تعارض المعرّفات، استنفاد 5 أخطاء ورفض الرمز الحقيقي بعدها، وتعطيل المسار القديم)',
+    `bad=${rstBad.status}, enum=${rstEnum.status}, cross=${rstCrossId.status}, done=${rstDone.status}, ex5=${rstEx5?.status}/${rstEx5?.json?.otpExhausted}, exAfter=${rstExRealAfter.status}/${rstExRealAfter.json?.otpMissing}, leg=${legacyConfirm.status}`);
 
-  // 5.20 Reset OTP enforces password strength & last-3 history WITHOUT burning the OTP
+  // 5.20 Reset OTP enforces password strength & last-3 history (oldest P1 rejected) WITHOUT burning the OTP
   const rhU = await registerVerifiedApiUser(base, { displayName: 'ResetHist', username: `rsth_${runId}`, email: `rsth_${runId}@gmail.com`, password: 'RstH1#StrongPassword' });
+  const rhChg1 = await req(base, 'POST', '/api/auth/change-password', { oldPassword: 'RstH1#StrongPassword', newPassword: 'RstH2#StrongPassword' }, { Cookie: rhU.cookie });
+  const rhCookie2 = extractCookie(rhChg1.res, 'sc_session') || rhU.cookie;
+  const rhChg2 = await req(base, 'POST', '/api/auth/change-password', { oldPassword: 'RstH2#StrongPassword', newPassword: 'RstH3#StrongPassword' }, { Cookie: rhCookie2 });
   const rhSend = await req(base, 'POST', '/api/auth/send-reset-otp', { email: rhU.user.email });
   const rhWeak = await req(base, 'POST', '/api/auth/reset-password-with-otp', { email: rhU.user.email, otpCode: rhSend.json?.devPreviewCode, newPassword: 'weak' });
-  const rhReuse = await req(base, 'POST', '/api/auth/reset-password-with-otp', { email: rhU.user.email, otpCode: rhSend.json?.devPreviewCode, newPassword: 'RstH1#StrongPassword' });
-  const rhValid = await req(base, 'POST', '/api/auth/reset-password-with-otp', { email: rhU.user.email, otpCode: rhSend.json?.devPreviewCode, newPassword: 'RstH2#StrongPassword' });
+  const rhReuseOldest = await req(base, 'POST', '/api/auth/reset-password-with-otp', { email: rhU.user.email, otpCode: rhSend.json?.devPreviewCode, newPassword: 'RstH1#StrongPassword' });
+  const rhValid = await req(base, 'POST', '/api/auth/reset-password-with-otp', { email: rhU.user.email, otpCode: rhSend.json?.devPreviewCode, newPassword: 'RstH4#StrongPassword' });
   record('5.20', 5,
-    rhWeak.status === 400 && rhReuse.status === 400 && rhReuse.json?.passwordReused === true && rhValid.status === 200,
+    rhChg1.status === 200 && rhChg2.status === 200 &&
+    rhWeak.status === 400 && rhReuseOldest.status === 400 && rhReuseOldest.json?.passwordReused === true && rhValid.status === 200,
     'تطبيق قواعد القوة وتاريخ آخر 3 كلمات سر في إعادة التعيين دون استهلاك OTP عند الرفض',
-    `weak=${rhWeak.status}, reuse=${rhReuse.status}/${rhReuse.json?.passwordReused}, validAfter=${rhValid.status}`);
+    `chg=${rhChg1.status}/${rhChg2.status}, weak=${rhWeak.status}, reuseP1=${rhReuseOldest.status}/${rhReuseOldest.json?.passwordReused}, validAfter=${rhValid.status}`);
 
   // 1.70 Duplicate displayName allowed & failed register-verify OTP does NOT appear in server logs
   const logInit = await req(base, 'POST', '/api/auth/register-init', {
@@ -1219,19 +1263,19 @@ async function runDevSuite(base, getLogs = () => '') {
   const otpLeakedInLogs = (logRealOtp.length === 6 && srvLogs.includes(logRealOtp)) || srvLogs.includes(logWrongOtp);
   record('1.70', 1,
     dupDn2.status === 201 && dupDn3.status === 201 && logFailRes.status === 401 && !otpLeakedInLogs,
-    'مشاركة الاسم الظاهر مع تفرّد اسم المستخدم وعدم تسريب رمز OTP الفاشل أو الحقيقي في سجلات الخادم',
+    'السماح بمشاركة الاسم الظاهر بين حسابات مختلفة وعدم تسريب رمز OTP الفاشل أو الحقيقي في سجلات الخادم',
     `dup=${dupDn2.status}/${dupDn3.status}, fail=${logFailRes.status}, leakedInLogs=${otpLeakedInLogs}`);
 
   // 1.65 Zero-Zombie check-availability after user deletion
   const zzEmail = `zzavail_${runId}@gmail.com`;
   const zzU = await registerApiUser(base, { displayName: 'ZZ Avail', username: `zzav_${runId}`, email: zzEmail, password: 'ZzAv#StrongPass1' });
-  await req(base, 'POST', '/api/auth/delete-account', { userId: zzU.user.id, password: 'ZzAv#StrongPass1' }, { Cookie: zzU.cookie });
+  const zzDel = await req(base, 'POST', '/api/auth/delete-account', { userId: zzU.user.id, password: 'ZzAv#StrongPass1' }, { Cookie: zzU.cookie });
   const zzHs = await req(base, 'POST', '/api/auth/handshake', {}, { 'X-Forwarded-For': '198.51.100.165' });
   const zzAvail = await req(base, 'GET', `/api/auth/check-availability?email=${encodeURIComponent(zzEmail)}`, undefined, { 'x-handshake-token': zzHs.json?.handshakeToken || '', 'X-Forwarded-For': '198.51.100.165' });
   record('1.65', 1,
-    zzAvail.status === 200 && zzAvail.json?.available === true && zzAvail.json?.emailTaken === false,
+    zzDel.status === 200 && zzAvail.status === 200 && zzAvail.json?.available === true && zzAvail.json?.emailTaken === false,
     'تحرير البريد الإلكتروني فوراً في فحص التوفر بعد حذف الحساب (Zero-Zombie)',
-    `status=${zzAvail.status}, available=${zzAvail.json?.available}, emailTaken=${zzAvail.json?.emailTaken}`);
+    `del=${zzDel.status}, status=${zzAvail.status}, available=${zzAvail.json?.available}, emailTaken=${zzAvail.json?.emailTaken}`);
 
   // =========================================================================
   // SECTION 6: Anti-Bot SVG Challenge & Verify
@@ -1245,9 +1289,11 @@ async function runDevSuite(base, getLogs = () => '') {
   const botMissing = await req(base, 'POST', '/api/auth/verify-bot-challenge', { challengeId: 'nonexistent', answer: '10', telemetry: { elapsedMs: 1000 } });
   record('6.1/6.3/6.7', 6,
     svg1.includes('<path') && !/<text/i.test(svg1) && svg1 !== svg2 &&
-    botFast.status === 403 && botNoTel.status === 403 && botMissing.status === 403,
+    botFast.status === 403 && botFast.json?.isBot === true &&
+    botNoTel.status === 403 && botNoTel.json?.isBot === true &&
+    botMissing.status === 403 && botMissing.json?.isBot === true,
     'تحدي SVG فريد بمسارات <path> فقط وحظر الاستجابة السريعة/نقص telemetry/المعرّف الوهمي',
-    `unique=${svg1 !== svg2}, fast=${botFast.status}, noTel=${botNoTel.status}, missing=${botMissing.status}`);
+    `unique=${svg1 !== svg2}, fast=${botFast.status}/${botFast.json?.isBot}, noTel=${botNoTel.status}/${botNoTel.json?.isBot}, missing=${botMissing.status}/${botMissing.json?.isBot}`);
 
   // 6.4 Reject forged client-generated hcaptcha_* and invalid sc_bt_* tokens
   const capTok = `hcaptcha_${Date.now()}_full${runId}`;
@@ -1255,26 +1301,30 @@ async function runDevSuite(base, getLogs = () => '') {
   const c2 = await req(base, 'POST', '/api/security/verify-captcha', { token: 'sc_bt_forged_xyz' });
   const cForged = await req(base, 'POST', '/api/security/verify-captcha', { token: 'hcaptcha_forged_xyz' });
   record('6.4', 6,
-    c1.status === 403 && c2.status === 403 && cForged.status === 403 &&
-    c1.json?.invalidBotToken === true && c2.json?.invalidBotToken === true,
+    c1.status === 403 && c1.json?.isBot === true && c1.json?.invalidBotToken === true &&
+    c2.status === 403 && c2.json?.isBot === true && c2.json?.invalidBotToken === true &&
+    cForged.status === 403 && cForged.json?.isBot === true && cForged.json?.invalidBotToken === true,
     'رفض جميع رموز التحقق المصنّعة محلياً (hcaptcha_*) والرموز المزوّرة (sc_bt_*)',
-    `${c1.status},${c2.status},${cForged.status}`);
+    `${c1.status}/${c1.json?.invalidBotToken},${c2.status}/${c2.json?.invalidBotToken},${cForged.status}/${cForged.json?.invalidBotToken}`);
 
   // 6.3-rl bot-challenge 20/min IP rate limit & 6.8 verify-bot-challenge 8-fail IP lockout
   const bcRlIp = { 'X-Forwarded-For': '198.51.100.77' };
   const bcStatuses = [];
+  let bc21RateLimited = false;
   for (let i = 0; i < 21; i++) {
-    bcStatuses.push((await req(base, 'GET', '/api/auth/bot-challenge', undefined, bcRlIp)).status);
+    const r = await req(base, 'GET', '/api/auth/bot-challenge', undefined, bcRlIp);
+    bcStatuses.push(r.status);
+    if (i === 20) bc21RateLimited = r.status === 429 && r.json?.rateLimitExceeded === true;
   }
   const bvIp = { 'X-Forwarded-For': '198.51.100.78' };
   let bvHit429 = false;
   for (let i = 0; i < 9; i++) {
     const r = await req(base, 'POST', '/api/auth/verify-bot-challenge', { challengeId: `fake_${i}`, answer: '1', telemetry: { elapsedMs: 1000 } }, bvIp);
-    if (r.status === 429) { bvHit429 = true; break; }
+    if (r.status === 429 && r.json?.rateLimitExceeded === true) { bvHit429 = true; break; }
   }
-  record('6.3-rl/6.8', 6, bcStatuses[19] === 200 && bcStatuses[20] === 429 && bvHit429,
+  record('6.3-rl/6.8', 6, bcStatuses[19] === 200 && bc21RateLimited && bvHit429,
     'حد طلب تحديات SVG Anti-Bot (20/دقيقة لكل IP) وقفل فشل التحقق بعد 8 محاولات (429)',
-    `20th=${bcStatuses[19]}, 21st=${bcStatuses[20]}, bv429=${bvHit429}`);
+    `20th=${bcStatuses[19]}, 21st=${bcStatuses[20]}/${bc21RateLimited}, bv429=${bvHit429}`);
 
   // 2.23 Legacy plaintext password auto-upgrade to scrypt$ on login
   const legId = `usr_${crypto.randomUUID()}`;
@@ -1308,11 +1358,14 @@ async function runDevSuite(base, getLogs = () => '') {
   const daRingCookie = mergeCookieHeaders(db.cookie, db.keyring);
   // 7.20/7.25 Delete non-active keyring account A while B stays logged in!
   const delAOk = await req(base, 'POST', '/api/auth/delete-account', { userId: da.user.id, password: 'DelA#StrongPass1' }, { Cookie: daRingCookie });
+  const aOldMe = await req(base, 'GET', '/api/auth/me', undefined, { Cookie: da.cookie });
+  const aLoginAfter = await req(base, 'POST', '/api/auth/login', { identifier: da.user.username, password: 'DelA#StrongPass1' });
   const bStillMe = await req(base, 'GET', '/api/auth/me', undefined, { Cookie: db.cookie });
   record('7.20/7.25', 7,
-    delAOk.status === 200 && delAOk.json?.deletedNonActiveKeyringAccount === true && delAOk.json?.forceLogout === false && bStillMe.status === 200,
-    'حذف حساب ثانوي من حلقة الحسابات مع بقاء الحساب النشط مسجل الدخول',
-    `delA=${delAOk.status}/${delAOk.json?.deletedNonActiveKeyringAccount}/${delAOk.json?.forceLogout}, B=${bStillMe.status}`);
+    delAOk.status === 200 && delAOk.json?.deletedNonActiveKeyringAccount === true && delAOk.json?.forceLogout === false &&
+    aOldMe.status === 401 && aLoginAfter.status === 401 && bStillMe.status === 200,
+    'حذف حساب ثانوي من حلقة الحسابات وإبطال جلسته نهائياً مع بقاء الحساب النشط مسجل الدخول',
+    `delA=${delAOk.status}/${delAOk.json?.deletedNonActiveKeyringAccount}/${delAOk.json?.forceLogout}, A=${aOldMe.status}/${aLoginAfter.status}, B=${bStillMe.status}`);
 
   // 7.17 Unauthorized delete-all-accounts outside prod -> 403
   const wipeUnauth = await req(base, 'POST', '/api/auth/delete-all-accounts', {});
@@ -1342,6 +1395,7 @@ async function runDevSuite(base, getLogs = () => '') {
     dmMissingOtp.status === 400 && dmMissingOtp.json?.otpMissing === true &&
     dmOtpReq.status === 200 && dmWrongOtp.status === 401 &&
     dmRace.filter(r => r.status === 200).length === 1 &&
+    dmRace.every(r => r.status === 200 || (r.status >= 400 && r.status < 500)) &&
     dmLoginDeleted.status === 401 && dmMeDeleted.status === 401 &&
     dmReReg.status === 201 && dmReReg.user?.id !== dm.user.id,
     'مصفوفة حذف الحساب الكاملة (preflight، تعارض المعرّفات، otpRequired/Missing، منع التزامن، Zero-Zombie وإعادة التسجيل بمعرّف جديد)',
@@ -1361,7 +1415,7 @@ async function runDevSuite(base, getLogs = () => '') {
     let hit429 = false;
     for (let i = 1; i <= 6; i++) {
       const r = await req(base, 'POST', ep, payload, { Cookie: thrU.cookie, 'X-Forwarded-For': `198.51.100.${100 + i}` });
-      if (r.status === 429) { hit429 = true; break; }
+      if (r.status === 429 && r.json?.rateLimitExceeded === true) { hit429 = true; break; }
     }
     thrResults.push(`${ep.split('/').pop()}=${hit429}`);
   }
@@ -1401,9 +1455,9 @@ async function runDevSuite(base, getLogs = () => '') {
   ]);
   const t2Cross = await req(base, 'POST', '/api/auth/2fa/setup', { userId: prefB.user.id, password: 'StrongPassword#123' }, { Cookie: prefA.cookie });
   record('2.36-2fa-guards', 2,
-    t2Unauth.every(r => r.status === 401) && t2Hp.every(r => r.status === 403) && t2Cross.status === 403,
-    'حماية مسارات المصادقة الثنائية الثلاثة (setup/enable/disable) ضد غير المصادق وHoneypot واستهداف حساب آخر',
-    `unauth=${t2Unauth.map(r => r.status).join(',')}, hp=${t2Hp.map(r => r.status).join(',')}, cross=${t2Cross.status}`);
+    t2Unauth.every(r => r.status === 401) && t2Hp.every(r => r.status === 403 && r.json?.isBot === true) && t2Cross.status === 403,
+    'حماية مسارات المصادقة الثنائية الثلاثة (غير المصادق وHoneypot) ورفض استهداف حساب آخر في setup',
+    `unauth=${t2Unauth.map(r => r.status).join(',')}, hp=${t2Hp.map(r => `${r.status}/${r.json?.isBot}`).join(',')}, cross=${t2Cross.status}`);
 
   // 7.28 /api/test/delete-user
   const testDelU = await registerApiUser(base, { displayName: 'TestDel', username: `td_${runId}`, email: `td_${runId}@gmail.com`, password: 'StrongPassword#123' });
@@ -1421,8 +1475,9 @@ async function runDevSuite(base, getLogs = () => '') {
   // 8.9 / 8.12 / 8.20 2FA setup -> reject client secret -> enable -> 8 backup codes -> replay TOTP blocked -> backup login -> regenerate -> reset-pw keeps OTP on wrong 2FA
   const setupBadSpace = await req(base, 'POST', '/api/auth/2fa/setup', { password: 'Sec#StrongPass1 ' }, { Cookie: sU.cookie });
   const setup1 = await req(base, 'POST', '/api/auth/2fa/setup', { password: 'Sec#StrongPass1' }, { Cookie: sU.cookie });
-  const setup2 = await req(base, 'POST', '/api/auth/2fa/setup', { password: 'Sec#StrongPass1' }, { Cookie: sU2.cookie });
+  const setup2 = await req(base, 'POST', '/api/auth/2fa/setup', { password: 'Sec#StrongPass2' }, { Cookie: sU2.cookie });
   const secret1 = setup1.json?.secret || '';
+  const secret2 = setup2.json?.secret || '';
   const enableClientSecret = await req(base, 'POST', '/api/auth/2fa/enable', { password: 'Sec#StrongPass1', secret: 'JBSWY3DPEHPK3PXP', totpCode: generateCurrentTotp('JBSWY3DPEHPK3PXP') }, { Cookie: sU.cookie });
   const msLeftInTotpWindow = 30000 - (Date.now() % 30000);
   if (msLeftInTotpWindow < 2500) {
@@ -1444,17 +1499,18 @@ async function runDevSuite(base, getLogs = () => '') {
   const oldBackupAfterRegen = await req(base, 'POST', '/api/auth/login', { identifier: sU.user.username, password: 'Sec#StrongPass1', backupCode: backupCodes[1] });
   const disableNoTotp = await req(base, 'POST', '/api/auth/2fa/disable', { password: 'Sec#StrongPass1' }, { Cookie: sU.cookie });
   record('2.24/8.9/8.12/8.20/8.24', 8,
-    setupBadSpace.status === 401 && setup1.status === 200 && secret1 !== setup2.json?.secret &&
+    setupBadSpace.status === 401 && setupBadSpace.json?.invalidPassword === true &&
+    setup1.status === 200 && setup2.status === 200 && Boolean(secret1) && Boolean(secret2) && secret1 !== secret2 &&
     enableClientSecret.status === 400 && enableOk.status === 200 && backupCodes.length === 8 &&
     !('twoFactorBackupCodes' in (meAfter2fa.json?.user || {})) && !('twoFactorSecret' in (meAfter2fa.json?.user || {})) &&
     loginNo2fa.status === 401 && loginNo2fa.json?.requires2FA === true &&
     loginReplayTotp.status === 401 &&
     loginBackupOk.status === 200 && loginBackupReplay.status === 401 &&
     regenOk.status === 200 && (regenOk.json?.backupCodes || []).length === 8 && oldBackupAfterRegen.status === 401 &&
-    regenBadPwd.status === 401 && regenBadTotp.status === 401 && regenNoTotp.status === 401 &&
-    disableNoTotp.status === 401,
+    regenBadPwd.status === 401 && regenBadPwd.json?.invalidPassword === true && regenBadTotp.status === 401 && regenNoTotp.status === 401 &&
+    disableNoTotp.status === 401 && disableNoTotp.json?.requires2FA === true,
     'دورة حياة 2FA الكاملة (سر فريد، منع سر العميل، منع Replay، 8 رموز استرداد أحادية، إعادة توليد وحمايتها، تعطيل مشروط)',
-    `space=${setupBadSpace.status}, cliSec=${enableClientSecret.status}, en=${enableOk.status}/${backupCodes.length}, replay=${loginReplayTotp.status}, bk=${loginBackupOk.status}/${loginBackupReplay.status}, regen=${regenOk.status}/${regenBadPwd.status}/${regenBadTotp.status}/${regenNoTotp.status}/${oldBackupAfterRegen.status}, dis=${disableNoTotp.status}`);
+    `space=${setupBadSpace.status}/${setupBadSpace.json?.invalidPassword}, s2=${setup2.status}/${Boolean(secret2) && secret1 !== secret2}, cliSec=${enableClientSecret.status}, en=${enableOk.status}/${backupCodes.length}, replay=${loginReplayTotp.status}, bk=${loginBackupOk.status}/${loginBackupReplay.status}, regen=${regenOk.status}/${regenBadPwd.status}/${regenBadTotp.status}/${regenNoTotp.status}/${oldBackupAfterRegen.status}, dis=${disableNoTotp.status}/${disableNoTotp.json?.requires2FA}`);
 
   // 8.9/8.20-disable-and-locks: Successful 2FA disable + 5-fail lockouts on setup/enable/disable
   const tfaDisU = await registerVerifiedApiUser(base, { displayName: 'TfaDis', username: `tfadis_${runId}`, email: `tfadis_${runId}@gmail.com`, password: 'TfaDis#Pass1' });
@@ -1467,19 +1523,19 @@ async function runDevSuite(base, getLogs = () => '') {
   let setupLocked = false;
   for (let i = 0; i < 6; i++) {
     const r = await req(base, 'POST', '/api/auth/2fa/setup', { password: 'Wrong' }, { Cookie: tfaLockU.cookie });
-    if (r.status === 429) { setupLocked = true; break; }
+    if (r.status === 429 && r.json?.rateLimitExceeded === true) { setupLocked = true; break; }
   }
   const tfaEnLockU = await registerApiUser(base, { displayName: 'TfaEnLock', username: `tfaelck_${runId}`, email: `tfaelck_${runId}@gmail.com`, password: 'TfaEnLock#Pass1' });
   await req(base, 'POST', '/api/auth/2fa/setup', { password: 'TfaEnLock#Pass1' }, { Cookie: tfaEnLockU.cookie });
   let enableLocked = false;
   for (let i = 0; i < 6; i++) {
     const r = await req(base, 'POST', '/api/auth/2fa/enable', { password: 'TfaEnLock#Pass1', totpCode: '000000' }, { Cookie: tfaEnLockU.cookie });
-    if (r.status === 429) { enableLocked = true; break; }
+    if (r.status === 429 && r.json?.rateLimitExceeded === true) { enableLocked = true; break; }
   }
   let disableLocked = false;
   for (let i = 0; i < 6; i++) {
     const r = await req(base, 'POST', '/api/auth/2fa/disable', { password: 'Wrong' }, { Cookie: tfaEnLockU.cookie });
-    if (r.status === 429) { disableLocked = true; break; }
+    if (r.status === 429 && r.json?.rateLimitExceeded === true) { disableLocked = true; break; }
   }
   record('8.9/8.20-disable-locks', 8,
     tfaDisOk.status === 200 && tfaDisOk.json?.twoFactorEnabled === false && tfaLoginAfterDis.status === 200 &&
@@ -1554,20 +1610,20 @@ async function runDevSuite(base, getLogs = () => '') {
   let suHit429 = false;
   for (let i = 1; i <= 6; i++) {
     const r = await req(base, 'POST', '/api/auth/verify-step-up', { pinCode: '0000', action: 'DELETE_ACCOUNT' }, { Cookie: suCookie2, 'X-Forwarded-For': `198.51.100.${200 + i}` });
-    if (r.status === 429) { suHit429 = true; break; }
+    if (r.status === 429 && r.json?.rateLimitExceeded === true) { suHit429 = true; break; }
   }
   record('8.2-8.5/8.8/8.10/8.24', 8,
     badPin3.status === 400 && badPat3.status === 400 && badBio.status === 400 && saveLocks.status === 200 &&
-    waBadSpace.status === 401 && waForged.status === 401 && waOk.status === 200 && waSpoofId.status === 400 &&
+    waBadSpace.status === 401 && waBadSpace.json?.invalidPassword === true && waForged.status === 401 && waOk.status === 200 && waSpoofId.status === 400 &&
     suPatOk.status === 200 && suPatOk.json?.expiresInSeconds === 300 &&
-    suRace.filter(r => r.status === 200).length === 1 && suRace.filter(r => r.status === 401).length === 1 &&
+    suRace.filter(r => r.status === 200).length === 1 && suRace.filter(r => r.status === 401 && r.json?.tokenAlreadyConsumed === true).length === 1 &&
     suBadAct.status === 400 &&
     suMismatch.status === 403 && suMismatch.json?.actionMismatch === true &&
     suReused.status === 401 && suReused.json?.tokenAlreadyConsumed === true &&
     suInvalid.status === 401 && suInvalid.json?.tokenInvalid === true &&
     suPwChanged.status === 200 && suHit429,
     'قفل PIN/النمط، WebAuthn ECDSA P-256، Step-Up (TTL 300s، سباق، actionMismatch، استهلاك مكرر، قفل عالمي)',
-    `pin3=${badPin3.status}, wa=${waBadSpace.status}/${waForged.status}/${waOk.status}, race=${suRace.map(r => r.status).join(',')}, mm=${suMismatch.status}, reused=${suReused.status}, inv=${suInvalid.status}, pwSu=${suPwChanged.status}, su429=${suHit429}`);
+    `pin3=${badPin3.status}, wa=${waBadSpace.status}/${waBadSpace.json?.invalidPassword}/${waForged.status}/${waOk.status}, race=${suRace.map(r => `${r.status}/${r.json?.tokenAlreadyConsumed ?? ''}`).join(',')}, mm=${suMismatch.status}, reused=${suReused.status}, inv=${suInvalid.status}, pwSu=${suPwChanged.status}, su429=${suHit429}`);
 
   // 5.9/5.24 Direct password change with 2FA enabled requires TOTP/backup code & 8.18 TOTP window rejects out-of-range steps (-3/+3)
   const d2fa = await registerApiUser(base, { displayName: 'Dir2FA', username: `d2fa_${runId}`, email: `d2fa_${runId}@gmail.com`, password: 'D2fa#Password1' });
@@ -1607,19 +1663,26 @@ async function runDevSuite(base, getLogs = () => '') {
   // 4.20 Alias /api/auth/verify-email-change enforces honeypot & rejects mismatched newEmail cleanly
   const vEmHp = await req(base, 'POST', '/api/auth/verify-email-change', { fax_number: 'bot', otpCode: '123456' }, { Cookie: suEmU.cookie });
   const vEmMismatch = await req(base, 'POST', '/api/auth/verify-email-change', { newEmail: `wrong_${runId}@gmail.com`, otpCode: emOkSu.json?.devPreviewCode }, { Cookie: suEmU.cookie });
-  record('4.20', 4, vEmHp.status === 403 && vEmHp.json?.isBot === true && vEmMismatch.status === 400,
+  record('4.20', 4,
+    vEmHp.status === 403 && vEmHp.json?.isBot === true &&
+    vEmMismatch.status === 400 && String(vEmMismatch.json?.message || '').includes('لا يطابق'),
     'حماية المسار البديل /api/auth/verify-email-change من مصيدة البوت وعدم تطابق البريد الجديد',
     `hp=${vEmHp.status}, mismatch=${vEmMismatch.status}`);
 
-  // 1.11 Owner checking their own email via check-availability does NOT conflict with self
+  // 1.11 Owner checking their own email via check-availability does NOT conflict with self + taken username independent from free email
   const ownHs = await req(base, 'POST', '/api/auth/handshake', {});
   const ownAvail = await req(base, 'GET', `/api/auth/check-availability?email=${encodeURIComponent(suEmU.user.email)}`, undefined, {
     Cookie: suEmU.cookie,
     'x-handshake-token': ownHs.json?.handshakeToken || ''
   });
-  record('1.11', 1, ownAvail.status === 200 && ownAvail.json?.emailTaken === false,
-    'عدم تعارض البريد مع نفسه عند فحص المالك لبريده عبر check-availability',
-    `status=${ownAvail.status}, emailTaken=${ownAvail.json?.emailTaken}`);
+  const indepAvail = await req(base, 'GET', `/api/auth/check-availability?username=${encodeURIComponent(gBase.user.username)}&email=${encodeURIComponent(`indep_free_${runId}@gmail.com`)}`, undefined, {
+    'x-handshake-token': ownHs.json?.handshakeToken || ''
+  });
+  record('1.11', 1,
+    ownAvail.status === 200 && ownAvail.json?.emailTaken === false &&
+    indepAvail.status === 200 && indepAvail.json?.usernameTaken === true && indepAvail.json?.emailTaken === false && indepAvail.json?.available === false,
+    'عدم تعارض البريد مع نفسه عند فحص المالك لبريده واستقلالية نتيجة اسم المستخدم المحجوز عن البريد المتاح',
+    `status=${ownAvail.status}, selfEmailTaken=${ownAvail.json?.emailTaken}, indep=${indepAvail.json?.usernameTaken}/${indepAvail.json?.emailTaken}/${indepAvail.json?.available}`);
 
   // 2.60 Local HTTP cookie attributes (HttpOnly, Path=/, SameSite=Lax, no Partitioned)
   const localLogin = await req(base, 'POST', '/api/auth/login', {
@@ -1767,7 +1830,7 @@ async function runDevSuite(base, getLogs = () => '') {
   let r45Locked = false;
   for (let i = 0; i < 6; i++) {
     const rr = await req(base, 'POST', '/api/auth/update-profile', { username: `r45a_try_${runId}`, currentPassword: 'WrongPassword!' }, { Cookie: r45a.cookie, 'X-Forwarded-For': `198.51.100.${210 + i}` });
-    if (rr.status === 429) { r45Locked = true; break; }
+    if (rr.status === 429 && rr.json?.rateLimitExceeded === true) { r45Locked = true; break; }
   }
   record('2.45', 2,
     r45CrossUid.status === 403 && r45CrossId.status === 403 &&
@@ -1782,15 +1845,18 @@ async function runDevSuite(base, getLogs = () => '') {
   for (let i = 1; i <= 5; i++) {
     r46Fails.push(await req(base, 'POST', '/api/auth/login', { identifier: r46Vic.user.username, password: 'Wrong' }, { 'X-Forwarded-For': '198.51.100.220' }));
   }
+  const r46AtkPreFail = await req(base, 'POST', '/api/auth/login', { identifier: r46Atk.user.username, password: 'Wrong' }, { 'X-Forwarded-For': '198.51.100.220' });
   const r46AtkOk = await req(base, 'POST', '/api/auth/login', { identifier: r46Atk.user.username, password: 'R46#AttackerPass1' }, { 'X-Forwarded-For': '198.51.100.220' });
+  const r46AtkPostFail = await req(base, 'POST', '/api/auth/login', { identifier: r46Atk.user.username, password: 'Wrong' }, { 'X-Forwarded-For': '198.51.100.220' });
   const r46VicAfter = await req(base, 'POST', '/api/auth/login', { identifier: r46Vic.user.username, password: 'R46#VictimPass1' }, { 'X-Forwarded-For': '198.51.100.220' });
   const b2 = Number(r46Fails[1].json?.backoffSeconds || 0);
   const b3 = Number(r46Fails[2].json?.backoffSeconds || 0);
   record('2.46', 2,
     r46Fails[0].status === 401 && r46Fails[1].json?.requiresCaptcha === true && b2 >= 1 && b3 >= b2 &&
-    r46Fails[4].status === 429 && r46AtkOk.status === 200 && r46VicAfter.status === 429,
+    r46Fails[4].status === 429 && r46Fails[4].json?.locked === true && r46AtkPreFail.status === 401 && r46AtkOk.status === 200 &&
+    r46AtkPostFail.status === 401 && r46AtkPostFail.json?.requiresCaptcha === false && r46VicAfter.status === 429 && r46VicAfter.json?.locked === true,
     'التأخير التصاعدي والقفل وتصفية فشل المستخدم الناجح فقط في تسجيل الدخول',
-    `b2=${b2}s, b3=${b3}s, f5=${r46Fails[4].status}, atk=${r46AtkOk.status}, vic=${r46VicAfter.status}`);
+    `b2=${b2}s, b3=${b3}s, f5=${r46Fails[4].status}, atk=${r46AtkPreFail.status}->${r46AtkOk.status}->${r46AtkPostFail.status}/${r46AtkPostFail.json?.requiresCaptcha}, vic=${r46VicAfter.status}`);
 
   // 2.55 Recursive/nested XSS & dangerous protocol sanitization in update-profile
   const r55 = await req(base, 'POST', '/api/auth/update-profile', {
@@ -1837,7 +1903,7 @@ async function runDevSuite(base, getLogs = () => '') {
       newPassword: 'R527#NewStrongPass2',
       confirmPassword: 'R527#NewStrongPass2'
     }, { Cookie: r527a.cookie, 'X-Forwarded-For': `198.51.100.${230 + i}` });
-    if (cr.status === 429) { r527Locked = true; break; }
+    if (cr.status === 429 && cr.json?.rateLimitExceeded === true) { r527Locked = true; break; }
   }
   const r527bOk = await req(base, 'POST', '/api/auth/change-password', {
     oldPassword: 'R527#StrongPass1',
@@ -1847,7 +1913,7 @@ async function runDevSuite(base, getLogs = () => '') {
   record('5.27', 5,
     r527Locked && r527bOk.status === 200 &&
     !('passwordHash' in (r527bOk.json?.user || {})) && !('password' in (r527bOk.json?.user || {})),
-    'فصل مفاتيح تقييد كلمة السر القديمة في change-password وغياب passwordHash من الاستجابة',
+    'عزل قفل كلمة السر القديمة لكل مستخدم في change-password وغياب passwordHash من الاستجابة',
     `aLocked=${r527Locked}, bOk=${r527bOk.status}, noHash=${!('passwordHash' in (r527bOk.json?.user || {}))}`);
 
   // 7.22 Separate delete throttle scopes (delotp_pwd vs delacc_pwd) & exact OTP flags
@@ -1855,7 +1921,7 @@ async function runDevSuite(base, getLogs = () => '') {
   let delOtpLocked = false;
   for (let i = 0; i < 6; i++) {
     const dr = await req(base, 'POST', '/api/auth/delete-account/request-otp', { userId: r722.user.id, password: 'Wrong' }, { 'X-Forwarded-For': `198.51.100.${240 + i}` });
-    if (dr.status === 429) { delOtpLocked = true; break; }
+    if (dr.status === 429 && dr.json?.rateLimitExceeded === true) { delOtpLocked = true; break; }
   }
   const delAccNotCrossLocked = await req(base, 'POST', '/api/auth/delete-account', { userId: r722.user.id, password: 'R722#StrongPass1' }, { 'X-Forwarded-For': '198.51.100.246' });
   const delAccMissingFlag = await req(base, 'POST', '/api/auth/delete-account', { userId: r722.user.id, password: 'R722#StrongPass1', otpCode: '111111' }, { 'X-Forwarded-For': '198.51.100.246' });
@@ -1863,7 +1929,7 @@ async function runDevSuite(base, getLogs = () => '') {
     delOtpLocked &&
     delAccNotCrossLocked.status === 400 && delAccNotCrossLocked.json?.otpRequired === true &&
     delAccMissingFlag.status === 400 && delAccMissingFlag.json?.otpMissing === true,
-    'فصل نطاقات التقييد الثلاثة والأعلام الدقيقة (otpRequired/otpMissing) في delete-account',
+    'فصل نطاقي تقييد كلمة السر (request-otp وdelete-account) والأعلام الدقيقة (otpRequired/otpMissing)',
     `otpReqLocked=${delOtpLocked}, notCrossLocked=${delAccNotCrossLocked.status}/${delAccNotCrossLocked.json?.otpRequired}, missing=${delAccMissingFlag.status}/${delAccMissingFlag.json?.otpMissing}`);
 
   // 7.29 OTP required ONLY when email is verified (unverified account deletes with password only)
@@ -1883,7 +1949,7 @@ async function runDevSuite(base, getLogs = () => '') {
   const avAuthIp = { 'X-Forwarded-For': '198.51.100.233', 'User-Agent': 'AuthAvailUA/1.0' };
   const avHs1 = await req(base, 'POST', '/api/auth/handshake', {}, avAuthIp);
   const avHs2 = await req(base, 'POST', '/api/auth/handshake', {}, avAuthIp);
-  const avStatuses = [];
+  const avResList = [];
   for (let i = 0; i < 31; i++) {
     const hsTok = i < 20 ? (avHs1.json?.handshakeToken || '') : (avHs2.json?.handshakeToken || '');
     const r = await req(base, 'GET', `/api/auth/check-availability?username=ava_${i}_${runId}`, undefined, {
@@ -1891,12 +1957,13 @@ async function runDevSuite(base, getLogs = () => '') {
       'x-handshake-token': hsTok,
       ...avAuthIp
     });
-    avStatuses.push(r.status);
+    avResList.push(r);
   }
   record('1.56-auth', 1,
-    avStatuses.slice(0, 30).every(s => s === 200) && avStatuses[30] === 429,
-    'حد فحص التوفر للمستخدم المسجّل (30/10 دقائق مقابل 12 للزائر)',
-    `1st=${avStatuses[0]}, 13th=${avStatuses[12]}, 30th=${avStatuses[29]}, 31st=${avStatuses[30]}`);
+    avResList.slice(0, 30).every(r => r.status === 200) &&
+    avResList[30].status === 429 && avResList[30].json?.requiresCaptcha === true,
+    'حد فحص التوفر للمستخدم المسجّل (30/10 دقائق مقابل 12 للزائر مع requiresCaptcha)',
+    `1st=${avResList[0].status}, 13th=${avResList[12].status}, 30th=${avResList[29].status}, 31st=${avResList[30].status}/${avResList[30].json?.requiresCaptcha}`);
 
   // 6.8-bot-edges IP mismatch, UA mismatch, and concurrent double-submit race on verify-bot-challenge
   const beIp1 = { 'X-Forwarded-For': '198.51.100.234', 'User-Agent': 'BotEdgeUA/1.0' };
@@ -1933,9 +2000,9 @@ async function runDevSuite(base, getLogs = () => '') {
   record('6.8-bot-edges', 6,
     beIpMismatch.status === 403 && beIpMismatch.json?.isBot === true &&
     beUaMismatch.status === 403 && beUaMismatch.json?.isBot === true &&
-    beRace.filter(r => r.status === 200).length === 1 && beRace.filter(r => r.status === 403).length === 1,
+    beRace.filter(r => r.status === 200).length === 1 && beRace.filter(r => r.status === 403 && r.json?.isBot === true).length === 1,
     'حماية verify-bot-challenge ضد عدم تطابق IP/UA وضد سباق الإرسال المزدوج لنفس التحدي',
-    `ipMm=${beIpMismatch.status}, uaMm=${beUaMismatch.status}, race=${beRace.map(r => r.status).join(',')}`);
+    `ipMm=${beIpMismatch.status}, uaMm=${beUaMismatch.status}, race=${beRace.map(r => `${r.status}/${r.json?.isBot ?? ''}`).join(',')}`);
 
   // 8.22-honeypots Honeypot traps on register-* and delete-account/* endpoints
   const hpTargets = [
@@ -1967,9 +2034,9 @@ async function runProdSuite(base, devBase) {
     'Scrapy/2.11', 'Go-http-client/2.0', 'axios/1.6', 'PostmanRuntime/7.36'
   ];
   const autoRes = await Promise.all(autoUas.map(ua => req(base, 'POST', '/api/auth/handshake', {}, { 'User-Agent': ua })));
-  record('1.6-prod', 1, autoRes.every(r => r.status === 403),
+  record('1.6-prod', 1, autoRes.every(r => r.status === 403 && r.json?.isBot === true),
     'حظر بصمات أدوات الأتمتة الـ 12 عند طلب Handshake في الإنتاج',
-    `blocked=${autoRes.filter(r => r.status === 403).length}/${autoUas.length}`);
+    `blocked=${autoRes.filter(r => r.status === 403 && r.json?.isBot === true).length}/${autoUas.length}`);
 
   // 1.8 Prod handshake quota = 8 checks
   const pIp = { 'X-Forwarded-For': '198.51.100.88' };
@@ -1988,16 +2055,18 @@ async function runProdSuite(base, devBase) {
   const pLogin = await req(base, 'POST', '/api/auth/login', { identifier: pReg.user.username, password: 'StrongPassword#123' });
   const pCookie = extractCookie(pLogin.res, 'sc_session');
   const pOtp = await req(base, 'POST', '/api/auth/email/send-verify-otp', {}, { Cookie: pCookie });
-  record('1.44-prod', 1, !pOtp.json?.devPreviewCode && !pOtp.json?.code,
-    'عدم تسريب رمز OTP في استجابات بيئة الإنتاج', `status=${pOtp.status}, hasPreview=${Boolean(pOtp.json?.devPreviewCode)}`);
+  record('1.44-prod', 1,
+    pLogin.status === 200 && (pOtp.status === 200 || pOtp.status === 503) && !pOtp.json?.devPreviewCode && !pOtp.json?.code,
+    'عدم تسريب رمز OTP في استجابات بيئة الإنتاج',
+    `login=${pLogin.status}, status=${pOtp.status}, hasPreview=${Boolean(pOtp.json?.devPreviewCode)}, hasCode=${Boolean(pOtp.json?.code)}`);
 
   // 2.29 / 2.57 / 8.21 Destructive & test routes hidden (404) in production
   const d1 = await req(base, 'POST', '/api/auth/delete-all-accounts', {}, { 'x-live-test-secret': TEST_SECRET });
   const d2 = await req(base, 'POST', '/api/auth/clear-all-users', {});
   const d3 = await req(base, 'POST', '/api/auth/reset-all-server-accounts', {});
-  const d4 = await req(base, 'POST', '/api/test/delete-user', { userId: pReg.user.id }, { 'x-live-test-secret': 'wrong' });
-  record('2.29/2.57/8.21', 8, [d1, d2, d3].every(r => r.status === 404) && (d4.status === 403 || d4.status === 404),
-    'إخفاء مسارات المسح الجماعي (404) وحجب مسارات الاختبار في بيئة الإنتاج',
+  const d4 = await req(base, 'POST', '/api/test/delete-user', { userId: pReg.user.id }, { 'x-live-test-secret': TEST_SECRET });
+  record('2.29/2.57/8.21', 8, [d1, d2, d3, d4].every(r => r.status === 404),
+    'إخفاء مسارات المسح الجماعي والاختبار كلياً في الإنتاج (404 حتى مع المفتاح السري)',
     [d1, d2, d3, d4].map(r => r.status).join(','));
 
   // 8.25 COOKIE_SAMESITE=strict honored on HTTPS
@@ -2080,6 +2149,7 @@ async function runGlobalRateLimitTest(base) {
 async function runNginxProxyPrecedenceTest(base) {
   // 2.63 TRUST_PROXY=nginx trusts x-real-ip and ignores spoofed cf-connecting-ip & x-vercel-forwarded-for
   const statuses = [];
+  let eleventhRateLimited = false;
   for (let i = 0; i < 11; i++) {
     const r = await req(base, 'GET', '/api/users', undefined, {
       'X-Real-IP': '198.51.100.77',
@@ -2087,20 +2157,22 @@ async function runNginxProxyPrecedenceTest(base) {
       'X-Vercel-Forwarded-For': `203.0.113.${i + 21}`
     });
     statuses.push(r.status);
+    if (i === 10) eleventhRateLimited = r.status === 429 && r.json?.rateLimitExceeded === true;
   }
   const rDiffReal = await req(base, 'GET', '/api/users', undefined, {
     'X-Real-IP': '198.51.100.88',
     'CF-Connecting-IP': '203.0.113.11'
   });
   record('2.63', 2,
-    statuses.slice(0, 10).every(s => s === 200) && statuses[10] === 429 && rDiffReal.status === 200,
+    statuses.slice(0, 10).every(s => s === 200) && eleventhRateLimited && rDiffReal.status === 200,
     'أولوية ترويسات IP في وضع TRUST_PROXY=nginx (اعتماد x-real-ip وتجاهل cf-connecting-ip وx-vercel-forwarded-for المزوّرتين)',
-    `10th=${statuses[9]}, 11th=${statuses[10]}, diff=${rDiffReal.status}`);
+    `10th=${statuses[9]}, 11th=${statuses[10]}/${eleventhRateLimited}, diff=${rDiffReal.status}`);
 }
 
 async function runCloudflareProxyPrecedenceTest(base) {
   // 2.63-cloudflare TRUST_CLOUDFLARE_PROXY=true trusts cf-connecting-ip and ignores spoofed x-real-ip & x-vercel-forwarded-for
   const statuses = [];
+  let eleventhRateLimited = false;
   for (let i = 0; i < 11; i++) {
     const r = await req(base, 'GET', '/api/users', undefined, {
       'CF-Connecting-IP': '198.51.100.91',
@@ -2108,15 +2180,16 @@ async function runCloudflareProxyPrecedenceTest(base) {
       'X-Vercel-Forwarded-For': `203.0.113.${i + 21}`
     });
     statuses.push(r.status);
+    if (i === 10) eleventhRateLimited = r.status === 429 && r.json?.rateLimitExceeded === true;
   }
   const rDiffCf = await req(base, 'GET', '/api/users', undefined, {
     'CF-Connecting-IP': '198.51.100.92',
     'X-Real-IP': '203.0.113.11'
   });
   record('2.63-cloudflare', 2,
-    statuses.slice(0, 10).every(s => s === 200) && statuses[10] === 429 && rDiffCf.status === 200,
+    statuses.slice(0, 10).every(s => s === 200) && eleventhRateLimited && rDiffCf.status === 200,
     'أولوية ترويسات IP في وضع TRUST_CLOUDFLARE_PROXY=true (اعتماد cf-connecting-ip وتجاهل الترويسات المزوّرة)',
-    `10th=${statuses[9]}, 11th=${statuses[10]}, diff=${rDiffCf.status}`);
+    `10th=${statuses[9]}, 11th=${statuses[10]}/${eleventhRateLimited}, diff=${rDiffCf.status}`);
 }
 
 async function runTurnstileConfigTest(base) {
@@ -2139,12 +2212,16 @@ async function runTurnstileConfigTest(base) {
     elapsedMs: 800,
     telemetry: { elapsedMs: 800, keystrokes: 2 }
   }, { 'X-Forwarded-For': '198.51.100.96', 'User-Agent': 'TurnstileTestUA/1.0' });
+  const badTsMsg = String(badTs.json?.message || '');
+  const badTsRejectedByTurnstile =
+    (badTs.status === 403 && badTs.json?.isBot === true && badTsMsg.includes('خارجي')) ||
+    (badTs.status === 503 && badTsMsg.includes('خارجي'));
   record('6.3-turnstile', 6,
     ch.status === 200 && ch.json?.turnstileRequired === true && ch.json?.turnstileSiteKey === '1x00000000000000000000AA' &&
-    noTs.status === 403 && noTs.json?.isBot === true &&
-    (badTs.status === 403 || badTs.status === 503),
+    noTs.status === 403 && noTs.json?.isBot === true && String(noTs.json?.message || '').includes('Turnstile') &&
+    badTsRejectedByTurnstile,
     'إلزام رمز Cloudflare Turnstile عند تفعيل مفاتيح TURNSTILE_* ورفض غيابه أو عدم صلاحيته (لا fail-open)',
-    `req=${ch.json?.turnstileRequired}, siteKey=${Boolean(ch.json?.turnstileSiteKey)}, noToken=${noTs.status}, badToken=${badTs.status}`);
+    `req=${ch.json?.turnstileRequired}, siteKey=${Boolean(ch.json?.turnstileSiteKey)}, noToken=${noTs.status}/${String(noTs.json?.message || '').includes('Turnstile')}, badToken=${badTs.status}/${badTsRejectedByTurnstile}`);
 }
 
 async function main() {
@@ -2497,7 +2574,7 @@ async function main() {
       });
       record('1.46/5.25/5.26', 5,
         rsResetOtp.length === 6 && rsResetDone.status === 200 && rsLoginNew.status === 200,
-        'استمرارية بيانات OTP والأقفال عبر إعادة تشغيل الخادم فعلياً (استرداد من القرص المحلي)',
+        'استمرارية رمز إعادة تعيين كلمة المرور (OTP) المعلّق عبر إعادة تشغيل الخادم فعلياً (استرداد من القرص المحلي)',
         `otpLen=${rsResetOtp.length}, reset=${rsResetDone.status}, loginNew=${rsLoginNew.status}`);
 
       // 8.13 & 1.57-caps: Idle entry (>30m) cleaned & authThrottleStore + handshake/botChallenge/botToken stores pruned below 5000
@@ -2548,10 +2625,10 @@ async function main() {
       const hsUsedAfter = stateAfterBot.handshakes?.[rsHsToken]?.usedChecks;
       record('6.5/6.12', 6,
         rsHsUsedBefore === 1 && rsHsAfter.status === 200 && hsUsedAfter === 2 &&
-        rsChVerify1.status === 200 && rsChReplay.status === 403 &&
-        rsSeedBtUse1.status === 200 && rsSeedBtReplay.status === 403,
+        rsChVerify1.status === 200 && rsChReplay.status === 403 && rsChReplay.json?.isBot === true &&
+        rsSeedBtUse1.status === 200 && rsSeedBtReplay.status === 403 && rsSeedBtReplay.json?.isBot === true && rsSeedBtReplay.json?.invalidBotToken === true,
         'استمرارية تصريح Handshake وتحدي البوت ورمز botToken على القرص عبر إعادة التشغيل مع منع إعادة الاستخدام',
-        `hsUsed=${rsHsUsedBefore}->${hsUsedAfter}, ch=${rsChVerify1.status}/${rsChReplay.status}, bt=${rsSeedBtUse1.status}/${rsSeedBtReplay.status}`);
+        `hsUsed=${rsHsUsedBefore}->${hsUsedAfter}, ch=${rsChVerify1.status}/${rsChReplay.status}/${rsChReplay.json?.isBot}, bt=${rsSeedBtUse1.status}/${rsSeedBtReplay.status}/${rsSeedBtReplay.json?.invalidBotToken}`);
 
       // 7.18: Delete preflight flags & emailMissing rejection when account has no email
       const pre718 = await req(rs2.base, 'POST', '/api/auth/delete-account/preflight', { userId: noEmailId });
@@ -2653,9 +2730,9 @@ async function main() {
         telemetry: { elapsedMs: 900, keystrokes: 2 }
       }, { 'X-Forwarded-For': '198.51.100.252', 'User-Agent': 'ExpBotUA/1.0' });
       record('6.8-bot-expired', 6,
-        expChRes.status === 403 && expChRes.json?.isBot === true,
+        expChRes.status === 403 && expChRes.json?.isBot === true && String(expChRes.json?.message || '').includes('منتهي الصلاحية'),
         'رفض تحدي التحقق البشري داخل verify-bot-challenge بعد انتهاء صلاحيته فعلياً (now > expiresAt)',
-        `status=${expChRes.status}, isBot=${expChRes.json?.isBot}`);
+        `status=${expChRes.status}, isBot=${expChRes.json?.isBot}, msg="${expChRes.json?.message || ''}"`);
     } finally {
       await esBot.stop();
     }
