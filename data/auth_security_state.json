@@ -1,0 +1,16 @@
+{
+  "throttles": {},
+  "otpRates": {},
+  "pendingEmailChanges": {},
+  "pendingVerifyOtps": {},
+  "pendingResetOtps": {},
+  "pendingDeleteOtps": {},
+  "pendingRegistrations": {},
+  "retiredEmails": {},
+  "botQuarantine": {},
+  "botStrikes": {},
+  "botVerifyFails": {},
+  "handshakes": {},
+  "botChallenges": {},
+  "botTokens": {}
+}

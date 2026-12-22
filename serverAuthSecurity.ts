@@ -2921,7 +2921,12 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     if (user.password && !verifyLiteralPasswordTimingSafe(req.body?.currentPassword ?? req.body?.password, user.password)) {
       const fail = recordThrottleFailureKeys(throttleKeys);
       if (fail.locked) res.setHeader("Retry-After", String(fail.retryAfter));
-      return res.status(fail.locked ? 429 : 401).json({ success: false, invalidPassword: true, message: "كلمة المرور الحالية غير صحيحة." });
+      return res.status(fail.locked ? 429 : 401).json({
+        success: false,
+        invalidPassword: true,
+        ...(fail.locked ? { rateLimitExceeded: true, retryAfter: fail.retryAfter } : {}),
+        message: "كلمة المرور الحالية غير صحيحة."
+      });
     }
     clearThrottleKeys(throttleKeys);
 
@@ -2962,13 +2967,25 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       return res.status(429).json({ success: false, rateLimitExceeded: true, retryAfter: lock.retryAfter, message: "تم قفل المحاولات مؤقتاً." });
     }
     if (user.password && !verifyLiteralPasswordTimingSafe(req.body?.currentPassword ?? req.body?.password, user.password)) {
-      recordThrottleFailureKeys(throttleKeys);
-      return res.status(401).json({ success: false, invalidPassword: true, message: "كلمة المرور الحالية غير صحيحة." });
+      const fail = recordThrottleFailureKeys(throttleKeys);
+      if (fail.locked) res.setHeader("Retry-After", String(fail.retryAfter));
+      return res.status(fail.locked ? 429 : 401).json({
+        success: false,
+        invalidPassword: true,
+        ...(fail.locked ? { rateLimitExceeded: true, retryAfter: fail.retryAfter } : {}),
+        message: "كلمة المرور الحالية غير صحيحة."
+      });
     }
     const totpCheck = verifyTotpWithWindow(user.pendingTwoFactorSecret, String(req.body?.totpCode || ""), user.lastUsedTotpStep);
     if (!totpCheck.valid) {
-      recordThrottleFailureKeys(throttleKeys);
-      return res.status(401).json({ success: false, invalidOtp: true, message: totpCheck.replayed ? "تم استخدام هذا الرمز مسبقاً." : "رمز التحقق الثنائي غير صحيح." });
+      const fail = recordThrottleFailureKeys(throttleKeys);
+      if (fail.locked) res.setHeader("Retry-After", String(fail.retryAfter));
+      return res.status(fail.locked ? 429 : 401).json({
+        success: false,
+        invalidOtp: true,
+        ...(fail.locked ? { rateLimitExceeded: true, retryAfter: fail.retryAfter } : {}),
+        message: totpCheck.replayed ? "تم استخدام هذا الرمز مسبقاً." : "رمز التحقق الثنائي غير صحيح."
+      });
     }
     clearThrottleKeys(throttleKeys);
 
@@ -3008,16 +3025,29 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       return res.status(429).json({ success: false, rateLimitExceeded: true, retryAfter: lock.retryAfter, message: "تم قفل المحاولات مؤقتاً." });
     }
     if (user.password && !verifyLiteralPasswordTimingSafe(req.body?.currentPassword ?? req.body?.password, user.password)) {
-      recordThrottleFailureKeys(throttleKeys);
-      return res.status(401).json({ success: false, invalidPassword: true, message: "كلمة المرور الحالية غير صحيحة." });
+      const fail = recordThrottleFailureKeys(throttleKeys);
+      if (fail.locked) res.setHeader("Retry-After", String(fail.retryAfter));
+      return res.status(fail.locked ? 429 : 401).json({
+        success: false,
+        invalidPassword: true,
+        ...(fail.locked ? { rateLimitExceeded: true, retryAfter: fail.retryAfter } : {}),
+        message: "كلمة المرور الحالية غير صحيحة."
+      });
     }
     if (user.twoFactorEnabled && user.twoFactorSecret) {
       const code = String(req.body?.totpCode || req.body?.backupCode || "").trim();
       const totpRes = verifyTotpWithWindow(user.twoFactorSecret, code, user.lastUsedTotpStep);
       const bRes = !totpRes.valid ? tryConsumeBackupCode(user, code) : { valid: false, remainingHashes: [] };
       if (!totpRes.valid && !bRes.valid) {
-        recordThrottleFailureKeys(throttleKeys);
-        return res.status(401).json({ success: false, requires2FA: true, invalidOtp: true, message: "رمز التحقق الثنائي مطلوب وصحيح لتعطيل الحماية." });
+        const fail = recordThrottleFailureKeys(throttleKeys);
+        if (fail.locked) res.setHeader("Retry-After", String(fail.retryAfter));
+        return res.status(fail.locked ? 429 : 401).json({
+          success: false,
+          requires2FA: true,
+          invalidOtp: true,
+          ...(fail.locked ? { rateLimitExceeded: true, retryAfter: fail.retryAfter } : {}),
+          message: "رمز التحقق الثنائي مطلوب وصحيح لتعطيل الحماية."
+        });
       }
     }
     clearThrottleKeys(throttleKeys);
@@ -4044,7 +4074,13 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       if (!verifyLiteralPasswordTimingSafe(pwd, user.password)) {
         const fail = recordThrottleFailureKeys(pwdKeys);
         if (fail.locked) res.setHeader("Retry-After", String(fail.retryAfter));
-        return res.status(fail.locked ? 429 : 401).json({ success: false, invalidPassword: true, message: "كلمة المرور غير صحيحة." });
+        return res.status(fail.locked ? 429 : 401).json({
+          success: false,
+          invalidPassword: true,
+          rateLimitExceeded: fail.locked,
+          retryAfter: fail.retryAfter || 0,
+          message: "كلمة المرور غير صحيحة."
+        });
       }
       clearThrottleKeys(pwdKeys);
     }
