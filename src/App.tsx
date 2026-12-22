@@ -1109,6 +1109,8 @@ export default function App() {
       try {
         const u = JSON.parse(savedUserStr);
         if (u && u.id && u.id !== 'guest') {
+          if (sessionCheckInFlightRef.current) return;
+          sessionCheckInFlightRef.current = true;
           const epochAtStart = sessionEpochRef.current;
           // Enforce server-side session revocation (e.g. logout-all from another device) via /api/auth/me
           fetch('/api/auth/me', {
@@ -1171,6 +1173,9 @@ export default function App() {
               if (err?.name !== 'AbortError') {
                 // ignore transient network check failures
               }
+            })
+            .finally(() => {
+              sessionCheckInFlightRef.current = false;
             });
         }
       } catch {}
@@ -1260,6 +1265,7 @@ export default function App() {
   // Background sync cancellation & session isolation (3.7)
   const syncAbortControllerRef = useRef<AbortController | null>(null);
   const sessionEpochRef = useRef<number>(0);
+  const sessionCheckInFlightRef = useRef<boolean>(false);
 
   const getActiveSyncSignal = (): AbortSignal => {
     if (!syncAbortControllerRef.current || syncAbortControllerRef.current.signal.aborted) {

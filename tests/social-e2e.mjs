@@ -54,7 +54,7 @@ const ANSI = {
 
 function assert(cond, msg) {
   if (!cond) {
-    throw new Error(ANSI.red(`ASSERTION FAILED: ${msg}`));
+    throw new Error(ANSI.red(`❌ ASSERTION FAILED: ${msg}`));
   }
 }
 
@@ -230,7 +230,7 @@ async function verifyAcrossSixReloads(page, verifyFn, label = 'ReloadCheck') {
 
   const totalElapsed = Date.now() - startTime;
   assert(totalElapsed >= MIN_SPAN_MS - 100, `[${label}] 6-reload window finished too fast (${totalElapsed}ms)`);
-  console.log(ANSI.green(`[${label}] Verified 6 reloads across ${(totalElapsed / 1000).toFixed(1)}s with zero flicker!`));
+  console.log(ANSI.green(`✅ [${label}] Verified 6 reloads across ${(totalElapsed / 1000).toFixed(1)}s with zero flicker!`));
 }
 
 async function verifyInCleanContext(browser, user, verifyFn, errors, label = 'CleanContext') {
@@ -243,7 +243,7 @@ async function verifyInCleanContext(browser, user, verifyFn, errors, label = 'Cl
     assert(!hasPriorStorage, `[${label}] Expected empty localStorage in fresh BrowserContext`);
     await loginUser(page, user);
     await verifyFn(page);
-    console.log(ANSI.green(`[${label}] Verified 100% server persistence in fresh BrowserContext!`));
+    console.log(ANSI.green(`✅ [${label}] Verified 100% server persistence in fresh BrowserContext!`));
   } finally {
     await ctx.close();
   }
@@ -458,7 +458,7 @@ async function runEdgeCaseSuite(browser, trackers, errors, runId) {
     trackers.createdPostIds.delete(post1Id);
     trackers.createdPostIds.delete(post2Id);
 
-    console.log(ANSI.boldGreen('Suite A passed!'));
+    console.log(ANSI.boldGreen('✅ Suite A passed!'));
   } finally {
     await ctxA.close();
     await ctxB.close();
@@ -633,7 +633,7 @@ async function runScale10x10x10Suite(browser, trackers, errors, runId) {
       const uniqueCommentTexts = new Set((sp.comments || []).map(c => String(c?.text || '').trim()).filter(Boolean));
       assert(uniqueCommentTexts.size === 10, `Duplicate or blank comments detected on server for ${pid}: unique=${uniqueCommentTexts.size}/10`);
     }
-    console.log(ANSI.boldGreen('Suite B passed: 100 posts, 1000 likes, 1000 comments verified across all 6 reloads & clean context with 0 flicker!'));
+    console.log(ANSI.boldGreen('✅ Suite B passed: 100 posts, 1000 likes, 1000 comments verified across all 6 reloads & clean context with 0 flicker!'));
   } finally {
     await ctxV.close();
   }
@@ -871,7 +871,7 @@ async function runMessagesE2ESuite(browser, trackers, errors, runId) {
     const srvConvsBuyer = await (await fetch(`${BASE_URL}/api/conversations?username=${encodeURIComponent(buyerUser.username)}`)).json();
     assert(Array.isArray(srvConvsBuyer) && srvConvsBuyer.some(c => c.id === marketConvId) && !srvConvsBuyer.some(c => c.id === socialConvId), 'Buyer server conversations missing marketConvId or still contain deleted socialConvId!');
 
-    console.log(ANSI.boldGreen('Suite C passed: Social & Market messages verified across 6 reloads / 15s + clean BrowserContext + server deletion!'));
+    console.log(ANSI.boldGreen('✅ Suite C passed: Social & Market messages verified across 6 reloads / 15s + clean BrowserContext + server deletion!'));
   } finally {
     await ctxSeller.close();
     await ctxBuyer.close();
@@ -1071,7 +1071,7 @@ async function runMarketplaceAndCartE2ESuite(browser, trackers, errors, runId) {
     trackers.createdProductIds.delete(prod2Id);
     trackers.activeProducts.delete(prod2Id);
 
-    console.log(ANSI.boldGreen('Suite D passed: Marketplace, self-purchase guard, cart merge/math, 6 reloads / 15s, clean context & deletion verified!'));
+    console.log(ANSI.boldGreen('✅ Suite D passed: Marketplace, self-purchase guard, cart merge/math, 6 reloads / 15s, clean context & deletion verified!'));
   } finally {
     await ctxSeller.close();
     await ctxBuyer.close();
@@ -1367,7 +1367,7 @@ async function runCheckoutPurchasesReviewsSuite(browser, trackers, errors, runId
     const finalOrder = finalSrvOrders.find(o => o.id === orderId);
     assert(finalOrder && finalOrder.status === 'refunded' && finalOrder.hasRatedSeller === true, `Server order refund/rated mismatch: ${JSON.stringify(finalOrder)}`);
 
-    console.log(ANSI.boldGreen('Suite E passed: Checkout, 0002 decline, simulated 3DS step, PurchasesView, Review avg (clean context), delete & Refund verified across 6 reloads / 15s!'));
+    console.log(ANSI.boldGreen('✅ Suite E passed: Checkout, 0002 decline, simulated 3DS step, PurchasesView, Review avg (clean context), delete & Refund verified across 6 reloads / 15s!'));
   } finally {
     await ctxSeller.close();
     await ctxBuyer.close();
@@ -1534,7 +1534,7 @@ async function runGlobalInspectorSuite(browser, trackers, errors, runId) {
       assert((spr.reviews || []).length === pr.expectedReviewsCount, `[SuiteF-Server] Product ${pr.id} reviews mismatch`);
     }
 
-    console.log(ANSI.boldGreen(`Suite F passed: Inspector account verified ALL ${postsToVerify.length} posts & ALL ${productsToVerify.length} products in clean BrowserContext across 6 reloads / 15s with 0 flicker!`));
+    console.log(ANSI.boldGreen(`✅ Suite F passed: Inspector account verified ALL ${postsToVerify.length} posts & ALL ${productsToVerify.length} products in clean BrowserContext across 6 reloads / 15s with 0 flicker!`));
   } finally {
     await ctxInsp.close();
   }
@@ -1997,7 +1997,7 @@ async function runSecurityAndUniquenessSuite(browser, trackers, errors, runId) {
     await ctx2.close();
   }
 
-  console.log(ANSI.boldGreen('Suite G passed: Captcha, scan-content, safe/dangerous URLs, XSS, Lightbox, ReportModal, delete-product & duplicate Gmail/username guards verified!'));
+  console.log(ANSI.boldGreen('✅ Suite G passed: Captcha, scan-content, safe/dangerous URLs, XSS, Lightbox, ReportModal, delete-product & duplicate Gmail/username guards verified!'));
 }
 
 async function main() {
@@ -2054,7 +2054,7 @@ async function main() {
     if (only.includes('F')) await runGlobalInspectorSuite(browser, trackers, errors, runId);
     if (only.includes('G')) await runSecurityAndUniquenessSuite(browser, trackers, errors, runId);
     assert(errors.length === 0, `Browser/API errors captured:\n${errors.join('\n')}`);
-    console.log(ANSI.boldGreen('ALL_E2E_SUITES_PASSED'));
+    console.log(ANSI.boldGreen('✅ ALL_E2E_SUITES_PASSED'));
   } finally {
     await browser.close();
     await cleanupTestData(trackers);
@@ -2065,6 +2065,6 @@ async function main() {
 }
 
 main().catch(err => {
-  console.error(ANSI.boldRed('E2E_FAILED:'), err);
+  console.error(ANSI.boldRed('❌ E2E_FAILED:'), err);
   process.exit(1);
 });

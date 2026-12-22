@@ -33,9 +33,9 @@ const results = [];
 const record = (id, section, status, name, detail) => {
   results.push({ id, section, status, name, detail });
   if (status === 'PASS') {
-    console.log(ANSI.green(`  [PASS] ${id} ${name}`));
+    console.log(ANSI.green(`✅ [PASS] ${id} ${name}`));
   } else if (status === 'FAIL') {
-    console.error(ANSI.red(`  [FAIL] ${id} ${name}: ${detail}`));
+    console.error(ANSI.red(`❌ [FAIL] ${id} ${name}: ${detail}`));
   } else {
     console.log(`  [${status}] ${id} ${name}: ${detail}`);
   }
@@ -420,14 +420,13 @@ async function main() {
     let realBotStatus = 0;
     let realBotInvalidAnswer = false;
     let realChallengeSvgOk = false;
-    pageRb.on('response', async (r) => {
-      if (r.url().includes('/api/auth/bot-challenge') && r.status() === 200) {
-        const j = await r.json().catch(() => ({}));
-        realChallengeSvgOk = typeof j?.svg === 'string' && j.svg.includes('<path') && !/<text/i.test(j.svg);
-      }
-    });
     await gotoApp(pageRb);
-    await pageRb.getByRole('button', { name: /تسجيل الدخول/ }).first().click();
+    const [firstChallengeRes] = await Promise.all([
+      pageRb.waitForResponse(r => r.url().includes('/api/auth/bot-challenge') && r.request().method() === 'GET' && r.status() === 200, { timeout: 6000 }),
+      pageRb.getByRole('button', { name: /تسجيل الدخول/ }).first().click()
+    ]);
+    const firstChallengeJson = await firstChallengeRes.json().catch(() => ({}));
+    realChallengeSvgOk = typeof firstChallengeJson?.svg === 'string' && firstChallengeJson.svg.includes('<path') && !/<text/i.test(firstChallengeJson.svg);
     await pageRb.locator('[data-testid="bot-challenge-input"]').waitFor({ timeout: 5000 });
     await pageRb.waitForTimeout(800);
     await pageRb.locator('[data-testid="bot-challenge-input"]').fill('999');
@@ -1250,11 +1249,19 @@ async function main() {
             twoFaDisabledUi = Boolean(twoFaDisabledToast && disable2faRes?.status() === 200 && disable2faJson?.twoFactorEnabled === false);
           }
 
-          // 3.sessions-logout-all-ui: Confirm active sessions list renders, then verify logout-all revokes BOTH current session and active session in page2fa
+          // 3.sessions-logout-all-ui: Re-open security tab to fetch updated sessions list (now includes page2fa), then verify logout-all revokes BOTH
+          await s2fa.page.getByRole('button', { name: /المعلومات الشخصية/ }).click();
+          const [sessionsRefreshRes] = await Promise.all([
+            s2fa.page.waitForResponse(r => r.url().includes('/api/auth/sessions') && r.request().method() === 'GET' && r.status() === 200, { timeout: 6000 }).catch(() => null),
+            s2fa.page.getByRole('button', { name: /الأمان وكلمة المرور/ }).click()
+          ]);
+          if (sessionsRefreshRes) {
+            await s2fa.page.getByText(/الجلسات النشطة \([2-9]\d*\)/).first().waitFor({ timeout: 5000 }).catch(() => {});
+          }
           const sessionsHeadingText = await s2fa.page.getByText(/الجلسات النشطة \(\d+\)/).first().innerText().catch(() => '');
           sessionsCountShown = Number((sessionsHeadingText.match(/\((\d+)\)/) || [])[1] || 0);
           const currentBadgeVisible = await s2fa.page.getByText('الجلسة الحالية', { exact: true }).first().isVisible().catch(() => false);
-          const sessionsListShown = sessionsCountShown >= 2 && currentBadgeVisible;
+          const sessionsListShown = Boolean(sessionsRefreshRes) && sessionsCountShown >= 2 && currentBadgeVisible;
           const logoutAllResP = s2fa.page.waitForResponse(r => r.url().includes('/api/auth/logout-all') && r.request().method() === 'POST', { timeout: 6000 }).catch(() => null);
           await s2fa.page.getByRole('button', { name: 'تسجيل الخروج من جميع الأجهزة' }).click();
           const logoutAllRes = await logoutAllResP;
@@ -1836,13 +1843,13 @@ async function main() {
   };
 
   console.log(JSON.stringify({ summary, results }, null, 2));
-  const passText = ANSI.boldGreen(`${summary.pass} PASS`);
-  const failText = summary.fail > 0 ? ANSI.boldRed(`${summary.fail} FAIL`) : ANSI.green(`${summary.fail} FAIL`);
+  const passText = ANSI.boldGreen(`✅ ${summary.pass} PASS`);
+  const failText = summary.fail > 0 ? ANSI.boldRed(`❌ ${summary.fail} FAIL`) : ANSI.green(`✅ ${summary.fail} FAIL`);
   console.log(`SUMMARY (${summary.total}): ${passText} | ${failText}`);
   if (summary.fail > 0) process.exit(1);
 }
 
 main().catch(err => {
-  console.error(ANSI.boldRed('AUDIT_TEST_ERROR:'), err);
+  console.error(ANSI.boldRed('❌ AUDIT_TEST_ERROR:'), err);
   process.exit(1);
 });

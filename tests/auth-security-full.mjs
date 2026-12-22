@@ -39,9 +39,9 @@ const ANSI = {
 function record(id, section, ok, name, detail = '') {
   results.push({ id, section, status: ok ? 'PASS' : 'FAIL', name, detail: String(detail) });
   if (ok) {
-    console.log(ANSI.green(`  [PASS] ${id} ${name}`));
+    console.log(ANSI.green(`✅ [PASS] ${id} ${name}`));
   } else {
-    console.error(ANSI.red(`  [FAIL] ${id} ${name}: ${detail}`));
+    console.error(ANSI.red(`❌ [FAIL] ${id} ${name}: ${detail}`));
   }
 }
 
@@ -2854,8 +2854,8 @@ async function main() {
     fail: results.filter(r => r.status === 'FAIL').length
   };
   console.log(JSON.stringify({ summary, results }, null, 2));
-  const passText = ANSI.boldGreen(`${summary.pass} PASS`);
-  const failText = summary.fail > 0 ? ANSI.boldRed(`${summary.fail} FAIL`) : ANSI.green(`${summary.fail} FAIL`);
+  const passText = ANSI.boldGreen(`✅ ${summary.pass} PASS`);
+  const failText = summary.fail > 0 ? ANSI.boldRed(`❌ ${summary.fail} FAIL`) : ANSI.green(`✅ ${summary.fail} FAIL`);
   console.log(`SUMMARY (${summary.total}): ${passText} | ${failText}`);
   if (summary.fail > 0) {
     process.exit(1);
@@ -2863,6 +2863,6 @@ async function main() {
 }
 
 main().catch(err => {
-  console.error(ANSI.boldRed('AUTH_SECURITY_FULL_ERROR:'), err);
+  console.error(ANSI.boldRed('❌ AUTH_SECURITY_FULL_ERROR:'), err);
   process.exit(1);
 });
