@@ -53,3 +53,8 @@ jobs:
           PORT: "3100"
         run: npm run test:auth-audit
 
+      - name: Run Full Account Deletion & Anti-Relinking E2E suite (isolated temp data dir)
+        env:
+          DEL_E2E_PORT: "3250"
+          GLOBAL_RATE_LIMIT_MAX_REQUESTS: "5000"
+        run: npm run test:account-deletion
