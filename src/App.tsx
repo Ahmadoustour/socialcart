@@ -1430,9 +1430,17 @@ export default function App() {
                 ? Number((nextReviews.reduce((s, r) => s + Number(r.rating || 0), 0) / nextReviews.length).toFixed(1))
                 : 0;
               const reviewsChanged = nextReviews.length !== (p.reviews?.length || 0);
+              const nextLikes = Array.isArray(p.likedUserIds)
+                ? p.likedUserIds.filter(uid => uid !== delId)
+                : p.likedUserIds;
+              const likesChanged = Array.isArray(p.likedUserIds) && Array.isArray(nextLikes) && nextLikes.length !== p.likedUserIds.length;
               return {
                 ...p,
+                rating: reviewsChanged ? avgRating : p.rating,
                 reviews: nextReviews,
+                likedUserIds: nextLikes,
+                likesCount: likesChanged && Array.isArray(nextLikes) ? nextLikes.length : p.likesCount,
+                likedByMe: likesChanged ? false : p.likedByMe,
                 seller: p.seller && reviewsChanged
                   ? { ...p.seller, reviewsCount: nextReviews.length, rating: avgRating }
                   : p.seller

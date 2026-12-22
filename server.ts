@@ -426,7 +426,9 @@ app.use("/api", generalApiLimiter);
 
 // Persistent File-Based Storage with Vercel /tmp fallback
 const isVercel = Boolean(process.env.VERCEL);
-const DATA_DIR = isVercel ? path.join("/tmp", "socialcart_data") : path.join(process.cwd(), "data");
+const DATA_DIR = process.env.SOCIALCART_DATA_DIR
+  ? path.resolve(process.env.SOCIALCART_DATA_DIR)
+  : (isVercel ? path.join("/tmp", "socialcart_data") : path.join(process.cwd(), "data"));
 try {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -1849,14 +1851,24 @@ registerAuthSecurityRoutes(app, {
   isRequestHttps,
   isEmailProviderConfigured,
   sendSystemEmail,
-  onAccountDeleted: ({ id: deletedId, username: deletedUname, displayName: deletedDisplayName, email: deletedEmail, canonEmail }) => {
+  onAccountDeleted: ({ id: deletedId, username: deletedUname, displayName: deletedDisplayName, email: deletedEmail, canonEmail, retiredEmails = [] }) => {
     try {
-      // 1. Clear OTP cooldown map entries for deleted email
-      if (deletedEmail) lastOtpSentTimes.delete(deletedEmail);
-      if (canonEmail) lastOtpSentTimes.delete(canonEmail);
+      // 1. Clear ALL OTP cooldown map entries for deleted emails (raw, otp:, sec-otp:<email>:<action>)
+      const emailsToClear = Array.from(
+        new Set([deletedEmail, canonEmail, ...retiredEmails].filter(Boolean).map(e => e.toLowerCase().trim()))
+      );
+      for (const em of emailsToClear) {
+        lastOtpSentTimes.delete(em);
+        lastOtpSentTimes.delete(`otp:${em}`);
+      }
       for (const key of Array.from(lastOtpSentTimes.keys())) {
         const kl = key.toLowerCase();
-        if ((deletedEmail && kl === deletedEmail) || (canonEmail && kl === canonEmail)) {
+        const matches = emailsToClear.some(em =>
+          kl === em ||
+          kl === `otp:${em}` ||
+          kl.startsWith(`sec-otp:${em}:`)
+        );
+        if (matches) {
           lastOtpSentTimes.delete(key);
         }
       }
@@ -2085,6 +2097,7 @@ app.post(["/api/orders", "/orders"], (req, res) => {
           sellerId: existing.sellerId || newOrder.sellerId,
           buyerDeleted: Boolean(existing.buyerDeleted || newOrder.buyerDeleted),
           sellerDeleted: Boolean(existing.sellerDeleted || newOrder.sellerDeleted),
+          buyerEmail: existing.buyerDeleted ? "" : (newOrder.buyerEmail ?? existing.buyerEmail),
           buyerDisplayName: existing.buyerDeleted ? existing.buyerDisplayName : (newOrder.buyerDisplayName ?? existing.buyerDisplayName),
           sellerDisplayName: existing.sellerDeleted ? existing.sellerDisplayName : (newOrder.sellerDisplayName ?? existing.sellerDisplayName)
         };
@@ -2123,7 +2136,11 @@ app.post(["/api/cart", "/cart"], (req, res) => {
       return res.status(400).json({ error: "Invalid cart payload" });
     }
     const carts = readJsonFile<Record<string, any[]>>(CARTS_FILE, {});
-    const validItems = items.filter(c => c && c.product && c.product.id && Number(c.quantity) > 0);
+    const revokedSet = new Set<string>(readJsonFile<string[]>(REVOKED_USERS_FILE, []));
+    const validItems = items.filter(c =>
+      c && c.product && c.product.id && Number(c.quantity) > 0 &&
+      !(c.product.sellerId && revokedSet.has(String(c.product.sellerId)))
+    );
     carts[cleanUserId] = validItems;
     writeJsonFile(CARTS_FILE, carts);
     res.json({ success: true, items: validItems });

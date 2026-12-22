@@ -101,6 +101,7 @@ export interface Product {
   downloadSize?: string;
   fileType?: string;
   salesCount: number;
+  rating?: number;
   likesCount: number;
   likedByMe: boolean;
   likedUserIds?: string[];

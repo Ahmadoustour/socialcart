@@ -27,6 +27,7 @@ export interface AuthSecurityDeps {
     displayName: string;
     email: string;
     canonEmail: string;
+    retiredEmails?: string[];
   }) => void;
 }
 
@@ -4046,17 +4047,30 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       if (cartsChanged) writeJsonFile(CARTS_FILE, carts);
 
       // Clear ALL retired email pointers belonging to this deleted user.id (including previously changed emails)
+      const retiredEmailsForUser: string[] = [];
       if (canonEmail) retiredEmailsStore.delete(canonEmail);
       for (const [retiredEmailKey, ownerId] of Array.from(retiredEmailsStore.entries())) {
         if (ownerId === targetUserId) {
+          retiredEmailsForUser.push(retiredEmailKey.toLowerCase());
           retiredEmailsStore.delete(retiredEmailKey);
         }
       }
 
-      // Clear ALL pending registrations and step-up tokens tied to this user or email
-      if (canonEmail) pendingRegistrations.delete(canonEmail);
+      const allTargetEmails = Array.from(
+        new Set([canonEmail, cleanEmail, ...retiredEmailsForUser].filter(Boolean).map(e => e.toLowerCase()))
+      );
+
+      // Clear ALL pending registrations and step-up tokens tied to this user or emails
+      for (const em of allTargetEmails) {
+        pendingRegistrations.delete(em);
+      }
       for (const [regKey, regVal] of Array.from(pendingRegistrations.entries())) {
-        if (regVal && (regVal.userId === targetUserId || (canonEmail && regKey === canonEmail))) {
+        const rk = regKey.toLowerCase();
+        if (
+          (regVal && regVal.userId === targetUserId) ||
+          allTargetEmails.includes(rk) ||
+          (regVal && regVal.canonicalEmail && allTargetEmails.includes(String(regVal.canonicalEmail).toLowerCase()))
+        ) {
           pendingRegistrations.delete(regKey);
         }
       }
@@ -4066,29 +4080,34 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
         }
       }
 
-      // Clear ALL otpRateStore entries for this user.id / canonEmail / username (not just del:*)
+      // Clear ALL otpRateStore entries for this user.id / canonEmail / cleanEmail / retiredEmails
       for (const rateKey of Array.from(otpRateStore.keys())) {
-        const parts = rateKey.split(":");
-        const tail = parts.slice(1).join(":").toLowerCase();
-        if (
-          rateKey === targetUserId ||
-          rateKey.endsWith(`:${targetUserId}`) ||
-          (canonEmail && (tail === canonEmail || rateKey.endsWith(`:${canonEmail}`))) ||
-          (cleanEmail && (tail === cleanEmail || rateKey.endsWith(`:${cleanEmail}`)))
-        ) {
+        const rl = rateKey.toLowerCase();
+        const parts = rl.split(":");
+        const tail = parts.slice(1).join(":");
+        const matchesUser = rl === targetUserId.toLowerCase() || rl.endsWith(`:${targetUserId.toLowerCase()}`);
+        const matchesEmail = allTargetEmails.some(em => tail === em || rl.endsWith(`:${em}`));
+        if (matchesUser || matchesEmail) {
           otpRateStore.delete(rateKey);
         }
       }
 
-      // Clear ALL authThrottleStore entries for this user.id / canonEmail / username
+      // Clear ALL authThrottleStore entries for this user.id / emails / retiredEmails / username (suffix AND infix IP-pair keys)
+      const uidLower = targetUserId.toLowerCase();
       for (const tKey of Array.from(authThrottleStore.keys())) {
         const tl = tKey.toLowerCase();
-        if (
-          tKey.endsWith(`:${targetUserId}`) ||
-          (canonEmail && tl.endsWith(`:${canonEmail}`)) ||
-          (cleanEmail && tl.endsWith(`:${cleanEmail}`)) ||
-          (uname && (tl === `login_user:${uname}` || tl === `user:${uname}` || tl.endsWith(`_user:${uname}`)))
-        ) {
+        const matchesUser = tl.endsWith(`:${uidLower}`) || tl.includes(`:${uidLower}:`);
+        const matchesEmail = allTargetEmails.some(em => tl.endsWith(`:${em}`) || tl.includes(`:${em}:`));
+        const matchesUsername = Boolean(
+          uname && (
+            tl === `login_acct:${uname}` ||
+            tl.startsWith(`login_pair:${uname}:`) ||
+            tl === `login_user:${uname}` ||
+            tl === `user:${uname}` ||
+            tl.endsWith(`_user:${uname}`)
+          )
+        );
+        if (matchesUser || matchesEmail || matchesUsername) {
           authThrottleStore.delete(tKey);
         }
       }
@@ -4102,7 +4121,8 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
           username: uname,
           displayName: targetDisplayName,
           email: cleanEmail,
-          canonEmail
+          canonEmail,
+          retiredEmails: retiredEmailsForUser
         });
       }
 
