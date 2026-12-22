@@ -21,9 +21,24 @@ const SESSIONS_FILE = path.join(DATA_DIR, 'sessions.json');
 const REVOKED_TOKENS_FILE = path.join(DATA_DIR, 'revoked_tokens.json');
 const AUTH_SECURITY_STATE_FILE = path.join(DATA_DIR, 'auth_security_state.json');
 
+const USE_COLOR = !process.env.NO_COLOR;
+const ANSI = {
+  green: (s) => (USE_COLOR ? `\x1b[32m${s}\x1b[0m` : String(s)),
+  red: (s) => (USE_COLOR ? `\x1b[31m${s}\x1b[0m` : String(s)),
+  boldGreen: (s) => (USE_COLOR ? `\x1b[1;32m${s}\x1b[0m` : String(s)),
+  boldRed: (s) => (USE_COLOR ? `\x1b[1;31m${s}\x1b[0m` : String(s))
+};
+
 const results = [];
 const record = (id, section, status, name, detail) => {
   results.push({ id, section, status, name, detail });
+  if (status === 'PASS') {
+    console.log(ANSI.green(`  [PASS] ${id} ${name}`));
+  } else if (status === 'FAIL') {
+    console.error(ANSI.red(`  [FAIL] ${id} ${name}: ${detail}`));
+  } else {
+    console.log(`  [${status}] ${id} ${name}: ${detail}`);
+  }
 };
 
 const FALLBACK_CHROMIUM_PATHS = [
@@ -1821,10 +1836,13 @@ async function main() {
   };
 
   console.log(JSON.stringify({ summary, results }, null, 2));
+  const passText = ANSI.boldGreen(`${summary.pass} PASS`);
+  const failText = summary.fail > 0 ? ANSI.boldRed(`${summary.fail} FAIL`) : ANSI.green(`${summary.fail} FAIL`);
+  console.log(`SUMMARY (${summary.total}): ${passText} | ${failText}`);
   if (summary.fail > 0) process.exit(1);
 }
 
 main().catch(err => {
-  console.error('AUDIT_TEST_ERROR:', err);
+  console.error(ANSI.boldRed('AUDIT_TEST_ERROR:'), err);
   process.exit(1);
 });

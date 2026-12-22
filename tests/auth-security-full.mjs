@@ -28,10 +28,20 @@ const PROD_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
 const runId = Date.now().toString().slice(-6);
 const results = [];
 
+const USE_COLOR = !process.env.NO_COLOR;
+const ANSI = {
+  green: (s) => (USE_COLOR ? `\x1b[32m${s}\x1b[0m` : String(s)),
+  red: (s) => (USE_COLOR ? `\x1b[31m${s}\x1b[0m` : String(s)),
+  boldGreen: (s) => (USE_COLOR ? `\x1b[1;32m${s}\x1b[0m` : String(s)),
+  boldRed: (s) => (USE_COLOR ? `\x1b[1;31m${s}\x1b[0m` : String(s))
+};
+
 function record(id, section, ok, name, detail = '') {
   results.push({ id, section, status: ok ? 'PASS' : 'FAIL', name, detail: String(detail) });
-  if (!ok) {
-    console.error(`  [FAIL] ${id} ${name}: ${detail}`);
+  if (ok) {
+    console.log(ANSI.green(`  [PASS] ${id} ${name}`));
+  } else {
+    console.error(ANSI.red(`  [FAIL] ${id} ${name}: ${detail}`));
   }
 }
 
@@ -2844,12 +2854,15 @@ async function main() {
     fail: results.filter(r => r.status === 'FAIL').length
   };
   console.log(JSON.stringify({ summary, results }, null, 2));
+  const passText = ANSI.boldGreen(`${summary.pass} PASS`);
+  const failText = summary.fail > 0 ? ANSI.boldRed(`${summary.fail} FAIL`) : ANSI.green(`${summary.fail} FAIL`);
+  console.log(`SUMMARY (${summary.total}): ${passText} | ${failText}`);
   if (summary.fail > 0) {
     process.exit(1);
   }
 }
 
 main().catch(err => {
-  console.error('AUTH_SECURITY_FULL_ERROR:', err);
+  console.error(ANSI.boldRed('AUTH_SECURITY_FULL_ERROR:'), err);
   process.exit(1);
 });
