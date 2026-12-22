@@ -125,18 +125,14 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     title: string;
   } | null>(null);
 
-  const currentUsernameLower = (currentUser.username || '').toLowerCase();
   const myPosts = (posts || []).filter(
     p =>
       p.userId === currentUser.id ||
-      p.author?.id === currentUser.id ||
-      (currentUsernameLower && (p.author?.username || '').toLowerCase() === currentUsernameLower)
+      p.author?.id === currentUser.id
   );
 
   const myProducts = (products || []).filter(
-    p =>
-      p.sellerId === currentUser.id ||
-      (currentUsernameLower && (p.seller?.username || '').toLowerCase() === currentUsernameLower)
+    p => p.sellerId === currentUser.id
   );
 
   const getPostLikesCount = (p: Post) =>

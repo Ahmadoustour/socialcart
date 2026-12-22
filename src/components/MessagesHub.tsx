@@ -22,7 +22,7 @@ import { Conversation, User, MediaItem } from '../types';
 import { scanUrlOrFile } from '../utils/security';
 import { formatMessageTime, formatConversationTime } from '../utils/dateUtils';
 import { MediaLightboxModal } from './MediaLightboxModal';
-import { getConversationPartner, getConversationUnreadCount, normalizeUsername } from '../utils/conversationUtils';
+import { getConversationPartner, getConversationUnreadCount, isConversationDeleted, normalizeUsername } from '../utils/conversationUtils';
 
 export { getConversationPartner };
 
@@ -75,8 +75,8 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
   });
 
   const unreadSectionCount = useMemo(() => {
-    return modeConversations.reduce((sum, c) => sum + getConversationUnreadCount(c, currentUser.username, activeConvId), 0);
-  }, [modeConversations, currentUser.username, activeConvId]);
+    return modeConversations.reduce((sum, c) => sum + getConversationUnreadCount(c, currentUser.username, activeConvId, currentUser.id), 0);
+  }, [modeConversations, currentUser.username, currentUser.id, activeConvId]);
 
   const [showMobileChat, setShowMobileChat] = useState<boolean>(() => {
     return Boolean(initialActiveConvId && modeConversations.some(c => c.id === initialActiveConvId));
@@ -212,10 +212,10 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
       const senderU = (lastMsg?.senderUsername || '').replace(/^@/, '').toLowerCase().trim();
       const senderId = (lastMsg?.senderId || '').trim();
 
+      const hasDeleted = isConversationDeleted(activeConversation);
       const isMyMsg = Boolean(
         (cleanCurId && senderId && cleanCurId === senderId) ||
-        (cleanCurUser && senderU && cleanCurUser === senderU) ||
-        (lastMsg?.isMe)
+        (!hasDeleted && !senderId && cleanCurUser && senderU && cleanCurUser === senderU)
       );
 
       if (isMyMsg) {
@@ -278,6 +278,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
   const handleSend = () => {
     if (!messageInput.trim() && attachedMedia.length === 0) return;
     if (!activeConversation) return;
+    if (isConversationDeleted(activeConversation)) return;
 
     onSendMessage(activeConversation.id, messageInput.trim(), attachedMedia.length > 0 ? attachedMedia : undefined);
     setMessageInput('');
@@ -352,8 +353,8 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
   };
 
   const unreadSectionSendersCount = useMemo(() => {
-    return modeConversations.filter(c => getConversationUnreadCount(c, currentUser?.username, activeConvId) > 0).length;
-  }, [modeConversations, currentUser?.username, activeConvId]);
+    return modeConversations.filter(c => getConversationUnreadCount(c, currentUser?.username, activeConvId, currentUser?.id) > 0).length;
+  }, [modeConversations, currentUser?.username, currentUser?.id, activeConvId]);
 
   return (
     <div data-testid={`messages-hub-${mode}`} className="max-w-6xl mx-auto pb-16 animate-fadeIn">
@@ -515,9 +516,10 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                 const partner = getConversationPartner(conv, currentUser);
                 const isActive = conv.id === activeConvId;
 
-                // Calculate unread count specifically for current user
-                const userUnread = getConversationUnreadCount(conv, currentUser?.username, activeConvId);
+                // Calculate unread count specifically for current user (immutable userId first)
+                const userUnread = getConversationUnreadCount(conv, currentUser?.username, activeConvId, currentUser?.id);
                 const hasUnread = userUnread > 0;
+                const convHasDeleted = isConversationDeleted(conv);
 
                 // Sort messages to reliably identify the latest message
                 const sortedMsgs = Array.isArray(conv.messages) && conv.messages.length > 0
@@ -526,10 +528,11 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                 const latestMsg = sortedMsgs.length > 0 ? sortedMsgs[sortedMsgs.length - 1] : null;
 
                 const myU = normalizeUsername(currentUser?.username);
-                const isLastMsgFromMe = latestMsg 
-                  ? (latestMsg.senderId === currentUser?.id || 
-                     (latestMsg.senderUsername && myU && normalizeUsername(latestMsg.senderUsername) === myU) ||
-                     Boolean(latestMsg.isMe))
+                const isLastMsgFromMe = latestMsg
+                  ? Boolean(
+                      (currentUser?.id && latestMsg.senderId && latestMsg.senderId === currentUser.id) ||
+                      (!convHasDeleted && !latestMsg.senderId && latestMsg.senderUsername && myU && normalizeUsername(latestMsg.senderUsername) === myU)
+                    )
                   : false;
 
                 const displayLastMessage = latestMsg
@@ -694,6 +697,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
           {activeConversation ? (
             (() => {
               const activePartner = getConversationPartner(activeConversation, currentUser);
+              const isPartnerDeleted = Boolean(activePartner.isDeleted || isConversationDeleted(activeConversation));
               return (
             <>
               {/* Chat Thread Header */}
@@ -719,14 +723,25 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5 truncate">
                       <span className="font-bold text-xs sm:text-sm text-slate-900 dark:text-white truncate">
-                        {activePartner.displayName}
+                        {isPartnerDeleted
+                          ? String(activePartner.displayName || '').replace(/\s*\(الحساب محذوف\)\s*/g, '').trim() || activePartner.username
+                          : activePartner.displayName}
                       </span>
-                      {activePartner.isVerified && (
+                      {activePartner.isVerified && !isPartnerDeleted && (
                         <BadgeCheck className="w-4 h-4 text-emerald-500 shrink-0" />
                       )}
-                      <span className="text-[11px] text-slate-400 font-normal hidden sm:inline">
-                        (@{activePartner.username})
-                      </span>
+                      {isPartnerDeleted ? (
+                        <span
+                          data-testid="chat-partner-deleted-badge"
+                          className="text-[10px] font-bold bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 px-2 py-0.5 rounded-md shrink-0"
+                        >
+                          الحساب محذوف
+                        </span>
+                      ) : (
+                        <span className="text-[11px] text-slate-400 font-normal hidden sm:inline">
+                          (@{activePartner.username})
+                        </span>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-2 text-[10px] sm:text-[11px]">
@@ -769,7 +784,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                     onClick={() => {
                       setChatToDelete({
                         id: activeConversation.id,
-                        name: activeConversation.participantDisplayName
+                        name: activePartner.displayName
                       });
                     }}
                     className="p-2 rounded-xl text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition"
@@ -841,21 +856,20 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                     const senderU = (msg.senderUsername || '').replace(/^@/, '').toLowerCase().trim();
                     const senderId = (msg.senderId || '').trim();
 
-                    // SENDER DETERMINATION: strictly verify if this message belongs to currently logged in user
+                    // SENDER DETERMINATION: strictly verify ownership by immutable userId (never reusable username in deleted chats)
                     const isMsgMe = Boolean(
                       (cleanCurId && senderId && cleanCurId === senderId) ||
-                      (cleanCurUser && senderU && cleanCurUser === senderU) ||
-                      (Boolean(msg.isMe) && (!senderU || senderU === cleanCurUser))
+                      (!isPartnerDeleted && !senderId && cleanCurUser && senderU && cleanCurUser === senderU)
                     );
 
                     // AVATAR: If I sent it, ALWAYS show my avatar. If the other person sent it, show their avatar!
-                    const bubbleAvatar = isMsgMe 
+                    const bubbleAvatar = isMsgMe
                       ? (currentUser?.avatar || msg.senderAvatar || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80')
                       : (msg.senderAvatar || activePartner.avatar || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80');
 
-                    const bubbleUsername = isMsgMe 
+                    const bubbleUsername = isMsgMe
                       ? (currentUser?.displayName || currentUser?.username || 'أنا')
-                      : (msg.senderUsername || activePartner.displayName || activePartner.username);
+                      : (isPartnerDeleted ? activePartner.displayName : (msg.senderUsername || activePartner.displayName || activePartner.username));
 
                     return (
                       <div
@@ -988,56 +1002,65 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                 </div>
               )}
 
-              {/* Message Input Box */}
-              <div className="p-3 border-t border-slate-200 dark:border-slate-800 flex items-center gap-2 bg-white dark:bg-slate-900">
-                {/* Hidden File Input for Direct Device File Selection */}
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept="image/*,video/*"
-                  onChange={handleFileUpload}
-                  className="hidden"
-                />
-
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className={`p-2 rounded-xl text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 transition ${
-                    isMarket ? 'hover:text-emerald-600' : 'hover:text-indigo-600'
-                  }`}
-                  title="اختيار صورة أو فيديو مباشرة من جهازك"
+              {/* Message Input Box (Locked when other party's account is deleted) */}
+              {isPartnerDeleted ? (
+                <div
+                  data-testid="chat-deleted-locked-banner"
+                  className="p-3.5 border-t border-rose-200 dark:border-rose-900/60 bg-rose-50/70 dark:bg-rose-950/30 text-center text-xs font-bold text-rose-700 dark:text-rose-300"
                 >
-                  <ImageIcon className="w-4 h-4" />
-                </button>
+                  تم حذف حساب هذا المستخدم («الحساب محذوف»). يمكنك قراءة الرسائل السابقة فقط ولا يمكن إرسال رسائل جديدة في هذه المحادثة.
+                </div>
+              ) : (
+                <div className="p-3 border-t border-slate-200 dark:border-slate-800 flex items-center gap-2 bg-white dark:bg-slate-900">
+                  {/* Hidden File Input for Direct Device File Selection */}
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/*,video/*"
+                    onChange={handleFileUpload}
+                    className="hidden"
+                  />
 
-                <input
-                  type="text"
-                  data-testid="chat-message-input"
-                  value={messageInput}
-                  onChange={(e) => setMessageInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') handleSend();
-                  }}
-                  placeholder={`اكتب رسالتك إلى ${activeConversation.participantDisplayName}...`}
-                  className={`flex-1 px-4 py-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs outline-none dark:text-white transition ${
-                    isMarket ? 'focus:ring-2 focus:ring-emerald-500' : 'focus:ring-2 focus:ring-indigo-500'
-                  }`}
-                />
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className={`p-2 rounded-xl text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 transition ${
+                      isMarket ? 'hover:text-emerald-600' : 'hover:text-indigo-600'
+                    }`}
+                    title="اختيار صورة أو فيديو مباشرة من جهازك"
+                  >
+                    <ImageIcon className="w-4 h-4" />
+                  </button>
 
-                <button
-                  data-testid="chat-send-btn"
-                  onClick={handleSend}
-                  disabled={!messageInput.trim() && attachedMedia.length === 0}
-                  className={`text-white font-bold p-2.5 rounded-xl transition shadow-xs disabled:opacity-50 ${
-                    isMarket 
-                      ? 'bg-emerald-600 hover:bg-emerald-700' 
-                      : 'bg-indigo-600 hover:bg-indigo-700'
-                  }`}
-                  title="إرسال"
-                >
-                  <Send className="w-4 h-4" />
-                </button>
-              </div>
+                  <input
+                    type="text"
+                    data-testid="chat-message-input"
+                    value={messageInput}
+                    onChange={(e) => setMessageInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') handleSend();
+                    }}
+                    placeholder={`اكتب رسالتك إلى ${activePartner.displayName}...`}
+                    className={`flex-1 px-4 py-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs outline-none dark:text-white transition ${
+                      isMarket ? 'focus:ring-2 focus:ring-emerald-500' : 'focus:ring-2 focus:ring-indigo-500'
+                    }`}
+                  />
+
+                  <button
+                    data-testid="chat-send-btn"
+                    onClick={handleSend}
+                    disabled={!messageInput.trim() && attachedMedia.length === 0}
+                    className={`text-white font-bold p-2.5 rounded-xl transition shadow-xs disabled:opacity-50 ${
+                      isMarket
+                        ? 'bg-emerald-600 hover:bg-emerald-700'
+                        : 'bg-indigo-600 hover:bg-indigo-700'
+                    }`}
+                    title="إرسال"
+                  >
+                    <Send className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
             </>
               );
             })()

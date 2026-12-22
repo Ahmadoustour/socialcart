@@ -1,5 +1,16 @@
 import { Conversation, User } from '../types';
 
+export const DELETED_ACCOUNT_LABEL = 'الحساب محذوف';
+
+export function isConversationDeleted(conv?: Conversation | null): boolean {
+  if (!conv) return false;
+  return Boolean(
+    conv.creatorDeleted ||
+    conv.participantDeleted ||
+    (Array.isArray(conv.deletedParticipantIds) && conv.deletedParticipantIds.length > 0)
+  );
+}
+
 /**
  * Standardize any username: removes leading @ and spaces, converts to lowercase.
  */
@@ -10,118 +21,156 @@ export function normalizeUsername(u?: string | null): string {
 
 /**
  * Accurately determines the OTHER participant (partner) in a conversation relative to the active user.
+ * Prefers immutable userId matching and marks deleted partners clearly with «الحساب محذوف».
  */
 export function getConversationPartner(conv: Conversation, currentUser?: User) {
   const cleanCurrent = normalizeUsername(currentUser?.username);
   const cleanCurrentId = (currentUser?.id || '').trim();
+  const hasDeleted = isConversationDeleted(conv);
 
   const creatorU = normalizeUsername(conv.creatorUsername);
   const participantU = normalizeUsername(conv.participantUsername);
 
   const isCreatorMe = Boolean(
-    (cleanCurrentId && conv.creatorId && conv.creatorId === cleanCurrentId) ||
-    (cleanCurrent && creatorU && creatorU === cleanCurrent)
+    (cleanCurrentId && conv.creatorId && conv.creatorId === cleanCurrentId && !conv.creatorDeleted) ||
+    (!hasDeleted && !conv.creatorId && cleanCurrent && creatorU && creatorU === cleanCurrent)
   );
 
   const isParticipantMe = Boolean(
-    (cleanCurrentId && conv.participantId && conv.participantId === cleanCurrentId) ||
-    (cleanCurrent && participantU && participantU === cleanCurrent)
+    (cleanCurrentId && conv.participantId && conv.participantId === cleanCurrentId && !conv.participantDeleted) ||
+    (!hasDeleted && !conv.participantId && cleanCurrent && participantU && participantU === cleanCurrent)
   );
 
+  const formatName = (name?: string, fallback?: string, isDeleted?: boolean) => {
+    const base = (name || fallback || 'مستخدم').trim();
+    if (!isDeleted) return base;
+    return base.includes(DELETED_ACCOUNT_LABEL) ? base : `${base} (${DELETED_ACCOUNT_LABEL})`;
+  };
+
   if (isCreatorMe && !isParticipantMe) {
+    const isPartnerDeleted = Boolean(
+      conv.participantDeleted ||
+      (conv.participantId && conv.deletedParticipantIds?.includes(conv.participantId))
+    );
     return {
       username: conv.participantUsername,
-      displayName: conv.participantDisplayName || conv.participantUsername,
+      displayName: formatName(conv.participantDisplayName, conv.participantUsername, isPartnerDeleted),
       avatar: conv.participantAvatar || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80',
       id: conv.participantId,
-      isVerified: conv.isVerified
+      isVerified: isPartnerDeleted ? false : conv.isVerified,
+      isDeleted: isPartnerDeleted
     };
   }
 
   if (isParticipantMe && !isCreatorMe) {
+    const isPartnerDeleted = Boolean(
+      conv.creatorDeleted ||
+      (conv.creatorId && conv.deletedParticipantIds?.includes(conv.creatorId))
+    );
     return {
       username: conv.creatorUsername || conv.participantUsername,
-      displayName: conv.creatorDisplayName || conv.participantDisplayName,
+      displayName: formatName(conv.creatorDisplayName, conv.creatorUsername || conv.participantDisplayName, isPartnerDeleted),
       avatar: conv.creatorAvatar || conv.participantAvatar || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80',
       id: conv.creatorId || conv.participantId,
-      isVerified: conv.isVerified
+      isVerified: isPartnerDeleted ? false : conv.isVerified,
+      isDeleted: isPartnerDeleted
     };
   }
 
-  // Fallback if neither or both match: find the participant that is not me
-  if (cleanCurrent) {
-    if (creatorU && creatorU !== cleanCurrent) {
-      return {
-        username: conv.creatorUsername!,
-        displayName: conv.creatorDisplayName || conv.creatorUsername!,
-        avatar: conv.creatorAvatar || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80',
-        id: conv.creatorId,
-        isVerified: conv.isVerified
-      };
-    }
+  if (conv.creatorDeleted && !conv.participantDeleted) {
+    return {
+      username: conv.creatorUsername || conv.participantUsername,
+      displayName: formatName(conv.creatorDisplayName, conv.creatorUsername, true),
+      avatar: conv.creatorAvatar || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80',
+      id: conv.creatorId,
+      isVerified: false,
+      isDeleted: true
+    };
   }
 
+  if (conv.participantDeleted && !conv.creatorDeleted) {
+    return {
+      username: conv.participantUsername,
+      displayName: formatName(conv.participantDisplayName, conv.participantUsername, true),
+      avatar: conv.participantAvatar || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80',
+      id: conv.participantId,
+      isVerified: false,
+      isDeleted: true
+    };
+  }
+
+  if (cleanCurrent && !hasDeleted && creatorU && creatorU !== cleanCurrent) {
+    return {
+      username: conv.creatorUsername!,
+      displayName: conv.creatorDisplayName || conv.creatorUsername!,
+      avatar: conv.creatorAvatar || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80',
+      id: conv.creatorId,
+      isVerified: conv.isVerified,
+      isDeleted: false
+    };
+  }
+
+  const fallbackDeleted = Boolean(conv.participantDeleted);
   return {
     username: conv.participantUsername,
-    displayName: conv.participantDisplayName || conv.participantUsername,
+    displayName: formatName(conv.participantDisplayName, conv.participantUsername, fallbackDeleted),
     avatar: conv.participantAvatar || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80',
     id: conv.participantId,
-    isVerified: conv.isVerified
+    isVerified: fallbackDeleted ? false : conv.isVerified,
+    isDeleted: fallbackDeleted
   };
 }
 
 /**
  * Accurately calculate how many UNREAD messages the current user has in this conversation.
- * 
- * Rules:
- * 1. If conversation is currently active/open by the user, unread count is ALWAYS 0.
- * 2. Sent messages by the current user are NEVER unread for the current user.
- * 3. Only incoming messages from the OTHER party that have NOT been read by this user count.
- * 4. If conversation has been marked read by this user (unreadCountBy[myU] === 0), it returns 0.
+ * Uses immutable userId keys (`unreadCountById`, `lastReadAtById`, `readByIds`, `senderId`) first.
  */
 export function getConversationUnreadCount(
   conv: Conversation,
   currentUsername?: string | null,
-  activeConversationId?: string | null
+  activeConversationId?: string | null,
+  currentUserId?: string | null
 ): number {
   if (!conv) return 0;
   const myU = normalizeUsername(currentUsername);
-  if (!myU || myU === 'guest') return 0;
+  const myId = (currentUserId || '').trim();
+  if ((!myId || myId === 'guest') && (!myU || myU === 'guest')) return 0;
 
-  // 1. If the conversation is currently open and active, count is instantly 0!
   if (activeConversationId && conv.id === activeConversationId) {
     return 0;
   }
 
-  // 2. If unreadCountBy explicitly marks 0 for this user, it's read!
-  if (conv.unreadCountBy && typeof conv.unreadCountBy[myU] === 'number') {
+  const hasDeleted = isConversationDeleted(conv);
+
+  if (myId && conv.unreadCountById && typeof conv.unreadCountById[myId] === 'number') {
+    return Math.max(0, conv.unreadCountById[myId]);
+  }
+
+  if (!hasDeleted && myU && conv.unreadCountBy && typeof conv.unreadCountBy[myU] === 'number') {
     if (conv.unreadCountBy[myU] === 0) {
       return 0;
     }
   }
 
-  // 3. Count incoming messages sent by the other party that haven't been read by this user
   if (Array.isArray(conv.messages) && conv.messages.length > 0) {
     let unreadCount = 0;
-    const lastReadIso = conv.lastReadAtBy?.[myU];
+    const lastReadIso = (myId && conv.lastReadAtById?.[myId]) || (!hasDeleted && myU ? conv.lastReadAtBy?.[myU] : undefined);
     const lastReadTime = lastReadIso ? new Date(lastReadIso).getTime() : 0;
 
     for (const msg of conv.messages) {
       if (!msg) continue;
-      const senderU = normalizeUsername(msg.senderUsername);
-      const isFromMe = (senderU && senderU === myU) || Boolean(msg.isMe && (!senderU || senderU === myU));
-      
-      // Messages sent by me are NEVER unread for me!
-      if (isFromMe) {
+      const isFromMe = myId && msg.senderId
+        ? msg.senderId === myId
+        : (!hasDeleted && myU && normalizeUsername(msg.senderUsername) === myU);
+      if (isFromMe) continue;
+
+      if (myId && Array.isArray(msg.readByIds) && msg.readByIds.includes(myId)) {
+        continue;
+      }
+      if (!hasDeleted && myU && Array.isArray(msg.readBy) && msg.readBy.map(normalizeUsername).includes(myU)) {
         continue;
       }
 
-      // If this message was already marked as read by this user
-      if (Array.isArray(msg.readBy) && msg.readBy.map(normalizeUsername).includes(myU)) {
-        continue;
-      }
-
-      // If message was sent before or at lastReadTime
       if (lastReadTime > 0 && msg.createdAt) {
         const msgTime = new Date(msg.createdAt).getTime();
         if (msgTime <= lastReadTime) {
@@ -132,16 +181,17 @@ export function getConversationUnreadCount(
       unreadCount++;
     }
 
-    if (conv.unreadCountBy && typeof conv.unreadCountBy[myU] === 'number') {
+    if (!hasDeleted && myU && conv.unreadCountBy && typeof conv.unreadCountBy[myU] === 'number') {
       return conv.unreadCountBy[myU];
     }
     return unreadCount;
   }
 
-  // 4. If no messages array is populated, fall back to unreadCountBy[myU]
-  if (conv.unreadCountBy && typeof conv.unreadCountBy[myU] === 'number') {
-    return conv.unreadCountBy[myU];
+  if (myId && conv.unreadCountById && typeof conv.unreadCountById[myId] === 'number') {
+    return Math.max(0, conv.unreadCountById[myId]);
   }
-
+  if (!hasDeleted && myU && conv.unreadCountBy && typeof conv.unreadCountBy[myU] === 'number') {
+    return Math.max(0, conv.unreadCountBy[myU]);
+  }
   return 0;
 }

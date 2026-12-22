@@ -1,1 +1,33 @@
-[]
+[
+  {
+    "id": "ord_ab_942643",
+    "buyerId": "usr_1ea2eaf6-7a02-4c49-90b3-ab6f65e6946e",
+    "buyerDisplayName": "CasUserA (الحساب محذوف)",
+    "sellerId": "usr_583d05c5-0fb0-4a50-9286-bb4a20459d82",
+    "sellerUsername": "cas_b_942643",
+    "sellerDisplayName": "CasUserB",
+    "productId": "prod_cas_b_942643",
+    "productTitle": "Product B",
+    "quantity": 1,
+    "unitPrice": 25,
+    "totalPaid": 25,
+    "purchasedAt": "2026-12-22T16:13:23.959Z",
+    "buyerDeleted": true,
+    "buyerEmail": ""
+  },
+  {
+    "id": "ord_ba_942643",
+    "buyerId": "usr_583d05c5-0fb0-4a50-9286-bb4a20459d82",
+    "buyerDisplayName": "CasUserB",
+    "sellerId": "usr_1ea2eaf6-7a02-4c49-90b3-ab6f65e6946e",
+    "sellerUsername": "cas_a_942643",
+    "sellerDisplayName": "CasUserA (الحساب محذوف)",
+    "productId": "prod_cas_a_942643",
+    "productTitle": "Product A",
+    "quantity": 1,
+    "unitPrice": 15,
+    "totalPaid": 15,
+    "purchasedAt": "2026-12-22T16:13:23.959Z",
+    "sellerDeleted": true
+  }
+]

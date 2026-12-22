@@ -7,7 +7,7 @@ interface ProductReviewsModalProps {
   isOpen: boolean;
   onClose: () => void;
   product: Product | null;
-  onOpenDirectChat?: (username: string, displayName: string, avatar: string, productTitle?: string) => void;
+  onOpenDirectChat?: (username: string, displayName: string, avatar: string, productTitle?: string, targetUserId?: string) => void;
   currentUser?: User;
   onDeleteReview?: (productId: string, reviewId: string) => void;
 }
@@ -116,10 +116,13 @@ export const ProductReviewsModal: React.FC<ProductReviewsModalProps> = ({
         <div className="space-y-3 text-xs">
           {product.reviews && product.reviews.length > 0 ? (
             product.reviews.map((rev) => {
-              const canDeleteReview = currentUser && currentUser.id !== 'guest' && (
-                (rev.buyerUsername && currentUser.username && rev.buyerUsername.toLowerCase() === currentUser.username.toLowerCase()) ||
-                (product.seller && product.seller.username && currentUser.username && product.seller.username.toLowerCase() === currentUser.username.toLowerCase()) ||
-                (product.sellerId && currentUser.id && product.sellerId === currentUser.id)
+              const canDeleteReview = Boolean(
+                currentUser &&
+                currentUser.id !== 'guest' &&
+                (
+                  (rev.buyerId && rev.buyerId === currentUser.id) ||
+                  (product.sellerId && product.sellerId === currentUser.id)
+                )
               );
 
               return (
@@ -190,7 +193,8 @@ export const ProductReviewsModal: React.FC<ProductReviewsModalProps> = ({
                   product.seller.username,
                   product.seller.displayName,
                   product.seller.avatar,
-                  product.title
+                  product.title,
+                  product.sellerId
                 );
               }}
               className="w-full sm:flex-1 bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-2.5 px-4 rounded-xl text-xs transition flex items-center justify-center gap-1.5 shadow-sm shadow-emerald-500/20"

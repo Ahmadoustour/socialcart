@@ -21,6 +21,13 @@ export interface AuthSecurityDeps {
     subject: string;
     html: string;
   }) => Promise<{ success: boolean; deliveryStatus: string; deliveryId?: string; message: string }>;
+  onAccountDeleted?: (deletedUser: {
+    id: string;
+    username: string;
+    displayName: string;
+    email: string;
+    canonEmail: string;
+  }) => void;
 }
 
 const SESSION_COOKIE_NAME = "sc_session";
@@ -560,7 +567,8 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     getTrustedClientIp,
     isRequestHttps,
     isEmailProviderConfigured,
-    sendSystemEmail
+    sendSystemEmail,
+    onAccountDeleted
   } = deps;
 
   // --- Persistent Stores ---
@@ -3979,20 +3987,46 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       const deletingActive = !activeSess.user || activeSess.user.id === user.id;
 
       // Step 1: Revoke ALL sessions & persist tombstone BEFORE deletion
-      persistRevokedUserId(user.id);
-      revokeAllSessionsForUser(user.id);
-      clearPendingDeleteOtp(user);
-      pendingEmailVerifyOtps.delete(user.id);
-      pendingEmailChangeOtps.delete(user.id);
-      pendingResetOtps.delete(user.id);
-
-      // Step 2: Zero-Zombie permanent removal
       const uname = String(user.username || "").trim().toLowerCase().replace(/\s+/g, "");
       const cleanEmail = String(user.email || "").trim().toLowerCase();
       const canonEmail = cleanEmail ? canonicalizeEmail(cleanEmail) : "";
+      const targetUserId = user.id;
+      const targetDisplayName = String(user.displayName || user.username || "مستخدم").trim();
+
+      persistRevokedUserId(targetUserId);
+      revokeAllSessionsForUser(targetUserId);
+      clearPendingDeleteOtp(user);
+
+      // Clear ALL pending OTP records keyed by userId OR email/canonicalEmail
+      pendingEmailVerifyOtps.delete(targetUserId);
+      if (canonEmail) pendingEmailVerifyOtps.delete(canonEmail);
+      if (cleanEmail) pendingEmailVerifyOtps.delete(cleanEmail);
+      for (const [k, v] of Array.from(pendingEmailVerifyOtps.entries())) {
+        if (v && (v.userId === targetUserId || (canonEmail && v.canonicalEmail === canonEmail) || (cleanEmail && String(v.email || "").toLowerCase() === cleanEmail))) {
+          pendingEmailVerifyOtps.delete(k);
+        }
+      }
+
+      pendingEmailChangeOtps.delete(targetUserId);
+      for (const [k, v] of Array.from(pendingEmailChangeOtps.entries())) {
+        if (v && v.userId === targetUserId) {
+          pendingEmailChangeOtps.delete(k);
+        }
+      }
+
+      pendingResetOtps.delete(targetUserId);
+      if (canonEmail) pendingResetOtps.delete(canonEmail);
+      if (cleanEmail) pendingResetOtps.delete(cleanEmail);
+      for (const [k, v] of Array.from(pendingResetOtps.entries())) {
+        if (v && (v.userId === targetUserId || (canonEmail && v.canonicalEmail === canonEmail) || (cleanEmail && String(v.email || "").toLowerCase() === cleanEmail))) {
+          pendingResetOtps.delete(k);
+        }
+      }
+
+      // Step 2: Zero-Zombie permanent removal (strictly target user.id + cascade clean)
       const remainingUsers = users.filter(u => {
         if (!u) return false;
-        if (u.id === user.id) return false;
+        if (u.id === targetUserId) return false;
         if (uname && u.username && String(u.username).trim().toLowerCase().replace(/\s+/g, "") === uname) return false;
         if (cleanEmail && u.email && canonicalizeEmail(u.email) === canonEmail) return false;
         return true;
@@ -4000,29 +4034,84 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       writeJsonFile(USERS_FILE, remainingUsers);
 
       const carts = readJsonFile<Record<string, any>>(CARTS_FILE, {});
-      const safeId = user.id.toLowerCase().replace(/[^a-z0-9_]/g, "_");
+      const safeId = targetUserId.toLowerCase().replace(/[^a-z0-9_]/g, "_");
       let cartsChanged = false;
       for (const k of Object.keys(carts)) {
         const kl = k.toLowerCase();
-        if (k === user.id || kl === safeId || (uname && kl === uname) || (cleanEmail && kl === cleanEmail)) {
+        if (k === targetUserId || kl === safeId || (uname && kl === uname) || (cleanEmail && kl === cleanEmail)) {
           delete carts[k];
           cartsChanged = true;
         }
       }
       if (cartsChanged) writeJsonFile(CARTS_FILE, carts);
 
+      // Clear ALL retired email pointers belonging to this deleted user.id (including previously changed emails)
       if (canonEmail) retiredEmailsStore.delete(canonEmail);
-      otpRateStore.delete(`del:${user.id}`);
-      if (canonEmail) otpRateStore.delete(`del:${canonEmail}`);
-      clearThrottleKeys([`delotp_pwd_user:${user.id}`, `delacc_pwd_user:${user.id}`, `del_otp_user:${user.id}`, canonEmail ? `del_otp_email:${canonEmail}` : ""]);
+      for (const [retiredEmailKey, ownerId] of Array.from(retiredEmailsStore.entries())) {
+        if (ownerId === targetUserId) {
+          retiredEmailsStore.delete(retiredEmailKey);
+        }
+      }
+
+      // Clear ALL pending registrations and step-up tokens tied to this user or email
+      if (canonEmail) pendingRegistrations.delete(canonEmail);
+      for (const [regKey, regVal] of Array.from(pendingRegistrations.entries())) {
+        if (regVal && (regVal.userId === targetUserId || (canonEmail && regKey === canonEmail))) {
+          pendingRegistrations.delete(regKey);
+        }
+      }
+      for (const [tokKey, tokVal] of Array.from(stepUpTokenStore.entries())) {
+        if (tokVal && tokVal.userId === targetUserId) {
+          stepUpTokenStore.delete(tokKey);
+        }
+      }
+
+      // Clear ALL otpRateStore entries for this user.id / canonEmail / username (not just del:*)
+      for (const rateKey of Array.from(otpRateStore.keys())) {
+        const parts = rateKey.split(":");
+        const tail = parts.slice(1).join(":").toLowerCase();
+        if (
+          rateKey === targetUserId ||
+          rateKey.endsWith(`:${targetUserId}`) ||
+          (canonEmail && (tail === canonEmail || rateKey.endsWith(`:${canonEmail}`))) ||
+          (cleanEmail && (tail === cleanEmail || rateKey.endsWith(`:${cleanEmail}`)))
+        ) {
+          otpRateStore.delete(rateKey);
+        }
+      }
+
+      // Clear ALL authThrottleStore entries for this user.id / canonEmail / username
+      for (const tKey of Array.from(authThrottleStore.keys())) {
+        const tl = tKey.toLowerCase();
+        if (
+          tKey.endsWith(`:${targetUserId}`) ||
+          (canonEmail && tl.endsWith(`:${canonEmail}`)) ||
+          (cleanEmail && tl.endsWith(`:${cleanEmail}`)) ||
+          (uname && (tl === `login_user:${uname}` || tl === `user:${uname}` || tl.endsWith(`_user:${uname}`)))
+        ) {
+          authThrottleStore.delete(tKey);
+        }
+      }
+
       persistSecurityState(true);
+
+      // Cascade delete owned resources & anonymize/freeze cross-party orders and conversations
+      if (typeof onAccountDeleted === "function") {
+        onAccountDeleted({
+          id: targetUserId,
+          username: uname,
+          displayName: targetDisplayName,
+          email: cleanEmail,
+          canonEmail
+        });
+      }
 
       writeKeyringTokens(req, res, readKeyringTokens(req), remainingUsers);
       if (deletingActive) clearSessionCookie(req, res);
 
       return res.json({
         success: true,
-        deletedUserId: user.id,
+        deletedUserId: targetUserId,
         allSessionsRevoked: true,
         forceLogout: deletingActive,
         deletedNonActiveKeyringAccount: !deletingActive,
@@ -4209,9 +4298,11 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     const users = readJsonFile<any[]>(USERS_FILE, []);
     const cleanId = decoded.toLowerCase();
     const user = users.find(u =>
-      u.id === identifier ||
-      (u.email && u.email.toLowerCase() === cleanId) ||
-      (u.username && u.username.toLowerCase() === cleanId)
+      u && !revokedDeletedUserIds.has(u.id) && (
+        u.id === identifier ||
+        (u.email && u.email.toLowerCase() === cleanId) ||
+        (u.username && u.username.toLowerCase() === cleanId)
+      )
     );
     if (!user) return res.status(404).json({ error: "User not found" });
     res.json(stripSensitiveUserFields(user));

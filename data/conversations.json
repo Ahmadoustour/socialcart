@@ -1,1 +1,80 @@
-[]
+[
+  {
+    "id": "conv_new_a2b_539551",
+    "type": "social",
+    "creatorId": "usr_edc16367-63c3-4d2d-84c8-d6cf0bd5f983",
+    "creatorUsername": "cas_b_539551",
+    "creatorDisplayName": "CasUserB (الحساب محذوف)",
+    "participantId": "usr_78883db3-6cab-44e3-b22f-6e0d3b3f540c",
+    "participantUsername": "cas_a_539551",
+    "participantDisplayName": "CasUserA2",
+    "messages": [
+      {
+        "id": "msg_new_539551",
+        "senderId": "usr_edc16367-63c3-4d2d-84c8-d6cf0bd5f983",
+        "senderUsername": "cas_b_539551",
+        "text": "Fresh chat",
+        "createdAt": "2026-12-22T16:39:59.159Z"
+      }
+    ],
+    "lastMessage": "Fresh chat",
+    "lastMessageTime": "2026-12-22T16:39:59.159Z",
+    "creatorDeleted": true,
+    "participantDeleted": false,
+    "deletedParticipantIds": [
+      "usr_edc16367-63c3-4d2d-84c8-d6cf0bd5f983"
+    ]
+  },
+  {
+    "id": "conv_new_a2b_014772",
+    "type": "social",
+    "creatorId": "usr_6ead7f65-0ac1-48b8-b898-5b4da31657cb",
+    "creatorUsername": "cas_b_014772",
+    "creatorDisplayName": "CasUserB (الحساب محذوف)",
+    "participantId": "usr_1991e197-bd39-49fb-9b01-8f3454c8f103",
+    "participantUsername": "cas_a_014772",
+    "participantDisplayName": "CasUserA2",
+    "messages": [
+      {
+        "id": "msg_new_014772",
+        "senderId": "usr_6ead7f65-0ac1-48b8-b898-5b4da31657cb",
+        "senderUsername": "cas_b_014772",
+        "text": "Fresh chat",
+        "createdAt": "2026-12-22T16:14:35.335Z"
+      }
+    ],
+    "lastMessage": "Fresh chat",
+    "lastMessageTime": "2026-12-22T16:14:35.335Z",
+    "creatorDeleted": true,
+    "participantDeleted": false,
+    "deletedParticipantIds": [
+      "usr_6ead7f65-0ac1-48b8-b898-5b4da31657cb"
+    ]
+  },
+  {
+    "id": "conv_ab_942643",
+    "type": "social",
+    "creatorId": "usr_1ea2eaf6-7a02-4c49-90b3-ab6f65e6946e",
+    "creatorUsername": "cas_a_942643",
+    "creatorDisplayName": "CasUserA (الحساب محذوف)",
+    "participantId": "usr_583d05c5-0fb0-4a50-9286-bb4a20459d82",
+    "participantUsername": "cas_b_942643",
+    "participantDisplayName": "CasUserB",
+    "messages": [
+      {
+        "id": "msg_ab_942643",
+        "senderId": "usr_1ea2eaf6-7a02-4c49-90b3-ab6f65e6946e",
+        "senderUsername": "cas_a_942643",
+        "text": "Hello B",
+        "createdAt": "2026-12-22T16:13:23.959Z"
+      }
+    ],
+    "lastMessage": "Hello B",
+    "lastMessageTime": "2026-12-22T16:13:23.959Z",
+    "creatorDeleted": true,
+    "participantDeleted": false,
+    "deletedParticipantIds": [
+      "usr_1ea2eaf6-7a02-4c49-90b3-ab6f65e6946e"
+    ]
+  }
+]

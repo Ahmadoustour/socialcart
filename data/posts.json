@@ -1,1 +1,19 @@
-[]
+[
+  {
+    "id": "post_cas_b_942643",
+    "userId": "usr_583d05c5-0fb0-4a50-9286-bb4a20459d82",
+    "author": {
+      "id": "usr_583d05c5-0fb0-4a50-9286-bb4a20459d82",
+      "username": "cas_b_942643",
+      "displayName": "CasUserB"
+    },
+    "title": "Post B",
+    "description": "Owned by B",
+    "createdAt": "2026-12-22T16:13:23.959Z",
+    "comments": [],
+    "likedUserIds": [
+      "usr_583d05c5-0fb0-4a50-9286-bb4a20459d82"
+    ],
+    "likesCount": 1
+  }
+]

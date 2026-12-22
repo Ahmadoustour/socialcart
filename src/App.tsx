@@ -44,6 +44,7 @@ import {
   bumpProductMutationEpoch,
   fetchRemoteConversations,
   saveRemoteConversation,
+  resolveRemoteUserId,
   sendRemoteMessage,
   markRemoteConversationRead,
   markRemoteConversationUnread,
@@ -71,7 +72,7 @@ import {
   MediaItem,
   SellerReview
 } from './types';
-import { getConversationPartner, getConversationUnreadCount, normalizeUsername } from './utils/conversationUtils';
+import { getConversationPartner, getConversationUnreadCount, isConversationDeleted, normalizeUsername } from './utils/conversationUtils';
 
 const GUEST_USER: User = {
   id: 'guest',
@@ -133,11 +134,8 @@ function loadUserOrders(userId: string, userEmail?: string): Order[] {
     try {
       const parsed = JSON.parse(saved);
       if (Array.isArray(parsed)) {
-        return parsed.filter(o => 
-          o && o.id && (
-            o.buyerId === userId || 
-            (userEmail && o.buyerEmail?.toLowerCase() === userEmail.toLowerCase())
-          )
+        return parsed.filter(o =>
+          o && o.id && o.buyerId === userId && !o.buyerDeleted
         );
       }
     } catch {}
@@ -239,19 +237,25 @@ function loadUserConversations(userId: string, username?: string): Conversation[
 
         localStorage.setItem('socialcart_shared_conversations_pool', JSON.stringify(cleanPool));
 
-        if (cleanUser) {
+        if (userId && userId !== 'guest') {
           cleanPool.forEach(poolConv => {
-            if (deletedSet.has(poolConv.id)) return; // Strictly exclude deleted!
-            const participants = (poolConv.participants || [
-              poolConv.creatorUsername || '',
-              poolConv.participantUsername || ''
-            ]).map(p => p.toLowerCase());
+            if (deletedSet.has(poolConv.id)) return;
+            const hiddenFor = Array.isArray(poolConv.hiddenForUserIds) ? poolConv.hiddenForUserIds : [];
+            const deletedFor = Array.isArray(poolConv.deletedParticipantIds) ? poolConv.deletedParticipantIds : [];
+            if (hiddenFor.includes(userId) || deletedFor.includes(userId)) return;
+            if (poolConv.creatorDeleted && (poolConv.creatorId === userId || (!poolConv.creatorId && poolConv.userId === userId))) return;
+            if (poolConv.participantDeleted && poolConv.participantId === userId) return;
 
-            if (participants.includes(cleanUser)) {
+            const isIdMatch =
+              poolConv.userId === userId ||
+              poolConv.creatorId === userId ||
+              poolConv.participantId === userId;
+
+            if (isIdMatch) {
               const existingIdx = userList.findIndex(c => c.id === poolConv.id);
               const adapted: Conversation = {
                 ...poolConv,
-                unreadCount: getConversationUnreadCount(poolConv, cleanUser),
+                unreadCount: getConversationUnreadCount(poolConv, cleanUser, null, userId),
                 messages: Array.isArray(poolConv.messages)
                   ? poolConv.messages.map(m => {
                       const sU = normalizeUsername(m.senderUsername);
@@ -670,7 +674,7 @@ export default function App() {
     const key = getUserStorageKey('socialcart_conversations', currentUser.id);
     localStorage.setItem(key, JSON.stringify(conversations));
 
-    // Also sync to shared pool with participant tags
+    // Sync active conversations to shared pool strictly keyed by immutable IDs (skip deleted-account chats)
     try {
       const existingPoolRaw = localStorage.getItem('socialcart_shared_conversations_pool');
       const existingPool: Conversation[] = existingPoolRaw ? JSON.parse(existingPoolRaw) : [];
@@ -679,21 +683,12 @@ export default function App() {
         existingPool.forEach(c => { if (c && c.id) poolMap.set(c.id, c); });
       }
       conversations.forEach(c => {
-        if (c && c.id) {
-          const participants = Array.from(new Set([
-            (currentUser.username || '').toLowerCase(),
-            (c.participantUsername || '').toLowerCase(),
-            ...(c.participants || []).map(p => p.toLowerCase())
-          ].filter(Boolean)));
-
-          poolMap.set(c.id, {
-            ...c,
-            participants,
-            creatorUsername: c.creatorUsername || currentUser.username,
-            creatorDisplayName: c.creatorDisplayName || currentUser.displayName,
-            creatorAvatar: c.creatorAvatar || currentUser.avatar
-          });
+        if (!c || !c.id) return;
+        if (isConversationDeleted(c)) {
+          poolMap.delete(c.id);
+          return;
         }
+        poolMap.set(c.id, { ...c });
       });
       localStorage.setItem('socialcart_shared_conversations_pool', JSON.stringify(Array.from(poolMap.values())));
     } catch {}
@@ -978,10 +973,10 @@ export default function App() {
     return () => unsubConvs();
   }, [currentUser.id, currentUser.username]);
 
-  // 4. Remote Persistence for User Orders
+  // 4. Remote Persistence for User Orders (strict buyerId isolation)
   useEffect(() => {
     if (currentUser.id && currentUser.id !== 'guest') {
-      fetchRemoteOrders(currentUser.id, currentUser.email).then(remoteOrders => {
+      fetchRemoteOrders(currentUser.id).then(remoteOrders => {
         if (Array.isArray(remoteOrders) && remoteOrders.length > 0) {
           setOrders(prev => {
             const map = new Map<string, Order>();
@@ -995,7 +990,7 @@ export default function App() {
         }
       });
     }
-  }, [currentUser.id, currentUser.email]);
+  }, [currentUser.id]);
 
   // Sync Firebase Auth state & merge with local/server profiles to preserve password, card, bio, etc.
   useEffect(() => {
@@ -1006,13 +1001,8 @@ export default function App() {
         if (savedUserStr) {
           try {
             const parsed = JSON.parse(savedUserStr);
-            // CRITICAL BUGFIX: Never ever use parsed user data unless the ID or email matches fbUser!
-            // Otherwise switching users or registering a new account gets contaminated with the previous user!
-            if (
-              parsed &&
-              parsed.id !== 'guest' &&
-              (parsed.id === fbUser.uid || (parsed.email && fbUser.email && parsed.email.toLowerCase() === fbUser.email.toLowerCase()))
-            ) {
+            // Strict UID match only — prevents deleted account email reuse from inheriting cached profile data
+            if (parsed && parsed.id !== 'guest' && parsed.id === fbUser.uid) {
               existingUser = parsed;
             }
           } catch {}
@@ -1023,10 +1013,7 @@ export default function App() {
         if (registeredStr) {
           try { registeredUsers = JSON.parse(registeredStr); } catch {}
         }
-        const matchedReg = registeredUsers.find(u => 
-          (u.id && u.id === fbUser.uid) || 
-          (fbUser.email && u.email && u.email.toLowerCase() === fbUser.email.toLowerCase())
-        );
+        const matchedReg = registeredUsers.find(u => u.id && u.id === fbUser.uid);
 
         // Also check if server has saved profile for this specific user
         let serverUser: Partial<User> = {};
@@ -1081,12 +1068,8 @@ export default function App() {
         localStorage.setItem('socialcart_logged_in', 'true');
         localStorage.setItem('socialcart_user', JSON.stringify(safeMerged));
 
-        // Update in registered users list
-        const regIdx = registeredUsers.findIndex(u => 
-          u.id === safeMerged.id || 
-          (existingUser.email && u.email && u.email.toLowerCase() === existingUser.email.toLowerCase()) ||
-          (safeMerged.email && u.email && u.email.toLowerCase() === safeMerged.email.toLowerCase())
-        );
+        // Match strictly by immutable user ID so re-registered accounts never inherit stale cached fields
+        const regIdx = registeredUsers.findIndex(u => Boolean(u && safeMerged.id && u.id === safeMerged.id));
         if (regIdx >= 0) {
           registeredUsers[regIdx] = sanitizeClientUser({ ...registeredUsers[regIdx], ...safeMerged });
         } else {
@@ -1204,20 +1187,15 @@ export default function App() {
       if (!payload || payload.type !== 'ACCOUNT_DELETED') return;
       const savedUserStr = localStorage.getItem('socialcart_user');
       let currentId = '';
-      let currentEmail = '';
-      let currentUsername = '';
       if (savedUserStr) {
         try {
           const parsed = JSON.parse(savedUserStr);
           currentId = parsed?.id || '';
-          currentEmail = (parsed?.email || '').trim().toLowerCase();
-          currentUsername = (parsed?.username || '').trim().toLowerCase();
         } catch {}
       }
-      const matchId = payload.userId && currentId && payload.userId === currentId;
-      const matchEmail = payload.email && currentEmail && String(payload.email).trim().toLowerCase() === currentEmail;
-      const matchUsername = payload.username && currentUsername && String(payload.username).trim().toLowerCase() === currentUsername;
-      if (matchId || matchEmail || matchUsername || !currentId) {
+      // Match strictly by immutable userId so a delayed deletion signal never logs out a new account or guest tab
+      const matchId = Boolean(payload.userId && currentId && payload.userId === currentId);
+      if (matchId) {
         forceClearLocalSession(payload.userId, payload.email, payload.username, false);
       }
     };
@@ -1294,12 +1272,8 @@ export default function App() {
     if (registeredStr) {
       try { registeredUsers = JSON.parse(registeredStr); } catch {}
     }
-    // Only match existing user by EXACT id or EXACT email.
-    // NEVER match by username alone when receiving an authenticated user object!
-    const existing = registeredUsers.find(u => 
-      (u.id && user.id && u.id === user.id) || 
-      (u.email && user.email && u.email.toLowerCase() === user.email.toLowerCase())
-    );
+    // Match strictly by immutable user ID — NEVER merge stale profiles by reusable email or username!
+    const existing = registeredUsers.find(u => Boolean(u && u.id && user.id && u.id === user.id));
 
     const mergedUser: User = sanitizeClientUser(existing ? {
       ...existing,
@@ -1318,7 +1292,7 @@ export default function App() {
     localStorage.setItem('socialcart_logged_in', 'true');
     localStorage.setItem('socialcart_user', JSON.stringify(mergedUser));
 
-    const idx = registeredUsers.findIndex(u => (u.id && mergedUser.id && u.id === mergedUser.id) || (u.email && mergedUser.email && u.email.toLowerCase() === mergedUser.email.toLowerCase()));
+    const idx = registeredUsers.findIndex(u => Boolean(u && u.id && mergedUser.id && u.id === mergedUser.id));
     if (idx >= 0) {
       registeredUsers[idx] = sanitizeClientUser({ ...registeredUsers[idx], ...mergedUser });
     } else {
@@ -1392,25 +1366,19 @@ export default function App() {
       } catch {}
     }
 
-    // Remove deleted account from local registered users cache
+    // Remove deleted account from local registered users cache strictly by immutable ID
     try {
       const regStr = localStorage.getItem('socialcart_registered_users');
-      if (regStr) {
+      if (regStr && delId) {
         const parsed: User[] = JSON.parse(regStr);
         if (Array.isArray(parsed)) {
-          const filtered = parsed.filter(u => {
-            if (!u) return false;
-            if (delId && u.id === delId) return false;
-            if (delEmail && (u.email || '').trim().toLowerCase() === delEmail) return false;
-            if (delUsername && (u.username || '').trim().toLowerCase() === delUsername) return false;
-            return true;
-          });
+          const filtered = parsed.filter(u => u && u.id !== delId);
           localStorage.setItem('socialcart_registered_users', JSON.stringify(filtered));
         }
       }
     } catch {}
 
-    // Reset session & per-user localStorage keys cleanly
+    // Reset session & ALL per-user localStorage keys cleanly (including draft, pool entries, and cooldown keys)
     previousUserIdRef.current = 'guest';
     try {
       localStorage.setItem('socialcart_logged_in', 'false');
@@ -1421,6 +1389,83 @@ export default function App() {
         localStorage.removeItem(getUserStorageKey('socialcart_conversations', delId));
         localStorage.removeItem(getUserStorageKey('socialcart_notifications', delId));
         localStorage.removeItem(getUserStorageKey('socialcart_deleted_convs', delId));
+        localStorage.removeItem(getUserStorageKey('socialcart_draft', delId));
+      }
+      // Purge deleted user's conversations from shared pool
+      if (delId) {
+        const poolRaw = localStorage.getItem('socialcart_shared_conversations_pool');
+        if (poolRaw) {
+          const pool = JSON.parse(poolRaw);
+          if (Array.isArray(pool)) {
+            const cleanedPool = pool.filter((pc: any) =>
+              pc && pc.userId !== delId && pc.creatorId !== delId && pc.participantId !== delId
+            );
+            localStorage.setItem('socialcart_shared_conversations_pool', JSON.stringify(cleanedPool));
+          }
+        }
+      }
+      // Also purge deleted user's posts, comments, likes, products, and reviews from local caches
+      if (delId) {
+        const cleanPostsList = (list: Post[]) =>
+          list
+            .filter(p => p && (p.userId || p.author?.id) !== delId)
+            .map(p => {
+              const nextComments = Array.isArray(p.comments)
+                ? p.comments.filter(c => c && c.userId !== delId)
+                : [];
+              const nextLikes = Array.isArray(p.likedUserIds)
+                ? p.likedUserIds.filter(uid => uid !== delId)
+                : [];
+              return { ...p, comments: nextComments, likedUserIds: nextLikes, likesCount: nextLikes.length };
+            });
+
+        const cleanProductsList = (list: Product[]) =>
+          list
+            .filter(p => p && p.sellerId !== delId)
+            .map(p => {
+              const nextReviews = Array.isArray(p.reviews)
+                ? p.reviews.filter(r => r && r.buyerId !== delId)
+                : [];
+              const avgRating = nextReviews.length > 0
+                ? Number((nextReviews.reduce((s, r) => s + Number(r.rating || 0), 0) / nextReviews.length).toFixed(1))
+                : 0;
+              const reviewsChanged = nextReviews.length !== (p.reviews?.length || 0);
+              return {
+                ...p,
+                reviews: nextReviews,
+                seller: p.seller && reviewsChanged
+                  ? { ...p.seller, reviewsCount: nextReviews.length, rating: avgRating }
+                  : p.seller
+              };
+            });
+
+        postsRef.current = cleanPostsList(postsRef.current);
+        setPosts(prev => cleanPostsList(prev));
+        productsRef.current = cleanProductsList(productsRef.current);
+        setProducts(prev => cleanProductsList(prev));
+
+        try {
+          const cachedPostsRaw = localStorage.getItem('socialcart_posts');
+          if (cachedPostsRaw) {
+            const parsedPosts = JSON.parse(cachedPostsRaw);
+            if (Array.isArray(parsedPosts)) {
+              localStorage.setItem('socialcart_posts', JSON.stringify(cleanPostsList(parsedPosts)));
+            }
+          }
+          const cachedProdsRaw = localStorage.getItem('socialcart_products');
+          if (cachedProdsRaw) {
+            const parsedProds = JSON.parse(cachedProdsRaw);
+            if (Array.isArray(parsedProds)) {
+              localStorage.setItem('socialcart_products', JSON.stringify(cleanProductsList(parsedProds)));
+            }
+          }
+        } catch {}
+      }
+      // Clear cooldown & anti-spam failure counters
+      for (const k of Object.keys(localStorage)) {
+        if (k.startsWith('sc_cd_') || k.startsWith('sc_fail_user_')) {
+          localStorage.removeItem(k);
+        }
       }
     } catch {}
 
@@ -1514,8 +1559,8 @@ export default function App() {
     const activeId = (activeTab === 'messages') 
       ? (c.type === 'market' ? selectedMarketConvId : selectedSocialConvId)
       : null;
-    return getConversationUnreadCount(c, currentUser.username, activeId);
-  }, [activeTab, selectedMarketConvId, selectedSocialConvId, currentUser.username]);
+    return getConversationUnreadCount(c, currentUser.username, activeId, currentUser.id);
+  }, [activeTab, selectedMarketConvId, selectedSocialConvId, currentUser.username, currentUser.id]);
 
   // Derived counts with dynamic clearing when opened
   // Explicit requirement: The bottom tab badge displays the count of distinct PEOPLE (unique senders) who messaged me with unread messages
@@ -1607,29 +1652,42 @@ export default function App() {
     });
   }, []);
 
-  // Handlers for marking conversations as read
+  // Handlers for marking conversations as read (immutable userId-keyed + legacy non-deleted compatibility)
   const handleMarkConversationRead = useCallback((convId: string) => {
     if (!convId) return;
+    const myId = currentUser.id && currentUser.id !== 'guest' ? currentUser.id : '';
     const userKey = normalizeUsername(currentUser.username);
     const nowIso = new Date().toISOString();
-    markRemoteConversationRead(convId, currentUser.username);
+    markRemoteConversationRead(convId, currentUser.username, myId);
 
     setConversations(prev => {
       const next = prev.map(c => {
         if (c.id === convId) {
+          const hasDeleted = isConversationDeleted(c);
+          const nextUnreadById = { ...(c.unreadCountById || {}) };
+          const nextLastReadById = { ...(c.lastReadAtById || {}) };
           const nextUnreadBy = { ...(c.unreadCountBy || {}) };
           const nextLastReadBy = { ...(c.lastReadAtBy || {}) };
-          if (userKey) {
+          if (myId) {
+            nextUnreadById[myId] = 0;
+            nextLastReadById[myId] = nowIso;
+          }
+          if (userKey && !hasDeleted) {
             nextUnreadBy[userKey] = 0;
             nextLastReadBy[userKey] = nowIso;
           }
           const updatedMsgs = Array.isArray(c.messages)
             ? c.messages.map(m => {
-                const readList = Array.isArray(m.readBy) ? m.readBy.map(normalizeUsername) : [];
-                if (userKey && !readList.includes(userKey)) {
-                  return { ...m, readBy: [...readList, userKey] };
+                let nextMsg = m;
+                if (myId) {
+                  const ids = Array.isArray(m.readByIds) ? m.readByIds : [];
+                  if (!ids.includes(myId)) nextMsg = { ...nextMsg, readByIds: [...ids, myId] };
                 }
-                return m;
+                if (userKey && !hasDeleted) {
+                  const readList = Array.isArray(nextMsg.readBy) ? nextMsg.readBy.map(normalizeUsername) : [];
+                  if (!readList.includes(userKey)) nextMsg = { ...nextMsg, readBy: [...readList, userKey] };
+                }
+                return nextMsg;
               })
             : [];
 
@@ -1637,7 +1695,9 @@ export default function App() {
             ...c,
             unreadCount: 0,
             unreadCountBy: nextUnreadBy,
+            unreadCountById: nextUnreadById,
             lastReadAtBy: nextLastReadBy,
+            lastReadAtById: nextLastReadById,
             messages: updatedMsgs
           };
         }
@@ -1645,55 +1705,45 @@ export default function App() {
       });
       const key = getUserStorageKey('socialcart_conversations', currentUser.id);
       localStorage.setItem(key, JSON.stringify(next));
-
-      try {
-        const poolRaw = localStorage.getItem('socialcart_shared_conversations_pool');
-        if (poolRaw) {
-          const pool = JSON.parse(poolRaw);
-          if (Array.isArray(pool)) {
-            const updatedPool = pool.map((pc: any) => {
-              if (pc.id === convId) {
-                const uBy = { ...(pc.unreadCountBy || {}) };
-                const lrBy = { ...(pc.lastReadAtBy || {}) };
-                if (userKey) {
-                  uBy[userKey] = 0;
-                  lrBy[userKey] = nowIso;
-                }
-                return { ...pc, unreadCountBy: uBy, lastReadAtBy: lrBy };
-              }
-              return pc;
-            });
-            localStorage.setItem('socialcart_shared_conversations_pool', JSON.stringify(updatedPool));
-          }
-        }
-      } catch {}
-
       return next;
     });
   }, [currentUser.id, currentUser.username]);
 
   const handleMarkAllConversationsRead = useCallback((type?: 'social' | 'market') => {
     const targetType = type || activeSection;
+    const myId = currentUser.id && currentUser.id !== 'guest' ? currentUser.id : '';
     const userKey = normalizeUsername(currentUser.username);
     const nowIso = new Date().toISOString();
 
     setConversations(prev => {
       const next = prev.map(c => {
         if (c.type === targetType) {
-          markRemoteConversationRead(c.id, currentUser.username);
+          const hasDeleted = isConversationDeleted(c);
+          markRemoteConversationRead(c.id, currentUser.username, myId);
+          const nextUnreadById = { ...(c.unreadCountById || {}) };
+          const nextLastReadById = { ...(c.lastReadAtById || {}) };
           const nextUnreadBy = { ...(c.unreadCountBy || {}) };
           const nextLastReadBy = { ...(c.lastReadAtBy || {}) };
-          if (userKey) {
+          if (myId) {
+            nextUnreadById[myId] = 0;
+            nextLastReadById[myId] = nowIso;
+          }
+          if (userKey && !hasDeleted) {
             nextUnreadBy[userKey] = 0;
             nextLastReadBy[userKey] = nowIso;
           }
           const updatedMsgs = Array.isArray(c.messages)
             ? c.messages.map(m => {
-                const readList = Array.isArray(m.readBy) ? m.readBy.map(normalizeUsername) : [];
-                if (userKey && !readList.includes(userKey)) {
-                  return { ...m, readBy: [...readList, userKey] };
+                let nextMsg = m;
+                if (myId) {
+                  const ids = Array.isArray(m.readByIds) ? m.readByIds : [];
+                  if (!ids.includes(myId)) nextMsg = { ...nextMsg, readByIds: [...ids, myId] };
                 }
-                return m;
+                if (userKey && !hasDeleted) {
+                  const readList = Array.isArray(nextMsg.readBy) ? nextMsg.readBy.map(normalizeUsername) : [];
+                  if (!readList.includes(userKey)) nextMsg = { ...nextMsg, readBy: [...readList, userKey] };
+                }
+                return nextMsg;
               })
             : [];
 
@@ -1701,7 +1751,9 @@ export default function App() {
             ...c,
             unreadCount: 0,
             unreadCountBy: nextUnreadBy,
+            unreadCountById: nextUnreadById,
             lastReadAtBy: nextLastReadBy,
+            lastReadAtById: nextLastReadById,
             messages: updatedMsgs
           };
         }
@@ -2011,19 +2063,17 @@ export default function App() {
     bumpPostMutationEpoch();
     postsRef.current = postsRef.current.filter(p => p.id !== postId);
     setPosts(prev => prev.filter(p => p.id !== postId));
-    await deleteRemotePost(postId);
+    await deleteRemotePost(postId, currentUser?.id && currentUser.id !== 'guest' ? currentUser.id : undefined);
   };
 
   // 2. Marketplace Handlers
   const handleAddToCart = (product: Product) => {
-    // Prevent self-purchase: user cannot add their own products to cart
+    // Prevent self-purchase strictly by immutable sellerId
     const isOwnProduct = Boolean(
-      currentUser && 
-      currentUser.id !== 'guest' && 
-      (
-        (product.sellerId && currentUser.id && product.sellerId === currentUser.id) ||
-        (product.seller?.username && currentUser.username && product.seller.username.toLowerCase() === currentUser.username.toLowerCase())
-      )
+      currentUser &&
+      currentUser.id !== 'guest' &&
+      product.sellerId &&
+      product.sellerId === currentUser.id
     );
 
     if (isOwnProduct) {
@@ -2053,14 +2103,12 @@ export default function App() {
 
   // Direct Buy Now: Opens Multi-step checkout directly for this single product
   const handleDirectBuy = (product: Product) => {
-    // Prevent self-purchase: user cannot buy their own product
+    // Prevent self-purchase strictly by immutable sellerId
     const isOwnProduct = Boolean(
-      currentUser && 
-      currentUser.id !== 'guest' && 
-      (
-        (product.sellerId && currentUser.id && product.sellerId === currentUser.id) ||
-        (product.seller?.username && currentUser.username && product.seller.username.toLowerCase() === currentUser.username.toLowerCase())
-      )
+      currentUser &&
+      currentUser.id !== 'guest' &&
+      product.sellerId &&
+      product.sellerId === currentUser.id
     );
 
     if (isOwnProduct) {
@@ -2146,7 +2194,7 @@ export default function App() {
   const handleDeleteProduct = async (productId: string) => {
     bumpProductMutationEpoch();
     setProducts(prev => prev.filter(p => p.id !== productId));
-    await deleteRemoteProduct(productId);
+    await deleteRemoteProduct(productId, currentUser?.id && currentUser.id !== 'guest' ? currentUser.id : undefined);
   };
 
   // Cart quantity update
@@ -2178,10 +2226,12 @@ export default function App() {
       productTitle: item.product.title,
       productImage: item.product.media?.[0]?.url || 'https://images.unsplash.com/photo-1551288049-bebda4e38f71?w=800&auto=format&fit=crop&q=80',
       category: item.product.category,
+      sellerId: item.product.sellerId,
       sellerUsername: item.product.seller.username,
       sellerDisplayName: item.product.seller.displayName,
       buyerId: currentUser.id,
       buyerUsername: currentUser.username,
+      buyerDisplayName: currentUser.displayName,
       buyerEmail: currentUser.email,
       unitPrice: item.product.price,
       quantity: item.quantity,
@@ -2239,10 +2289,8 @@ export default function App() {
     const soldTitles: string[] = [];
     ordersData.items.forEach(it => {
       const isSeller = Boolean(
-        currentUser && currentUser.id !== 'guest' && (
-          (it.product.sellerId && currentUser.id && it.product.sellerId === currentUser.id) ||
-          (it.product.seller?.username && currentUser.username && it.product.seller.username.toLowerCase() === currentUser.username.toLowerCase())
-        )
+        currentUser && currentUser.id !== 'guest' &&
+        it.product.sellerId && it.product.sellerId === currentUser.id
       );
       if (isSeller) {
         userSalesAdded += it.quantity;
@@ -2311,6 +2359,7 @@ export default function App() {
 
     const newReview: SellerReview = {
       id: `rev_${Date.now()}`,
+      buyerId: currentUser.id,
       buyerUsername: currentUser.username,
       buyerAvatar: currentUser.avatar,
       rating,
@@ -2321,10 +2370,13 @@ export default function App() {
 
     bumpProductMutationEpoch();
 
-    // Update product reviews & seller rating mathematically
+    // Update product reviews strictly by immutable sellerId (or exact productId for legacy orders)
     const updatedProductsToSync: Product[] = [];
     const nextProducts = (productsRef.current.length > 0 ? productsRef.current : products).map(p => {
-      if (p.seller.username.toLowerCase() === targetOrder.sellerUsername.toLowerCase()) {
+      const isMatch = targetOrder.sellerId
+        ? p.sellerId === targetOrder.sellerId
+        : p.id === targetOrder.productId;
+      if (isMatch) {
         const updatedReviews = [newReview, ...(p.reviews || [])];
         const avg = Number((updatedReviews.reduce((s, r) => s + Number(r.rating || 0), 0) / updatedReviews.length).toFixed(1));
         const updatedProd = {
@@ -2345,8 +2397,8 @@ export default function App() {
     productsRef.current = nextProducts;
     setProducts(nextProducts);
 
-    // If target seller is the current logged in user, update their sellerRating & reviewsCount
-    if (currentUser && currentUser.username.toLowerCase() === targetOrder.sellerUsername.toLowerCase()) {
+    // If target seller is the current logged in user (strict immutable sellerId check), update their sellerRating & reviewsCount
+    if (currentUser && targetOrder.sellerId && !targetOrder.sellerDeleted && targetOrder.sellerId === currentUser.id) {
       setCurrentUser(prev => {
         const nextReviewsCount = (prev.sellerReviewsCount || 0) + 1;
         const prevSum = (prev.sellerRating || 5) * (prev.sellerReviewsCount || 0);
@@ -2393,7 +2445,7 @@ export default function App() {
     productsRef.current = nextProducts;
     setProducts(nextProducts);
 
-    await deleteRemoteReview(productId, reviewId);
+    await deleteRemoteReview(productId, reviewId, currentUser?.id && currentUser.id !== 'guest' ? currentUser.id : undefined);
 
     for (const prod of updatedProductsToSync) {
       await saveRemoteProduct(prod);
@@ -2434,8 +2486,15 @@ export default function App() {
 
   // 7. Messages Handlers
   const handleSendMessage = (conversationId: string, text: string, media?: MediaItem[]) => {
+    const targetConv = conversations.find(c => c.id === conversationId);
+    // Block sending into any conversation where the other party's account has been deleted
+    if (targetConv && isConversationDeleted(targetConv)) {
+      return;
+    }
+
     const nowIso = new Date().toISOString();
     const myU = normalizeUsername(currentUser.username);
+    const myId = currentUser.id && currentUser.id !== 'guest' ? currentUser.id : '';
     const newMsg: Message = {
       id: `msg_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
       senderId: currentUser.id,
@@ -2445,23 +2504,31 @@ export default function App() {
       media,
       createdAt: nowIso,
       isMe: true,
-      readBy: myU ? [myU] : []
+      readBy: myU ? [myU] : [],
+      readByIds: myId ? [myId] : []
     };
 
-    const targetConv = conversations.find(c => c.id === conversationId);
-    
-    // Accurately determine the other party in the conversation
     const partner = targetConv ? getConversationPartner(targetConv, currentUser) : null;
     const otherUser = normalizeUsername(partner?.username);
+    const otherId = partner?.id ? String(partner.id).trim() : '';
 
     const nextUnreadBy = { ...(targetConv?.unreadCountBy || {}) };
+    const nextUnreadById = { ...(targetConv?.unreadCountById || {}) };
     const nextLastReadBy = { ...(targetConv?.lastReadAtBy || {}) };
+    const nextLastReadById = { ...(targetConv?.lastReadAtById || {}) };
     if (myU) {
       nextUnreadBy[myU] = 0;
       nextLastReadBy[myU] = nowIso;
     }
+    if (myId) {
+      nextUnreadById[myId] = 0;
+      nextLastReadById[myId] = nowIso;
+    }
     if (otherUser) {
       nextUnreadBy[otherUser] = (nextUnreadBy[otherUser] || 0) + 1;
+    }
+    if (otherId) {
+      nextUnreadById[otherId] = (nextUnreadById[otherId] || 0) + 1;
     }
 
     const existingMessages = Array.isArray(targetConv?.messages) ? targetConv.messages : [];
@@ -2469,39 +2536,26 @@ export default function App() {
       (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
     );
 
+    if (!targetConv) {
+      return;
+    }
+
     const updatedConv: Conversation = {
-      ...(targetConv || {
-        id: conversationId,
-        userId: currentUser.id,
-        creatorId: currentUser.id,
-        creatorUsername: currentUser.username,
-        creatorDisplayName: currentUser.displayName,
-        creatorAvatar: currentUser.avatar,
-        participantId: `usr_${otherUser}`,
-        participantUsername: otherUser,
-        participantDisplayName: `@${otherUser}`,
-        participantAvatar: 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80',
-        participants: [myU, otherUser].filter(Boolean),
-        isVerified: true,
-        type: activeSection,
-        unreadCount: 0
-      }),
+      ...targetConv,
       lastMessage: text || (media?.length ? 'ملف وسائط مرفق' : ''),
       lastMessageTime: nowIso,
       unreadCount: 0,
       unreadCountBy: nextUnreadBy,
+      unreadCountById: nextUnreadById,
       lastReadAtBy: nextLastReadBy,
+      lastReadAtById: nextLastReadById,
       messages: updatedMessages
     };
 
-    // Guaranteed remote delivery to Server API and Firebase
-    sendRemoteMessage(conversationId, newMsg, nextUnreadBy, updatedConv);
+    sendRemoteMessage(conversationId, newMsg, nextUnreadBy, updatedConv, nextUnreadById);
 
     setConversations(prev => {
-      const exists = prev.some(c => c.id === conversationId);
-      const next = exists
-        ? prev.map(c => c.id === conversationId ? updatedConv : c)
-        : [updatedConv, ...prev];
+      const next = prev.map(c => c.id === conversationId ? updatedConv : c);
       const userKey = getUserStorageKey('socialcart_conversations', currentUser.id);
       localStorage.setItem(userKey, JSON.stringify(next));
       return next;
@@ -2512,8 +2566,8 @@ export default function App() {
     // 1. Mark as permanently deleted for this user
     addDeletedConvId(currentUser.id, conversationId);
 
-    // Delete remotely from Firebase and server
-    deleteRemoteConversation(conversationId);
+    // Hide per-user on the server so the other party keeps their conversation history intact
+    deleteRemoteConversation(conversationId, currentUser.id);
 
     // 2. Remove from active state and persist to user storage
     setConversations(prev => {
@@ -2550,7 +2604,7 @@ export default function App() {
   const handleToggleConversationUnread = (conversationId: string) => {
     const target = conversations.find(c => c.id === conversationId);
     const userKey = (currentUser.username || '').toLowerCase().trim().replace(/^@/, '');
-    const currentStoredUnread = target ? getConversationUnreadCount(target, currentUser.username, null) : 0;
+    const currentStoredUnread = target ? getConversationUnreadCount(target, currentUser.username, null, currentUser.id) : 0;
     const newUnread = currentStoredUnread > 0 ? 0 : 1;
 
     if (newUnread > 0) {
@@ -2562,19 +2616,24 @@ export default function App() {
       }
     }
 
-    markRemoteConversationUnread(conversationId, currentUser.username, newUnread);
+    markRemoteConversationUnread(conversationId, currentUser.username, newUnread, currentUser.id);
 
     setConversations(prev => {
       const next = prev.map(c => {
         if (c.id === conversationId) {
           const nextUnreadBy = { ...(c.unreadCountBy || {}) };
-          if (userKey) {
+          if (userKey && !isConversationDeleted(c)) {
             nextUnreadBy[userKey] = newUnread;
+          }
+          const nextUnreadById = { ...(c.unreadCountById || {}) };
+          if (currentUser.id && currentUser.id !== 'guest') {
+            nextUnreadById[currentUser.id] = newUnread;
           }
           return {
             ...c,
             unreadCount: newUnread,
-            unreadCountBy: nextUnreadBy
+            unreadCountBy: nextUnreadBy,
+            unreadCountById: nextUnreadById
           };
         }
         return c;
@@ -2591,162 +2650,146 @@ export default function App() {
     participantAvatar: string,
     type: 'social' | 'market',
     initialMessage?: string,
-    productTitle?: string
+    productTitle?: string,
+    targetUserId?: string
   ) => {
-    // Switch active section to match target conversation type
     setActiveSection(type);
 
     const cleanUsername = participantUsername.replace(/^@/, '').trim();
     const myU = (currentUser.username || '').toLowerCase().trim().replace(/^@/, '');
+    const myId = (currentUser.id || '').trim();
     const targetU = cleanUsername.toLowerCase().trim();
 
-    // Canonical pairwise matching to prevent fragmented duplicate chats
-    const existing = conversations.find(c => {
-      if (c.type !== type) return false;
-      const cu1 = (c.creatorUsername || '').toLowerCase().trim().replace(/^@/, '');
-      const cu2 = (c.participantUsername || '').toLowerCase().trim().replace(/^@/, '');
-      const parts = Array.isArray(c.participants) 
-        ? c.participants.map(p => (p || '').toLowerCase().trim().replace(/^@/, '')) 
-        : [];
-      const isPair = (cu1 === targetU && cu2 === myU) || (cu1 === myU && cu2 === targetU) ||
-                     (parts.includes(targetU) && parts.includes(myU)) ||
-                     (cu1 === targetU || cu2 === targetU);
-      if (type === 'market' && productTitle) {
-        return isPair && c.relatedProductTitle === productTitle;
+    const startWithResolvedId = async () => {
+      let resolvedTargetId = (targetUserId || '').trim();
+      if (!resolvedTargetId || resolvedTargetId === `usr_${targetU}`) {
+        const fetchedId = await resolveRemoteUserId(cleanUsername);
+        if (fetchedId) resolvedTargetId = fetchedId;
       }
-      return isPair;
-    });
 
-    if (existing) {
-      if (initialMessage && initialMessage.trim()) {
-        handleSendMessage(existing.id, initialMessage.trim());
-      }
-      if (productTitle && existing.relatedProductTitle !== productTitle) {
-        setConversations(prev => prev.map(c => c.id === existing.id ? { ...c, relatedProductTitle: productTitle, type } : c));
-      }
-      if (type === 'market') {
-        setSelectedMarketConvId(existing.id);
-      } else {
-        setSelectedSocialConvId(existing.id);
-      }
-      handleMarkConversationRead(existing.id);
-      setActiveTab('messages');
-      return;
-    }
-
-    const nowIso = new Date().toISOString();
-    const newConvId = `conv_${Date.now()}`;
-    const trimmedMessage = initialMessage?.trim();
-    const newConv: Conversation = {
-      id: newConvId,
-      userId: currentUser.id,
-      creatorId: currentUser.id,
-      creatorUsername: currentUser.username,
-      creatorDisplayName: currentUser.displayName,
-      creatorAvatar: currentUser.avatar,
-      participantId: `usr_${cleanUsername}`,
-      participantUsername: cleanUsername,
-      participantDisplayName,
-      participantAvatar,
-      participants: Array.from(new Set([myU, targetU])),
-      isVerified: true,
-      type,
-      relatedProductTitle: type === 'market' ? productTitle : undefined,
-      lastMessage: trimmedMessage || (type === 'market' && productTitle ? `استفسار: ${productTitle}` : (type === 'market' ? 'استفسار جديد في المتجر' : 'محادثة اجتماعية جديدة')),
-      lastMessageTime: nowIso,
-      unreadCount: 0,
-      unreadCountBy: {
-        [myU]: 0,
-        ...(trimmedMessage ? { [targetU]: 1 } : {})
-      },
-      lastReadAtBy: {
-        [myU]: nowIso
-      },
-      messages: trimmedMessage
-        ? [
-            {
-              id: `msg_init_${Date.now()}`,
-              senderId: currentUser.id,
-              senderUsername: currentUser.username,
-              senderAvatar: currentUser.avatar,
-              text: trimmedMessage,
-              createdAt: nowIso,
-              isMe: true,
-              readBy: myU ? [myU] : []
+      // Strict matching ONLY by active (non-deleted) immutable userId pair — NEVER reuse deleted conversations!
+      const existing = resolvedTargetId
+        ? conversations.find(c => {
+            if (c.type !== type) return false;
+            if (isConversationDeleted(c)) return false;
+            const c1 = (c.creatorId || c.userId || '').trim();
+            const c2 = (c.participantId || '').trim();
+            const isPair = (c1 === myId && c2 === resolvedTargetId) || (c1 === resolvedTargetId && c2 === myId);
+            if (!isPair) return false;
+            if (type === 'market' && productTitle) {
+              return c.relatedProductTitle === productTitle;
             }
-          ]
-        : []
+            return true;
+          })
+        : undefined;
+
+      if (existing) {
+        if (initialMessage && initialMessage.trim()) {
+          handleSendMessage(existing.id, initialMessage.trim());
+        }
+        if (productTitle && existing.relatedProductTitle !== productTitle) {
+          setConversations(prev => prev.map(c => c.id === existing.id ? { ...c, relatedProductTitle: productTitle, type } : c));
+        }
+        if (type === 'market') {
+          setSelectedMarketConvId(existing.id);
+        } else {
+          setSelectedSocialConvId(existing.id);
+        }
+        handleMarkConversationRead(existing.id);
+        setActiveTab('messages');
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const newConvId = `conv_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const trimmedMessage = initialMessage?.trim();
+      const newConv: Conversation = {
+        id: newConvId,
+        userId: myId,
+        creatorId: myId,
+        creatorUsername: currentUser.username,
+        creatorDisplayName: currentUser.displayName,
+        creatorAvatar: currentUser.avatar,
+        creatorDeleted: false,
+        participantId: resolvedTargetId || '',
+        participantUsername: cleanUsername,
+        participantDisplayName,
+        participantAvatar,
+        participantDeleted: false,
+        deletedParticipantIds: [],
+        participants: Array.from(new Set([myU, targetU])),
+        isVerified: true,
+        type,
+        relatedProductTitle: type === 'market' ? productTitle : undefined,
+        lastMessage: trimmedMessage || (type === 'market' && productTitle ? `استفسار: ${productTitle}` : (type === 'market' ? 'استفسار جديد في المتجر' : 'محادثة اجتماعية جديدة')),
+        lastMessageTime: nowIso,
+        unreadCount: 0,
+        unreadCountBy: {
+          [myU]: 0,
+          ...(trimmedMessage ? { [targetU]: 1 } : {})
+        },
+        unreadCountById: {
+          ...(myId ? { [myId]: 0 } : {}),
+          ...(trimmedMessage && resolvedTargetId ? { [resolvedTargetId]: 1 } : {})
+        },
+        lastReadAtBy: {
+          [myU]: nowIso
+        },
+        lastReadAtById: myId ? { [myId]: nowIso } : {},
+        messages: trimmedMessage
+          ? [
+              {
+                id: `msg_init_${Date.now()}`,
+                senderId: myId,
+                senderUsername: currentUser.username,
+                senderAvatar: currentUser.avatar,
+                text: trimmedMessage,
+                createdAt: nowIso,
+                isMe: true,
+                readBy: myU ? [myU] : [],
+                readByIds: myId ? [myId] : []
+              }
+            ]
+          : []
+      };
+
+      setConversations(prev => [newConv, ...prev]);
+      saveRemoteConversation(newConv);
+      if (type === 'market') {
+        setSelectedMarketConvId(newConvId);
+      } else {
+        setSelectedSocialConvId(newConvId);
+      }
+      setActiveTab('messages');
     };
 
-    setConversations(prev => [newConv, ...prev]);
-    saveRemoteConversation(newConv);
-    if (type === 'market') {
-      setSelectedMarketConvId(newConvId);
-    } else {
-      setSelectedSocialConvId(newConvId);
-    }
-    setActiveTab('messages');
+    void startWithResolvedId();
   };
 
   const handleOpenDirectChat = (
-    username: string, 
-    displayName: string, 
-    avatar: string, 
-    productTitle?: string
+    username: string,
+    displayName: string,
+    avatar: string,
+    productTitle?: string,
+    targetUserId?: string
   ) => {
     if (!isLoggedIn) {
       setIsAuthModalOpen(true);
       return;
     }
 
-    // A chat opened with a productTitle is a store/market inquiry.
-    // A chat opened without productTitle (from Social Feed, author profile, comments, stories) is strictly SOCIAL!
     const targetType: 'social' | 'market' = productTitle ? 'market' : 'social';
     setActiveSection(targetType);
 
     const cleanUsername = username.replace(/^@/, '').trim();
-    const myU = (currentUser.username || '').toLowerCase().trim().replace(/^@/, '');
-    const targetU = cleanUsername.toLowerCase().trim();
-    
-    // Canonical pairwise matching to prevent fragmented duplicate chats
-    const existing = conversations.find(c => {
-      if (c.type !== targetType) return false;
-      const cu1 = (c.creatorUsername || '').toLowerCase().trim().replace(/^@/, '');
-      const cu2 = (c.participantUsername || '').toLowerCase().trim().replace(/^@/, '');
-      const parts = Array.isArray(c.participants) 
-        ? c.participants.map(p => (p || '').toLowerCase().trim().replace(/^@/, '')) 
-        : [];
-      const isPair = (cu1 === targetU && cu2 === myU) || (cu1 === myU && cu2 === targetU) ||
-                     (parts.includes(targetU) && parts.includes(myU)) ||
-                     (cu1 === targetU || cu2 === targetU);
-      if (targetType === 'market' && productTitle) {
-        return isPair && c.relatedProductTitle === productTitle;
-      }
-      return isPair;
-    });
-
-    if (existing) {
-      if (productTitle && existing.relatedProductTitle !== productTitle) {
-        setConversations(prev => prev.map(c => c.id === existing.id ? { ...c, relatedProductTitle: productTitle, type: 'market' } : c));
-      }
-      if (targetType === 'market') {
-        setSelectedMarketConvId(existing.id);
-      } else {
-        setSelectedSocialConvId(existing.id);
-      }
-      handleMarkConversationRead(existing.id);
-      setActiveTab('messages');
-      return;
-    }
-
-    // Start completely clean conversation of the target type without sending any random/automated message
     handleStartNewConversation(
       cleanUsername,
       displayName,
       avatar,
       targetType,
       '',
-      targetType === 'market' ? productTitle : undefined
+      targetType === 'market' ? productTitle : undefined,
+      targetUserId
     );
   };
 
@@ -2814,12 +2857,8 @@ export default function App() {
     if (registeredStr) {
       try { registeredUsers = JSON.parse(registeredStr); } catch {}
     }
-    const idx = registeredUsers.findIndex(u => 
-      (nextUser.id && u.id === nextUser.id) || 
-      (currentUser.id && u.id === currentUser.id) ||
-      (currentUser.email && u.email && u.email.toLowerCase() === currentUser.email.toLowerCase()) ||
-      (nextUser.email && u.email && u.email.toLowerCase() === nextUser.email.toLowerCase()) ||
-      (nextUser.username && u.username && u.username.toLowerCase() === nextUser.username.toLowerCase())
+    const idx = registeredUsers.findIndex(u =>
+      Boolean(u && ((nextUser.id && u.id === nextUser.id) || (currentUser.id && u.id === currentUser.id)))
     );
     if (idx >= 0) {
       registeredUsers[idx] = sanitizeClientUser({ 
@@ -2899,10 +2938,7 @@ export default function App() {
       });
 
       const updatedProds = products
-        .filter(prod => {
-          const sUser = (prod.seller?.username || '').toLowerCase();
-          return prod.sellerId === currentUser.id || (cleanOld && sUser === cleanOld) || (cleanNew && sUser === cleanNew);
-        })
+        .filter(prod => prod.sellerId && prod.sellerId === currentUser.id)
         .map(prod => ({
           ...prod,
           seller: {
@@ -2915,8 +2951,7 @@ export default function App() {
 
       setProducts(prevProducts =>
         prevProducts.map(prod => {
-          const sUser = (prod.seller?.username || '').toLowerCase();
-          if (prod.sellerId === currentUser.id || (cleanOld && sUser === cleanOld) || (cleanNew && sUser === cleanNew)) {
+          if (prod.sellerId && prod.sellerId === currentUser.id) {
             return {
               ...prod,
               seller: {
@@ -3179,11 +3214,7 @@ export default function App() {
         {activeTab === 'purchases' && (
           isLoggedIn ? (
             <PurchasesView
-              orders={orders.filter(o => 
-                !o.buyerId || 
-                o.buyerId === currentUser.id || 
-                (currentUser.email && o.buyerEmail?.toLowerCase() === currentUser.email.toLowerCase())
-              )}
+              orders={orders.filter(o => o && o.buyerId === currentUser.id && !o.buyerDeleted)}
               onDownloadFile={handleDownloadFile}
               onRateSeller={(order) => setReviewOrderTarget(order)}
               onRequestRefund={(order) => {

@@ -30,7 +30,7 @@ interface MarketplaceProps {
   onDirectBuy: (product: Product) => void;
   onOpenSellModal: () => void;
   onOpenReportModal: (targetType: 'post' | 'product', targetId: string, targetName: string) => void;
-  onOpenDirectChat: (username: string, displayName: string, avatar: string, productTitle?: string) => void;
+  onOpenDirectChat: (username: string, displayName: string, avatar: string, productTitle?: string, targetUserId?: string) => void;
   onViewProductReviews: (product: Product) => void;
 }
 
@@ -321,7 +321,8 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
                         product.seller?.username || 'seller',
                         product.seller?.displayName || 'بائع موثوق',
                         product.seller?.avatar || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80',
-                        product.title
+                        product.title,
+                        product.sellerId
                       )}
                       className="flex items-center gap-2 cursor-pointer group/seller"
                       title="مراسلة البائع والاستفسار"
@@ -430,10 +431,8 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
                   const isOwnProduct = Boolean(
                     currentUser &&
                     currentUser.id !== 'guest' &&
-                    (
-                      (product.sellerId && currentUser.id && product.sellerId === currentUser.id) ||
-                      (product.seller?.username && currentUser.username && product.seller.username.toLowerCase() === currentUser.username.toLowerCase())
-                    )
+                    product.sellerId &&
+                    product.sellerId === currentUser.id
                   );
 
                   if (isOwnProduct) {
@@ -477,7 +476,7 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
 
                       {/* Contact Seller Inquiry */}
                       <button
-                        onClick={() => onOpenDirectChat(product.seller.username, product.seller.displayName, product.seller.avatar, product.title)}
+                        onClick={() => onOpenDirectChat(product.seller.username, product.seller.displayName, product.seller.avatar, product.title, product.sellerId)}
                         data-testid={`contact-seller-${product.id}`}
                         className="w-full py-2 px-3 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/60 hover:bg-slate-100 dark:bg-slate-800/50 dark:hover:bg-slate-800 text-[11px] font-bold text-slate-700 dark:text-slate-300 flex items-center justify-center gap-1.5 transition cursor-pointer"
                       >

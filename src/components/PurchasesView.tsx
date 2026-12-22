@@ -21,7 +21,7 @@ interface PurchasesViewProps {
   onRateSeller: (order: Order) => void;
   onRequestRefund: (order: Order) => void;
   onExploreMarket: () => void;
-  onOpenDirectChat?: (username: string, displayName: string, avatar: string, productTitle?: string) => void;
+  onOpenDirectChat?: (username: string, displayName: string, avatar: string, productTitle?: string, targetUserId?: string) => void;
 }
 
 export const PurchasesView: React.FC<PurchasesViewProps> = ({
@@ -122,8 +122,19 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
                     <h3 className="text-sm font-bold text-slate-900 dark:text-white leading-snug">
                       {order.productTitle}
                     </h3>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                      البائع: <span className="font-bold text-slate-700 dark:text-slate-300">@{order.sellerUsername}</span> ({order.sellerDisplayName})
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-1.5">
+                      <span>
+                        البائع: <span className="font-bold text-slate-700 dark:text-slate-300">@{order.sellerUsername}</span>{' '}
+                        ({String(order.sellerDisplayName || '').replace(/\s*\(الحساب محذوف\)\s*/g, '').trim() || order.sellerUsername})
+                      </span>
+                      {order.sellerDeleted && (
+                        <span
+                          data-testid={`order-seller-deleted-${order.id}`}
+                          className="inline-flex items-center px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 text-[10px] font-bold"
+                        >
+                          الحساب محذوف
+                        </span>
+                      )}
                     </p>
                   </div>
                 </div>
@@ -188,34 +199,50 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
 
                   {/* Message Seller */}
                   {onOpenDirectChat && (
-                    <button
-                      onClick={() => onOpenDirectChat(
-                        order.sellerUsername || 'seller',
-                        order.sellerDisplayName || 'البائع',
-                        'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&q=80&w=200',
-                        order.productTitle
-                      )}
-                      data-testid={`order-chat-${order.id}`}
-                      className="bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold px-3 py-2 rounded-xl text-xs flex items-center gap-1.5 transition"
-                    >
-                      <MessageSquare className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                      <span>مراسلة البائع</span>
-                    </button>
+                    order.sellerDeleted ? (
+                      <span
+                        data-testid={`order-chat-deleted-${order.id}`}
+                        className="bg-slate-100 dark:bg-slate-800/70 text-slate-400 dark:text-slate-500 font-bold px-3 py-2 rounded-xl text-xs flex items-center gap-1.5 cursor-not-allowed"
+                        title="لا يمكن مراسلة حساب محذوف"
+                      >
+                        <MessageSquare className="w-3.5 h-3.5" />
+                        <span>الحساب محذوف</span>
+                      </span>
+                    ) : (
+                      <button
+                        onClick={() => onOpenDirectChat(
+                          order.sellerUsername || 'seller',
+                          order.sellerDisplayName || 'البائع',
+                          'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&q=80&w=200',
+                          order.productTitle,
+                          order.sellerId
+                        )}
+                        data-testid={`order-chat-${order.id}`}
+                        className="bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold px-3 py-2 rounded-xl text-xs flex items-center gap-1.5 transition"
+                      >
+                        <MessageSquare className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                        <span>مراسلة البائع</span>
+                      </button>
+                    )
                   )}
 
                   {/* Rate Seller Button */}
                   <button
                     onClick={() => onRateSeller(order)}
-                    disabled={order.hasRatedSeller}
+                    disabled={Boolean(order.hasRatedSeller || order.sellerDeleted)}
                     data-testid={`order-rate-${order.id}`}
                     className={`font-bold px-3 py-2 rounded-xl text-xs flex items-center gap-1.5 border transition ${
-                      order.hasRatedSeller
+                      order.hasRatedSeller || order.sellerDeleted
                         ? 'bg-slate-100 dark:bg-slate-800 text-slate-400 border-transparent cursor-not-allowed'
                         : 'bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800'
                     }`}
                   >
                     <Star className={`w-3.5 h-3.5 ${order.hasRatedSeller ? 'fill-amber-400 text-amber-400' : ''}`} />
-                    <span>{order.hasRatedSeller ? 'تم تقييم البائع ⭐' : 'تقييم البائع'}</span>
+                    <span>
+                      {order.sellerDeleted
+                        ? 'التقييم غير متاح'
+                        : (order.hasRatedSeller ? 'تم تقييم البائع ⭐' : 'تقييم البائع')}
+                    </span>
                   </button>
                 </div>
 

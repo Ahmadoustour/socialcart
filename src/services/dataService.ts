@@ -342,7 +342,7 @@ export async function toggleRemotePostLike(
   return result;
 }
 
-export async function deleteRemotePost(postId: string): Promise<void> {
+export async function deleteRemotePost(postId: string, requesterUserId?: string): Promise<void> {
   deletedPostIds.add(postId);
   bumpPostMutationEpoch();
 
@@ -355,7 +355,8 @@ export async function deleteRemotePost(postId: string): Promise<void> {
   }
 
   try {
-    await fetch(`/api/posts/${encodeURIComponent(postId)}`, { method: 'DELETE' });
+    const qs = requesterUserId ? `?requesterUserId=${encodeURIComponent(requesterUserId)}` : '';
+    await fetch(`/api/posts/${encodeURIComponent(postId)}${qs}`, { method: 'DELETE' });
   } catch (err) {
     console.warn('Notice: Server delete post:', err);
   } finally {
@@ -381,10 +382,9 @@ export async function syncRemoteAuthorProfile(params: {
       snap.forEach(d => {
         const data = d.data() as Post;
         const pUser = (data?.author?.username || '').replace(/^@/, '').toLowerCase().trim();
-        const isMatch =
-          (params.userId && (data.userId === params.userId || data.author?.id === params.userId)) ||
-          (cleanOld && pUser === cleanOld) ||
-          (cleanNew && pUser === cleanNew);
+        const isMatch = params.userId
+          ? (data.userId === params.userId || data.author?.id === params.userId)
+          : Boolean(cleanOld && pUser === cleanOld && !data.userId && !data.author?.id);
         if (isMatch) {
           updates.push(
             updateDoc(doc(db, 'posts', d.id), {
@@ -616,7 +616,7 @@ export async function saveRemoteProduct(product: Product): Promise<void> {
   }
 }
 
-export async function deleteRemoteProduct(productId: string): Promise<void> {
+export async function deleteRemoteProduct(productId: string, requesterUserId?: string): Promise<void> {
   deletedProductIds.add(productId);
   bumpProductMutationEpoch();
 
@@ -629,18 +629,20 @@ export async function deleteRemoteProduct(productId: string): Promise<void> {
   }
 
   try {
-    await fetch(`/api/products/${productId}`, { method: 'DELETE' });
+    const qs = requesterUserId ? `?requesterUserId=${encodeURIComponent(requesterUserId)}` : '';
+    await fetch(`/api/products/${encodeURIComponent(productId)}${qs}`, { method: 'DELETE' });
   } catch (err) {
     console.warn('Notice: Server delete product:', err);
   }
 }
 
-export async function deleteRemoteReview(productId: string, reviewId: string): Promise<void> {
+export async function deleteRemoteReview(productId: string, reviewId: string, requesterUserId?: string): Promise<void> {
   deletedReviewIds.add(reviewId);
   bumpProductMutationEpoch();
 
   try {
-    await fetch(`/api/products/${productId}/reviews/${reviewId}`, { method: 'DELETE' });
+    const qs = requesterUserId ? `?requesterUserId=${encodeURIComponent(requesterUserId)}` : '';
+    await fetch(`/api/products/${encodeURIComponent(productId)}/reviews/${encodeURIComponent(reviewId)}${qs}`, { method: 'DELETE' });
   } catch (err) {
     console.warn('Notice: Server delete review:', err);
   }
@@ -707,16 +709,16 @@ export async function fetchRemoteConversations(userId: string, username?: string
         snap.forEach(d => {
           const conv = d.data() as Conversation;
           if (!conv || !conv.id) return;
-          const participants = Array.isArray(conv.participants) 
-            ? conv.participants.map(p => (p || '').toLowerCase()) 
-            : [(conv.creatorUsername || '').toLowerCase(), (conv.participantUsername || '').toLowerCase()];
+          const hiddenFor = Array.isArray(conv.hiddenForUserIds) ? conv.hiddenForUserIds : [];
+          const deletedFor = Array.isArray(conv.deletedParticipantIds) ? conv.deletedParticipantIds : [];
+          if (hiddenFor.includes(userId) || deletedFor.includes(userId)) return;
+          if (conv.creatorDeleted && (conv.creatorId === userId || (!conv.creatorId && conv.userId === userId))) return;
+          if (conv.participantDeleted && conv.participantId === userId) return;
 
-          const isMatch = (cleanUser && participants.includes(cleanUser)) ||
+          const isMatch =
             conv.userId === userId ||
             conv.creatorId === userId ||
-            conv.participantId === userId ||
-            (cleanUser && conv.participantUsername?.toLowerCase() === cleanUser) ||
-            (cleanUser && conv.creatorUsername?.toLowerCase() === cleanUser);
+            conv.participantId === userId;
 
           if (isMatch) {
             firestoreConvs.push(conv);
@@ -793,12 +795,26 @@ export async function saveRemoteConversation(conv: Conversation): Promise<void> 
   }
 }
 
+export async function resolveRemoteUserId(username: string): Promise<string | null> {
+  const clean = (username || '').replace(/^@/, '').trim().toLowerCase();
+  if (!clean) return null;
+  try {
+    const res = await fetch(`/api/users/${encodeURIComponent(clean)}`);
+    if (!res.ok) return null;
+    const data = await res.json();
+    return typeof data?.id === 'string' && data.id.trim() ? data.id.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function sendRemoteMessage(
-  convId: string, 
-  message: Message, 
+  convId: string,
+  message: Message,
   unreadCountBy?: Record<string, number>,
-  conversation?: Conversation
-): Promise<void> {
+  conversation?: Conversation,
+  unreadCountById?: Record<string, number>
+): Promise<{ ok: boolean; status: number; error?: string }> {
   // 1. Firebase Firestore
   if (isFirebaseReady()) {
     try {
@@ -806,13 +822,17 @@ export async function sendRemoteMessage(
       const docSnap = await getDoc(convRef);
       if (docSnap.exists()) {
         const data = docSnap.data() as Conversation;
+        if (data.creatorDeleted || data.participantDeleted || (Array.isArray(data.deletedParticipantIds) && data.deletedParticipantIds.length > 0)) {
+          return { ok: false, status: 403, error: 'CONVERSATION_PARTICIPANT_DELETED' };
+        }
         const currentMessages = Array.isArray(data.messages) ? data.messages : [];
         const updatedMessages = [...currentMessages, message];
         await updateDoc(convRef, {
           messages: updatedMessages,
           lastMessage: message.text || (message.media?.length ? 'ملف وسائط مرفق' : ''),
           lastMessageTime: message.createdAt,
-          unreadCountBy: { ...(data.unreadCountBy || {}), ...unreadCountBy }
+          unreadCountBy: { ...(data.unreadCountBy || {}), ...unreadCountBy },
+          unreadCountById: { ...(data.unreadCountById || {}), ...unreadCountById }
         });
       } else if (conversation) {
         await setDoc(convRef, {
@@ -821,7 +841,8 @@ export async function sendRemoteMessage(
           messages: [message],
           lastMessage: message.text || (message.media?.length ? 'ملف وسائط مرفق' : ''),
           lastMessageTime: message.createdAt,
-          unreadCountBy: unreadCountBy || {}
+          unreadCountBy: unreadCountBy || {},
+          unreadCountById: unreadCountById || {}
         });
       }
     } catch (err) {
@@ -831,23 +852,28 @@ export async function sendRemoteMessage(
 
   // 2. Server API
   try {
-    await fetch(`/api/conversations/${convId}/messages`, {
+    const res = await fetch(`/api/conversations/${convId}/messages`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message, unreadCountBy, conversation })
+      body: JSON.stringify({ message, unreadCountBy, unreadCountById, conversation })
     });
-    // Trigger immediate local sync across active tabs and components
+    if (!res.ok) {
+      return { ok: false, status: res.status, error: 'SEND_FAILED' };
+    }
     try {
       window.dispatchEvent(new CustomEvent('socialcart_conversation_updated', { detail: { convId } }));
     } catch {}
+    return { ok: true, status: res.status };
   } catch (err) {
     console.warn('Notice: Server send message:', err);
+    return { ok: false, status: 0, error: 'NETWORK_ERROR' };
   }
 }
 
-export async function markRemoteConversationRead(convId: string, username: string): Promise<void> {
+export async function markRemoteConversationRead(convId: string, username: string, userId?: string): Promise<void> {
   const cleanU = (username || '').toLowerCase().trim().replace(/^@+/, '');
-  if (!cleanU) return;
+  const cleanId = (userId || '').trim();
+  if (!cleanU && !cleanId) return;
   const nowIso = new Date().toISOString();
 
   if (isFirebaseReady()) {
@@ -857,22 +883,38 @@ export async function markRemoteConversationRead(convId: string, username: strin
       if (snap.exists()) {
         const data = snap.data() as Conversation;
         const unreadBy = { ...(data.unreadCountBy || {}) };
-        unreadBy[cleanU] = 0;
+        const unreadById = { ...(data.unreadCountById || {}) };
         const lastReadAtBy = { ...(data.lastReadAtBy || {}) };
-        lastReadAtBy[cleanU] = nowIso;
+        const lastReadAtById = { ...(data.lastReadAtById || {}) };
+        if (cleanId) {
+          unreadById[cleanId] = 0;
+          lastReadAtById[cleanId] = nowIso;
+        }
+        const hasDeleted = Boolean(data.creatorDeleted || data.participantDeleted || (data.deletedParticipantIds && data.deletedParticipantIds.length > 0));
+        if (cleanU && !hasDeleted) {
+          unreadBy[cleanU] = 0;
+          lastReadAtBy[cleanU] = nowIso;
+        }
 
         const msgs = Array.isArray(data.messages) ? data.messages.map(m => {
-          const currentRead = Array.isArray(m.readBy) ? m.readBy : [];
-          if (!currentRead.includes(cleanU)) {
-            return { ...m, readBy: [...currentRead, cleanU] };
+          const next = { ...m };
+          if (cleanId) {
+            const ids = Array.isArray(m.readByIds) ? m.readByIds : [];
+            if (!ids.includes(cleanId)) next.readByIds = [...ids, cleanId];
           }
-          return m;
+          if (cleanU && !hasDeleted) {
+            const r = Array.isArray(m.readBy) ? m.readBy : [];
+            if (!r.includes(cleanU)) next.readBy = [...r, cleanU];
+          }
+          return next;
         }) : [];
 
         await updateDoc(convRef, {
           unreadCount: 0,
           unreadCountBy: unreadBy,
-          lastReadAtBy: lastReadAtBy,
+          unreadCountById: unreadById,
+          lastReadAtBy,
+          lastReadAtById,
           messages: msgs
         });
       }
@@ -883,7 +925,7 @@ export async function markRemoteConversationRead(convId: string, username: strin
     await fetch(`/api/conversations/${convId}/read`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: cleanU })
+      body: JSON.stringify({ userId: cleanId || undefined, username: cleanU })
     });
     try {
       window.dispatchEvent(new CustomEvent('socialcart_conversation_updated', { detail: { convId } }));
@@ -894,10 +936,12 @@ export async function markRemoteConversationRead(convId: string, username: strin
 export async function markRemoteConversationUnread(
   convId: string,
   username: string,
-  unreadCount: number
+  unreadCount: number,
+  userId?: string
 ): Promise<void> {
   const cleanU = (username || '').toLowerCase().trim().replace(/^@+/, '');
-  if (!cleanU) return;
+  const cleanId = (userId || '').trim();
+  if (!cleanU && !cleanId) return;
 
   if (isFirebaseReady()) {
     try {
@@ -905,10 +949,13 @@ export async function markRemoteConversationUnread(
       const snap = await getDoc(convRef);
       if (snap.exists()) {
         const data = snap.data() as Conversation;
-        const unreadBy = { ...(data.unreadCountBy || {}), [cleanU]: unreadCount };
+        const unreadById = cleanId ? { ...(data.unreadCountById || {}), [cleanId]: unreadCount } : data.unreadCountById;
+        const hasDeleted = Boolean(data.creatorDeleted || data.participantDeleted || (data.deletedParticipantIds && data.deletedParticipantIds.length > 0));
+        const unreadBy = (cleanU && !hasDeleted) ? { ...(data.unreadCountBy || {}), [cleanU]: unreadCount } : data.unreadCountBy;
         await updateDoc(convRef, {
           unreadCount,
-          unreadCountBy: unreadBy
+          unreadCountBy: unreadBy || {},
+          unreadCountById: unreadById || {}
         });
       }
     } catch {}
@@ -918,7 +965,7 @@ export async function markRemoteConversationUnread(
     await fetch(`/api/conversations/${convId}/unread`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: cleanU, unreadCount })
+      body: JSON.stringify({ userId: cleanId || undefined, username: cleanU, unreadCount })
     });
     try {
       window.dispatchEvent(new CustomEvent('socialcart_conversation_updated', { detail: { convId } }));
@@ -926,15 +973,17 @@ export async function markRemoteConversationUnread(
   } catch {}
 }
 
-export async function deleteRemoteConversation(convId: string): Promise<void> {
-  if (isFirebaseReady()) {
+export async function deleteRemoteConversation(convId: string, userId?: string): Promise<void> {
+  const cleanId = (userId || '').trim();
+  if (isFirebaseReady() && !cleanId) {
     try {
       await deleteDoc(doc(db, 'conversations', convId));
     } catch (err) {}
   }
 
   try {
-    await fetch(`/api/conversations/${convId}`, { method: 'DELETE' });
+    const qs = cleanId ? `?userId=${encodeURIComponent(cleanId)}` : '';
+    await fetch(`/api/conversations/${convId}${qs}`, { method: 'DELETE' });
   } catch (err) {}
 }
 
@@ -956,16 +1005,16 @@ export function subscribeToRemoteConversations(
           snap.forEach(d => {
             const conv = d.data() as Conversation;
             if (!conv || !conv.id) return;
-            const participants = Array.isArray(conv.participants)
-              ? conv.participants.map(p => (p || '').toLowerCase())
-              : [(conv.creatorUsername || '').toLowerCase(), (conv.participantUsername || '').toLowerCase()];
+            const hiddenFor = Array.isArray(conv.hiddenForUserIds) ? conv.hiddenForUserIds : [];
+            const deletedFor = Array.isArray(conv.deletedParticipantIds) ? conv.deletedParticipantIds : [];
+            if (hiddenFor.includes(userId) || deletedFor.includes(userId)) return;
+            if (conv.creatorDeleted && (conv.creatorId === userId || (!conv.creatorId && conv.userId === userId))) return;
+            if (conv.participantDeleted && conv.participantId === userId) return;
 
-            const isMatch = (cleanUser && participants.includes(cleanUser)) ||
+            const isMatch =
               conv.userId === userId ||
               conv.creatorId === userId ||
-              conv.participantId === userId ||
-              (cleanUser && conv.participantUsername?.toLowerCase() === cleanUser) ||
-              (cleanUser && conv.creatorUsername?.toLowerCase() === cleanUser);
+              conv.participantId === userId;
 
             if (isMatch) {
               list.push(conv);
@@ -1022,7 +1071,7 @@ export async function fetchRemoteOrders(userId: string, email?: string): Promise
       if (!snap.empty) {
         snap.forEach(d => {
           const o = d.data() as Order;
-          if (o && o.id && (o.buyerId === userId || (email && o.buyerEmail?.toLowerCase() === email.toLowerCase()))) {
+          if (o && o.id && o.buyerId === userId && !o.buyerDeleted) {
             firestoreOrders.push(o);
           }
         });

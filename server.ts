@@ -1536,12 +1536,10 @@ app.delete("/api/posts/:postId/comments/:commentId", (req, res) => {
       const currentComments = Array.isArray(posts[postIndex].comments) ? posts[postIndex].comments : [];
       const targetComment = currentComments.find((c: any) => c.id === commentId);
 
-      // Verify authorization: only the author of the comment can delete it when requester metadata is supplied
-      if (targetComment && (requesterUsername || requesterUserId)) {
-        const commentAuthorUsername = (targetComment.username || "").trim().toLowerCase();
+      // Verify authorization strictly by immutable userId (never by reusable username)
+      if (targetComment && (requesterUserId || requesterUsername)) {
         const commentAuthorUserId = (targetComment.userId || "").trim();
-        const isAuthor = (requesterUsername && commentAuthorUsername && requesterUsername === commentAuthorUsername) ||
-                         (requesterUserId && commentAuthorUserId && requesterUserId === commentAuthorUserId);
+        const isAuthor = Boolean(requesterUserId && commentAuthorUserId && requesterUserId === commentAuthorUserId);
         if (!isAuthor) {
           return res.status(403).json({ error: "Only the author of the comment can delete this comment" });
         }
@@ -1664,10 +1662,9 @@ app.post("/api/posts/sync-author", (req, res) => {
       const pAuthorId = (p.author?.id || "").trim();
       const pAuthorUser = (p.author?.username || "").replace(/^@/, "").toLowerCase().trim();
 
-      const isMatch =
-        (cleanId && (pUserId === cleanId || pAuthorId === cleanId)) ||
-        (cleanOld && pAuthorUser === cleanOld) ||
-        (cleanNew && pAuthorUser === cleanNew);
+      const isMatch = cleanId
+        ? (pUserId === cleanId || pAuthorId === cleanId)
+        : Boolean((cleanOld && pAuthorUser === cleanOld && !pUserId && !pAuthorId));
 
       if (!isMatch) return p;
 
@@ -1696,7 +1693,16 @@ app.post("/api/posts/sync-author", (req, res) => {
 app.delete("/api/posts/:id", (req, res) => {
   try {
     const { id } = req.params;
-    const posts = getPostsStore().filter(p => p.id !== id);
+    const requesterUserId = typeof req.query.requesterUserId === "string" ? req.query.requesterUserId.trim() : "";
+    const allPosts = getPostsStore();
+    const target = allPosts.find(p => p.id === id);
+    if (target && requesterUserId) {
+      const ownerId = (target.userId || target.author?.id || "").trim();
+      if (!ownerId || ownerId !== requesterUserId) {
+        return res.status(403).json({ error: "Only the author can delete this post" });
+      }
+    }
+    const posts = allPosts.filter(p => p.id !== id);
     savePostsStore(posts, true);
     res.json({ success: true, id });
   } catch (error: any) {
@@ -1753,7 +1759,15 @@ app.post("/api/products", (req, res) => {
 app.delete("/api/products/:id", (req, res) => {
   try {
     const { id } = req.params;
+    const requesterUserId = typeof req.query.requesterUserId === "string" ? req.query.requesterUserId.trim() : "";
     let products = readJsonFile<any[]>(PRODUCTS_FILE, []);
+    const target = products.find(p => p.id === id);
+    if (target && requesterUserId) {
+      const ownerId = (target.sellerId || "").trim();
+      if (!ownerId || ownerId !== requesterUserId) {
+        return res.status(403).json({ error: "Only the seller can delete this product" });
+      }
+    }
     products = products.filter(p => p.id !== id);
     writeJsonFile(PRODUCTS_FILE, products);
     res.json({ success: true, id });
@@ -1765,10 +1779,23 @@ app.delete("/api/products/:id", (req, res) => {
 app.delete("/api/products/:productId/reviews/:reviewId", (req, res) => {
   try {
     const { productId, reviewId } = req.params;
+    const requesterUserId = typeof req.query.requesterUserId === "string" ? req.query.requesterUserId.trim() : "";
     let products = readJsonFile<any[]>(PRODUCTS_FILE, []);
     const prodIndex = products.findIndex(p => p.id === productId);
     if (prodIndex >= 0) {
       const currentReviews = Array.isArray(products[prodIndex].reviews) ? products[prodIndex].reviews : [];
+      const targetRev = currentReviews.find((r: any) => r.id === reviewId);
+      if (targetRev && requesterUserId) {
+        const ownerId = (targetRev.buyerId || "").trim();
+        const sellerOwnerId = (products[prodIndex].sellerId || "").trim();
+        const isAllowed = Boolean(
+          (ownerId && ownerId === requesterUserId) ||
+          (sellerOwnerId && sellerOwnerId === requesterUserId)
+        );
+        if (!isAllowed) {
+          return res.status(403).json({ error: "Only the reviewer or seller can delete this review" });
+        }
+      }
       const updatedReviews = currentReviews.filter((r: any) => r.id !== reviewId);
       const reviewsCount = updatedReviews.length;
       const avgRating = reviewsCount > 0
@@ -1798,6 +1825,14 @@ function isEmailProviderConfigured(): boolean {
 // =======================================================
 // 7.5–8 Full Auth, Account Security, 2FA, Step-Up, WebAuthn & Users APIs
 // =======================================================
+const DELETED_ACCOUNT_LABEL = "الحساب محذوف";
+
+function formatDeletedDisplayName(name?: string, fallback?: string): string {
+  const base = String(name || fallback || "مستخدم").trim().replace(/^@+/, "");
+  if (base.includes(DELETED_ACCOUNT_LABEL)) return base;
+  return `${base} (${DELETED_ACCOUNT_LABEL})`;
+}
+
 registerAuthSecurityRoutes(app, {
   USERS_FILE,
   CARTS_FILE,
@@ -1813,22 +1848,216 @@ registerAuthSecurityRoutes(app, {
   getTrustedClientIp,
   isRequestHttps,
   isEmailProviderConfigured,
-  sendSystemEmail
+  sendSystemEmail,
+  onAccountDeleted: ({ id: deletedId, username: deletedUname, displayName: deletedDisplayName, email: deletedEmail, canonEmail }) => {
+    try {
+      // 1. Clear OTP cooldown map entries for deleted email
+      if (deletedEmail) lastOtpSentTimes.delete(deletedEmail);
+      if (canonEmail) lastOtpSentTimes.delete(canonEmail);
+      for (const key of Array.from(lastOtpSentTimes.keys())) {
+        const kl = key.toLowerCase();
+        if ((deletedEmail && kl === deletedEmail) || (canonEmail && kl === canonEmail)) {
+          lastOtpSentTimes.delete(key);
+        }
+      }
+
+      // 2. Delete user's posts and remove their comments & likes from remaining posts (sync memory cache + disk)
+      const currentPosts = [...getPostsStore()];
+      let postsChanged = false;
+      const nextPosts: any[] = [];
+      for (const p of currentPosts) {
+        if (!p) continue;
+        const pOwnerId = (p.userId || p.author?.id || "").trim();
+        if (pOwnerId && pOwnerId === deletedId) {
+          postsChanged = true;
+          continue; // Hard-delete posts owned by deleted account
+        }
+        let postMutated = false;
+        let nextComments = Array.isArray(p.comments) ? p.comments : [];
+        const filteredComments = nextComments.filter((c: any) => {
+          if (!c) return false;
+          const cUid = (c.userId || "").trim();
+          return !(cUid && cUid === deletedId);
+        });
+        if (filteredComments.length !== nextComments.length) {
+          nextComments = filteredComments;
+          postMutated = true;
+        }
+        let nextLikes = Array.isArray(p.likedUserIds) ? p.likedUserIds : [];
+        const filteredLikes = nextLikes.filter((uid: any) => String(uid || "").trim() !== deletedId);
+        if (filteredLikes.length !== nextLikes.length) {
+          nextLikes = filteredLikes;
+          postMutated = true;
+        }
+        if (postMutated) {
+          postsChanged = true;
+          nextPosts.push({
+            ...p,
+            comments: nextComments,
+            likedUserIds: nextLikes,
+            likesCount: nextLikes.length
+          });
+        } else {
+          nextPosts.push(p);
+        }
+      }
+      if (postsChanged) {
+        savePostsStore(nextPosts, true);
+      }
+
+      // 3. Delete user's products and their reviews on other products
+      const products = readJsonFile<any[]>(PRODUCTS_FILE, []);
+      const deletedProductIds = new Set<string>();
+      let productsChanged = false;
+      const nextProducts: any[] = [];
+      for (const prod of products) {
+        if (!prod) continue;
+        if (prod.sellerId && prod.sellerId === deletedId) {
+          if (prod.id) deletedProductIds.add(String(prod.id));
+          productsChanged = true;
+          continue;
+        }
+        let prodMutated = false;
+        const curReviews = Array.isArray(prod.reviews) ? prod.reviews : [];
+        const filteredReviews = curReviews.filter((r: any) => {
+          if (!r) return false;
+          const rBuyerId = (r.buyerId || "").trim();
+          return !(rBuyerId && rBuyerId === deletedId);
+        });
+        let updatedProd = prod;
+        if (filteredReviews.length !== curReviews.length) {
+          prodMutated = true;
+          const reviewsCount = filteredReviews.length;
+          const avgRating = reviewsCount > 0
+            ? Number((filteredReviews.reduce((acc: number, r: any) => acc + Number(r.rating || 0), 0) / reviewsCount).toFixed(1))
+            : 0;
+          updatedProd = {
+            ...prod,
+            rating: avgRating,
+            reviews: filteredReviews,
+            seller: prod.seller ? { ...prod.seller, reviewsCount, rating: avgRating } : prod.seller
+          };
+        }
+        if (Array.isArray(updatedProd.likedUserIds) && updatedProd.likedUserIds.includes(deletedId)) {
+          prodMutated = true;
+          const nextLiked = updatedProd.likedUserIds.filter((uid: any) => String(uid || "").trim() !== deletedId);
+          updatedProd = { ...updatedProd, likedUserIds: nextLiked, likesCount: nextLiked.length };
+        }
+        if (prodMutated) productsChanged = true;
+        nextProducts.push(updatedProd);
+      }
+      if (productsChanged) {
+        writeJsonFile(PRODUCTS_FILE, nextProducts);
+      }
+
+      // 4. Remove deleted seller's products from ALL other users' carts
+      if (deletedProductIds.size > 0) {
+        const carts = readJsonFile<Record<string, any[]>>(CARTS_FILE, {});
+        let otherCartsChanged = false;
+        for (const k of Object.keys(carts)) {
+          const items = carts[k];
+          if (!Array.isArray(items)) continue;
+          const cleaned = items.filter((it: any) => !it?.product?.id || !deletedProductIds.has(String(it.product.id)));
+          if (cleaned.length !== items.length) {
+            carts[k] = cleaned;
+            otherCartsChanged = true;
+          }
+        }
+        if (otherCartsChanged) writeJsonFile(CARTS_FILE, carts);
+      }
+
+      // 5. Preserve orders for the other party with "الحساب محذوف" label; delete only if both parties deleted
+      const orders = readJsonFile<any[]>(ORDERS_FILE, []);
+      let ordersChanged = false;
+      const nextOrders: any[] = [];
+      for (const o of orders) {
+        if (!o) continue;
+        let updated = { ...o };
+        let touched = false;
+        const isBuyer = Boolean(o.buyerId && o.buyerId === deletedId);
+        const isSeller = Boolean(
+          (o.sellerId && o.sellerId === deletedId) ||
+          (!o.sellerId && o.productId && deletedProductIds.has(String(o.productId)))
+        );
+        if (isBuyer) {
+          touched = true;
+          updated.buyerDeleted = true;
+          updated.buyerEmail = "";
+          updated.buyerDisplayName = formatDeletedDisplayName(o.buyerDisplayName || o.buyerUsername || deletedDisplayName, deletedUname);
+        }
+        if (isSeller) {
+          touched = true;
+          updated.sellerDeleted = true;
+          updated.sellerDisplayName = formatDeletedDisplayName(o.sellerDisplayName || o.sellerUsername || deletedDisplayName, deletedUname);
+        }
+        if (touched) {
+          ordersChanged = true;
+          if (updated.buyerDeleted && updated.sellerDeleted) {
+            continue; // Both parties deleted -> remove order permanently
+          }
+          nextOrders.push(updated);
+        } else {
+          nextOrders.push(o);
+        }
+      }
+      if (ordersChanged) {
+        writeJsonFile(ORDERS_FILE, nextOrders);
+      }
+
+      // 6. Preserve conversations for the other party, mark deleted side with "الحساب محذوف", freeze future sends
+      const convs = readJsonFile<any[]>(CONVERSATIONS_FILE, []);
+      let convsChanged = false;
+      const nextConvs: any[] = [];
+      for (const c of convs) {
+        if (!c) continue;
+        const isCreator = Boolean((c.creatorId && c.creatorId === deletedId) || (c.userId && c.userId === deletedId && !c.creatorId));
+        const isParticipant = Boolean(c.participantId && c.participantId === deletedId);
+        if (!isCreator && !isParticipant) {
+          nextConvs.push(c);
+          continue;
+        }
+        convsChanged = true;
+        const deletedIds = Array.from(new Set([...(Array.isArray(c.deletedParticipantIds) ? c.deletedParticipantIds : []), deletedId]));
+        const updated: any = {
+          ...c,
+          deletedParticipantIds: deletedIds
+        };
+        if (isCreator) {
+          updated.creatorDeleted = true;
+          updated.creatorDisplayName = formatDeletedDisplayName(c.creatorDisplayName || deletedDisplayName, c.creatorUsername || deletedUname);
+        }
+        if (isParticipant) {
+          updated.participantDeleted = true;
+          updated.participantDisplayName = formatDeletedDisplayName(c.participantDisplayName || deletedDisplayName, c.participantUsername || deletedUname);
+        }
+        if (updated.creatorDeleted && updated.participantDeleted) {
+          continue; // Both parties deleted -> remove conversation permanently
+        }
+        nextConvs.push(updated);
+      }
+      if (convsChanged) {
+        writeJsonFile(CONVERSATIONS_FILE, nextConvs);
+      }
+    } catch (err: any) {
+      console.error("Account deletion cascade error:", err?.message || err);
+    }
+  }
 });
 
 
-// 9. Orders Persistence APIs
+// 9. Orders Persistence APIs (strict immutable userId isolation for buyerId & sellerId)
 app.get(["/api/orders", "/orders"], (req, res) => {
-  const { userId, buyerId } = req.query;
+  const { userId, buyerId, sellerId } = req.query;
   const orders = readJsonFile<any[]>(ORDERS_FILE, []);
-  const targetUser = (userId || buyerId) as string | undefined;
-  if (targetUser) {
-    const clean = targetUser.toLowerCase();
-    const filtered = orders.filter(o => 
-      (o.buyerId && o.buyerId.toLowerCase() === clean) ||
-      (o.buyerEmail && o.buyerEmail.toLowerCase() === clean) ||
-      (o.buyerUsername && o.buyerUsername.toLowerCase() === clean)
-    );
+  const targetSeller = typeof sellerId === "string" ? sellerId.trim() : "";
+  const targetBuyer = typeof (buyerId || userId) === "string" ? String(buyerId || userId).trim() : "";
+
+  if (targetSeller) {
+    const filtered = orders.filter(o => o && o.sellerId === targetSeller && !o.sellerDeleted);
+    return res.json(filtered);
+  }
+  if (targetBuyer) {
+    const filtered = orders.filter(o => o && o.buyerId === targetBuyer && !o.buyerDeleted);
     return res.json(filtered);
   }
   res.json(orders);
@@ -1847,7 +2076,18 @@ app.post(["/api/orders", "/orders"], (req, res) => {
       if (!newOrder || !newOrder.id) return;
       const idx = orders.findIndex(o => o.id === newOrder.id);
       if (idx >= 0) {
-        orders[idx] = { ...orders[idx], ...newOrder };
+        const existing = orders[idx];
+        // Never allow client updates to clear deletion markers or hijack ownership
+        orders[idx] = {
+          ...existing,
+          ...newOrder,
+          buyerId: existing.buyerId || newOrder.buyerId,
+          sellerId: existing.sellerId || newOrder.sellerId,
+          buyerDeleted: Boolean(existing.buyerDeleted || newOrder.buyerDeleted),
+          sellerDeleted: Boolean(existing.sellerDeleted || newOrder.sellerDeleted),
+          buyerDisplayName: existing.buyerDeleted ? existing.buyerDisplayName : (newOrder.buyerDisplayName ?? existing.buyerDisplayName),
+          sellerDisplayName: existing.sellerDeleted ? existing.sellerDisplayName : (newOrder.sellerDisplayName ?? existing.sellerDisplayName)
+        };
       } else {
         orders.unshift(newOrder);
       }
@@ -1892,85 +2132,83 @@ app.post(["/api/cart", "/cart"], (req, res) => {
   }
 });
 
-// 10. Conversations & Messages Persistence APIs
+// 10. Conversations & Messages Persistence APIs (strict userId isolation, zero deleted-account re-linking)
+function hasDeletedParticipant(conv: any): boolean {
+  if (!conv) return false;
+  return Boolean(
+    conv.creatorDeleted ||
+    conv.participantDeleted ||
+    (Array.isArray(conv.deletedParticipantIds) && conv.deletedParticipantIds.length > 0)
+  );
+}
+
+function sameActiveIdPair(c: any, idA: string, idB: string): boolean {
+  if (!c || !idA || !idB || hasDeletedParticipant(c)) return false;
+  const c1 = String(c.creatorId || c.userId || "").trim();
+  const c2 = String(c.participantId || "").trim();
+  if (!c1 || !c2) return false;
+  return (c1 === idA && c2 === idB) || (c1 === idB && c2 === idA);
+}
+
 app.get(["/api/conversations", "/conversations"], (req, res) => {
   try {
     const { userId, username } = req.query;
-    let convs = readJsonFile<any[]>(CONVERSATIONS_FILE, []);
-
-    // 1. Automatically consolidate any legacy duplicate conversations between the same two users
-    const consolidatedMap = new Map<string, any>();
-    convs.forEach(c => {
-      if (!c || !c.id) return;
-      const u1 = (c.creatorUsername || "").trim().toLowerCase().replace(/^@/, "");
-      const u2 = (c.participantUsername || "").trim().toLowerCase().replace(/^@/, "");
-      const type = c.type || "social";
-      const relProd = (c.relatedProductTitle || "").trim().toLowerCase();
-      // Canonical key for pairwise conversation
-      const pairKey = [u1, u2].sort().join("::") + `::${type}` + (type === "market" && relProd ? `::${relProd}` : "");
-
-      if (!consolidatedMap.has(pairKey)) {
-        consolidatedMap.set(pairKey, { ...c });
-      } else {
-        const existing = consolidatedMap.get(pairKey);
-        // Merge messages without duplicates
-        const msgMap = new Map<string, any>();
-        (existing.messages || []).forEach((m: any) => { if (m && m.id) msgMap.set(m.id, m); });
-        (c.messages || []).forEach((m: any) => { if (m && m.id) msgMap.set(m.id, m); });
-        const mergedMsgs = Array.from(msgMap.values()).sort((a, b) => 
-          new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
-        );
-        const lastM = mergedMsgs.length > 0 ? mergedMsgs[mergedMsgs.length - 1] : null;
-        existing.messages = mergedMsgs;
-        if (lastM) {
-          existing.lastMessage = lastM.text || (lastM.media?.length ? "ملف وسائط مرفق" : "");
-          existing.lastMessageTime = lastM.createdAt;
-        }
-        existing.unreadCountBy = { ...(existing.unreadCountBy || {}), ...(c.unreadCountBy || {}) };
-        consolidatedMap.set(pairKey, existing);
-      }
-    });
-
-    convs = Array.from(consolidatedMap.values());
-    writeJsonFile(CONVERSATIONS_FILE, convs);
+    const convs = readJsonFile<any[]>(CONVERSATIONS_FILE, []);
 
     if (userId || username) {
       const cleanUser = typeof username === "string" ? username.trim().toLowerCase().replace(/^@/, "") : "";
       const cleanId = typeof userId === "string" ? userId.trim() : "";
+
       const filtered = convs.filter(c => {
         if (!c || !c.id) return false;
-        const participants = Array.isArray(c.participants) ? c.participants.map((p: string) => (p || "").toLowerCase().replace(/^@/, "")) : [];
-        const isPart = cleanUser && (
-          participants.includes(cleanUser) ||
-          (c.participantUsername && c.participantUsername.toLowerCase().replace(/^@/, "") === cleanUser) ||
-          (c.creatorUsername && c.creatorUsername.toLowerCase().replace(/^@/, "") === cleanUser)
-        );
-        const isId = cleanId && (
-          c.userId === cleanId || 
-          c.creatorId === cleanId || 
-          c.participantId === cleanId ||
-          c.participantId === `usr_${cleanUser}`
-        );
-        return Boolean(isPart || isId);
+        const hiddenFor = Array.isArray(c.hiddenForUserIds) ? c.hiddenForUserIds : [];
+        const deletedFor = Array.isArray(c.deletedParticipantIds) ? c.deletedParticipantIds : [];
+
+        if (cleanId) {
+          // Strict immutable userId matching — NEVER falls back to reusable username or fake usr_<username>
+          if (hiddenFor.includes(cleanId) || deletedFor.includes(cleanId)) return false;
+          if (c.creatorDeleted && (c.creatorId === cleanId || (!c.creatorId && c.userId === cleanId))) return false;
+          if (c.participantDeleted && c.participantId === cleanId) return false;
+          return Boolean(
+            c.userId === cleanId ||
+            c.creatorId === cleanId ||
+            c.participantId === cleanId
+          );
+        }
+
+        // Legacy username-only lookup: NEVER return conversations belonging to a deleted side
+        if (cleanUser) {
+          const creatorU = (c.creatorUsername || "").toLowerCase().replace(/^@/, "");
+          const participantU = (c.participantUsername || "").toLowerCase().replace(/^@/, "");
+          const matchCreator = !c.creatorDeleted && creatorU === cleanUser;
+          const matchParticipant = !c.participantDeleted && participantU === cleanUser;
+          return Boolean(matchCreator || matchParticipant);
+        }
+
+        return false;
       }).map(c => {
-        // Return caller's actual unread count specifically for this recipient
         let userUnread = 0;
-        if (cleanUser && c.unreadCountBy && typeof c.unreadCountBy[cleanUser] === "number") {
+        if (cleanId && c.unreadCountById && typeof c.unreadCountById[cleanId] === "number") {
+          userUnread = Math.max(0, c.unreadCountById[cleanId]);
+        } else if (!hasDeletedParticipant(c) && cleanUser && c.unreadCountBy && typeof c.unreadCountBy[cleanUser] === "number") {
           userUnread = Math.max(0, c.unreadCountBy[cleanUser]);
-        } else if (Array.isArray(c.messages) && cleanUser) {
+        } else if (Array.isArray(c.messages)) {
           userUnread = c.messages.filter((m: any) => {
             if (!m) return false;
+            if (cleanId) {
+              if (m.senderId && m.senderId === cleanId) return false;
+              const readIds = Array.isArray(m.readByIds) ? m.readByIds : [];
+              return !readIds.includes(cleanId);
+            }
             const sender = (m.senderUsername || "").toLowerCase().trim().replace(/^@+/, "");
-            if (sender === cleanUser) return false;
+            if (cleanUser && sender === cleanUser) return false;
             const readList = Array.isArray(m.readBy) ? m.readBy.map((u: string) => (u || "").toLowerCase().trim().replace(/^@+/, "")) : [];
-            return !readList.includes(cleanUser);
+            return cleanUser ? !readList.includes(cleanUser) : true;
           }).length;
         }
-        return {
-          ...c,
-          unreadCount: userUnread
-        };
+        return { ...c, unreadCount: userUnread };
       });
+
       return res.json(filtered);
     }
     res.json(convs);
@@ -1986,35 +2224,36 @@ app.post(["/api/conversations", "/conversations"], (req, res) => {
       return res.status(400).json({ error: "Invalid conversation data" });
     }
     const convs = readJsonFile<any[]>(CONVERSATIONS_FILE, []);
-    const cleanU1 = (conv.creatorUsername || "").toLowerCase().trim().replace(/^@/, "");
-    const cleanU2 = (conv.participantUsername || "").toLowerCase().trim().replace(/^@/, "");
+    const incomingId1 = String(conv.creatorId || conv.userId || "").trim();
+    const incomingId2 = String(conv.participantId || "").trim();
     const targetType = conv.type || "social";
     const productTitle = (conv.relatedProductTitle || "").trim().toLowerCase();
 
-    // Check by ID or pairwise participants to prevent duplicate split chats
+    // Match ONLY by exact ID or by exact active (non-deleted) immutable userId pair
     let existingIndex = convs.findIndex(c => c.id === conv.id);
-    if (existingIndex < 0 && cleanU1 && cleanU2) {
+    if (existingIndex < 0 && incomingId1 && incomingId2) {
       existingIndex = convs.findIndex(c => {
         if (c.type !== targetType) return false;
-        const cu1 = (c.creatorUsername || "").toLowerCase().trim().replace(/^@/, "");
-        const cu2 = (c.participantUsername || "").toLowerCase().trim().replace(/^@/, "");
-        const parts = Array.isArray(c.participants) ? c.participants.map((p: string) => (p || "").toLowerCase().trim().replace(/^@/, "")) : [];
-        const isPair = (cu1 === cleanU1 && cu2 === cleanU2) || (cu1 === cleanU2 && cu2 === cleanU1) ||
-                       (parts.includes(cleanU1) && parts.includes(cleanU2));
+        if (!sameActiveIdPair(c, incomingId1, incomingId2)) return false;
         if (targetType === "market" && productTitle) {
-          return isPair && (c.relatedProductTitle || "").toLowerCase().trim() === productTitle;
+          return (c.relatedProductTitle || "").toLowerCase().trim() === productTitle;
         }
-        return isPair;
+        return true;
       });
     }
 
     if (existingIndex >= 0) {
       const existing = convs[existingIndex];
-      // Merge messages without duplicates
+      if (hasDeletedParticipant(existing)) {
+        return res.status(409).json({
+          error: "CONVERSATION_PARTICIPANT_DELETED",
+          message: "لا يمكن تعديل هذه المحادثة أو إرسال رسائل جديدة لأن حساب الطرف الآخر محذوف."
+        });
+      }
       const msgMap = new Map<string, any>();
       (existing.messages || []).forEach((m: any) => { if (m && m.id) msgMap.set(m.id, m); });
       (conv.messages || []).forEach((m: any) => { if (m && m.id) msgMap.set(m.id, m); });
-      const mergedMsgs = Array.from(msgMap.values()).sort((a, b) => 
+      const mergedMsgs = Array.from(msgMap.values()).sort((a, b) =>
         new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
       );
       const lastMsg = mergedMsgs.length > 0 ? mergedMsgs[mergedMsgs.length - 1] : null;
@@ -2022,18 +2261,27 @@ app.post(["/api/conversations", "/conversations"], (req, res) => {
       convs[existingIndex] = {
         ...existing,
         ...conv,
-        id: existing.id, // Preserve existing ID
+        id: existing.id,
+        creatorId: existing.creatorId || conv.creatorId,
+        participantId: existing.participantId || conv.participantId,
         messages: mergedMsgs,
         lastMessage: lastMsg ? (lastMsg.text || (lastMsg.media?.length ? "ملف وسائط مرفق" : "")) : existing.lastMessage,
         lastMessageTime: lastMsg ? lastMsg.createdAt : existing.lastMessageTime,
-        unreadCountBy: { ...(existing.unreadCountBy || {}), ...(conv.unreadCountBy || {}) }
+        unreadCountBy: { ...(existing.unreadCountBy || {}), ...(conv.unreadCountBy || {}) },
+        unreadCountById: { ...(existing.unreadCountById || {}), ...(conv.unreadCountById || {}) }
       };
       writeJsonFile(CONVERSATIONS_FILE, convs);
       return res.json(convs[existingIndex]);
     } else {
-      convs.unshift(conv);
+      const created = {
+        ...conv,
+        creatorDeleted: false,
+        participantDeleted: false,
+        deletedParticipantIds: []
+      };
+      convs.unshift(created);
       writeJsonFile(CONVERSATIONS_FILE, convs);
-      return res.json(conv);
+      return res.json(created);
     }
   } catch (error: any) {
     res.status(500).json({ error: error.message || "Failed to persist conversation" });
@@ -2043,29 +2291,32 @@ app.post(["/api/conversations", "/conversations"], (req, res) => {
 app.post(["/api/conversations/:id/messages", "/conversations/:id/messages"], (req, res) => {
   try {
     const { id } = req.params;
-    const { message, unreadCountBy, conversation } = req.body;
+    const { message, unreadCountBy, unreadCountById, conversation } = req.body;
     if (!message || !message.id) {
       return res.status(400).json({ error: "Invalid message data" });
     }
     const convs = readJsonFile<any[]>(CONVERSATIONS_FILE, []);
     let existingIndex = convs.findIndex(c => c.id === id);
 
-    // Fallback: If not found by ID, look up by conversation participants if provided
+    // Fallback: match ONLY by active (non-deleted) immutable userId pair — never by reusable username
     if (existingIndex < 0 && conversation) {
-      const cleanU1 = (conversation.creatorUsername || "").toLowerCase().trim().replace(/^@/, "");
-      const cleanU2 = (conversation.participantUsername || "").toLowerCase().trim().replace(/^@/, "");
-      if (cleanU1 && cleanU2) {
-        existingIndex = convs.findIndex(c => {
-          if (c.type !== conversation.type) return false;
-          const cu1 = (c.creatorUsername || "").toLowerCase().trim().replace(/^@/, "");
-          const cu2 = (c.participantUsername || "").toLowerCase().trim().replace(/^@/, "");
-          return (cu1 === cleanU1 && cu2 === cleanU2) || (cu1 === cleanU2 && cu2 === cleanU1);
-        });
+      const id1 = String(conversation.creatorId || conversation.userId || "").trim();
+      const id2 = String(conversation.participantId || "").trim();
+      if (id1 && id2) {
+        existingIndex = convs.findIndex(c =>
+          c.type === conversation.type && sameActiveIdPair(c, id1, id2)
+        );
       }
     }
 
     if (existingIndex >= 0) {
       const conv = convs[existingIndex];
+      if (hasDeletedParticipant(conv)) {
+        return res.status(403).json({
+          error: "CONVERSATION_PARTICIPANT_DELETED",
+          message: "لا يمكن إرسال رسائل في هذه المحادثة لأن حساب الطرف الآخر محذوف."
+        });
+      }
       conv.messages = Array.isArray(conv.messages) ? conv.messages : [];
       if (!conv.messages.some((m: any) => m.id === message.id)) {
         conv.messages.push(message);
@@ -2077,20 +2328,26 @@ app.post(["/api/conversations/:id/messages", "/conversations/:id/messages"], (re
       if (unreadCountBy) {
         conv.unreadCountBy = { ...(conv.unreadCountBy || {}), ...unreadCountBy };
       }
+      if (unreadCountById) {
+        conv.unreadCountById = { ...(conv.unreadCountById || {}), ...unreadCountById };
+      }
       convs[existingIndex] = conv;
       writeJsonFile(CONVERSATIONS_FILE, convs);
       return res.json(conv);
     }
 
-    // Fallback if not found: create conversation so message is NEVER lost
     if (conversation) {
       const newConv = {
         ...conversation,
         id,
+        creatorDeleted: false,
+        participantDeleted: false,
+        deletedParticipantIds: [],
         messages: [message],
         lastMessage: message.text || (message.media?.length ? "ملف وسائط مرفق" : ""),
         lastMessageTime: message.createdAt || new Date().toISOString(),
-        unreadCountBy: unreadCountBy || {}
+        unreadCountBy: unreadCountBy || {},
+        unreadCountById: unreadCountById || {}
       };
       convs.unshift(newConv);
       writeJsonFile(CONVERSATIONS_FILE, convs);
@@ -2106,14 +2363,25 @@ app.post(["/api/conversations/:id/messages", "/conversations/:id/messages"], (re
 app.put(["/api/conversations/:id/read", "/conversations/:id/read"], (req, res) => {
   try {
     const { id } = req.params;
-    const { username } = req.body;
+    const { userId, username } = req.body || {};
     const convs = readJsonFile<any[]>(CONVERSATIONS_FILE, []);
     const existingIndex = convs.findIndex(c => c.id === id);
     if (existingIndex >= 0) {
       const conv = convs[existingIndex];
+      const cleanId = typeof userId === "string" ? userId.trim() : "";
       const cleanU = (username || "").toLowerCase().trim().replace(/^@+/, "");
       const nowIso = new Date().toISOString();
-      if (cleanU) {
+      if (cleanId) {
+        conv.unreadCountById = { ...(conv.unreadCountById || {}), [cleanId]: 0 };
+        conv.lastReadAtById = { ...(conv.lastReadAtById || {}), [cleanId]: nowIso };
+        if (Array.isArray(conv.messages)) {
+          conv.messages = conv.messages.map((m: any) => {
+            const currentReadIds = Array.isArray(m.readByIds) ? m.readByIds : [];
+            return currentReadIds.includes(cleanId) ? m : { ...m, readByIds: [...currentReadIds, cleanId] };
+          });
+        }
+      }
+      if (cleanU && !hasDeletedParticipant(conv)) {
         conv.unreadCountBy = { ...(conv.unreadCountBy || {}), [cleanU]: 0 };
         conv.lastReadAtBy = { ...(conv.lastReadAtBy || {}), [cleanU]: nowIso };
         if (Array.isArray(conv.messages)) {
@@ -2140,15 +2408,30 @@ app.put(["/api/conversations/:id/read", "/conversations/:id/read"], (req, res) =
 app.put(["/api/conversations/:id/unread", "/conversations/:id/unread"], (req, res) => {
   try {
     const { id } = req.params;
-    const { username, unreadCount } = req.body || {};
+    const { userId, username, unreadCount } = req.body || {};
     const convs = readJsonFile<any[]>(CONVERSATIONS_FILE, []);
     const existingIndex = convs.findIndex(c => c.id === id);
     if (existingIndex >= 0) {
       const conv = convs[existingIndex];
+      const cleanId = typeof userId === "string" ? userId.trim() : "";
       const cleanU = (username || "").toLowerCase().trim().replace(/^@+/, "");
       const targetCount = Math.max(0, Number(unreadCount ?? 1));
       const nowIso = new Date().toISOString();
-      if (cleanU) {
+      if (cleanId) {
+        conv.unreadCountById = { ...(conv.unreadCountById || {}), [cleanId]: targetCount };
+        if (targetCount === 0) {
+          conv.lastReadAtById = { ...(conv.lastReadAtById || {}), [cleanId]: nowIso };
+          if (Array.isArray(conv.messages)) {
+            conv.messages = conv.messages.map((m: any) => {
+              const currentReadIds = Array.isArray(m.readByIds) ? m.readByIds : [];
+              return currentReadIds.includes(cleanId) ? m : { ...m, readByIds: [...currentReadIds, cleanId] };
+            });
+          }
+        } else if (conv.lastReadAtById && cleanId in conv.lastReadAtById) {
+          delete conv.lastReadAtById[cleanId];
+        }
+      }
+      if (cleanU && !hasDeletedParticipant(conv)) {
         conv.unreadCountBy = { ...(conv.unreadCountBy || {}), [cleanU]: targetCount };
         if (targetCount === 0) {
           conv.lastReadAtBy = { ...(conv.lastReadAtBy || {}), [cleanU]: nowIso };
@@ -2158,10 +2441,8 @@ app.put(["/api/conversations/:id/unread", "/conversations/:id/unread"], (req, re
               return currentRead.includes(cleanU) ? m : { ...m, readBy: [...currentRead, cleanU] };
             });
           }
-        } else {
-          if (conv.lastReadAtBy && cleanU in conv.lastReadAtBy) {
-            delete conv.lastReadAtBy[cleanU];
-          }
+        } else if (conv.lastReadAtBy && cleanU in conv.lastReadAtBy) {
+          delete conv.lastReadAtBy[cleanU];
         }
       }
       conv.unreadCount = targetCount;
@@ -2178,7 +2459,27 @@ app.put(["/api/conversations/:id/unread", "/conversations/:id/unread"], (req, re
 app.delete(["/api/conversations/:id", "/conversations/:id"], (req, res) => {
   try {
     const { id } = req.params;
+    const requesterUserId = typeof req.query.userId === "string"
+      ? req.query.userId.trim()
+      : (typeof req.body?.userId === "string" ? req.body.userId.trim() : "");
     let convs = readJsonFile<any[]>(CONVERSATIONS_FILE, []);
+    if (requesterUserId) {
+      const idx = convs.findIndex(c => c.id === id);
+      if (idx >= 0) {
+        const conv = convs[idx];
+        const hiddenFor = Array.from(new Set([...(Array.isArray(conv.hiddenForUserIds) ? conv.hiddenForUserIds : []), requesterUserId]));
+        const deletedFor = Array.isArray(conv.deletedParticipantIds) ? conv.deletedParticipantIds : [];
+        const creatorRemoved = Boolean(conv.creatorDeleted || (conv.creatorId && (hiddenFor.includes(conv.creatorId) || deletedFor.includes(conv.creatorId))));
+        const participantRemoved = Boolean(conv.participantDeleted || (conv.participantId && (hiddenFor.includes(conv.participantId) || deletedFor.includes(conv.participantId))));
+        if (creatorRemoved && participantRemoved) {
+          convs.splice(idx, 1);
+        } else {
+          convs[idx] = { ...conv, hiddenForUserIds: hiddenFor };
+        }
+        writeJsonFile(CONVERSATIONS_FILE, convs);
+        return res.json({ success: true, id, hiddenForUser: requesterUserId });
+      }
+    }
     convs = convs.filter(c => c.id !== id);
     writeJsonFile(CONVERSATIONS_FILE, convs);
     res.json({ success: true, id });

@@ -69,6 +69,7 @@ export interface Post {
 
 export interface SellerReview {
   id: string;
+  buyerId?: string;
   buyerUsername: string;
   buyerAvatar: string;
   rating: number; // 1 to 5
@@ -119,11 +120,15 @@ export interface Order {
   productTitle: string;
   productImage: string;
   category: string;
+  sellerId?: string;
   sellerUsername: string;
   sellerDisplayName: string;
+  sellerDeleted?: boolean;
   buyerId?: string;
   buyerUsername?: string;
+  buyerDisplayName?: string;
   buyerEmail?: string;
+  buyerDeleted?: boolean;
   unitPrice: number;
   quantity: number;
   totalPaid: number;
@@ -145,6 +150,7 @@ export interface Message {
   createdAt: string;
   isMe: boolean;
   readBy?: string[];
+  readByIds?: string[];
 }
 
 export interface Conversation {
@@ -154,10 +160,14 @@ export interface Conversation {
   creatorUsername?: string;
   creatorDisplayName?: string;
   creatorAvatar?: string;
+  creatorDeleted?: boolean;
   participantId: string;
   participantUsername: string;
   participantDisplayName: string;
   participantAvatar: string;
+  participantDeleted?: boolean;
+  deletedParticipantIds?: string[];
+  hiddenForUserIds?: string[];
   participants?: string[];
   isVerified: boolean;
   type: 'social' | 'market';
@@ -166,7 +176,9 @@ export interface Conversation {
   lastMessageTime: string;
   unreadCount: number;
   unreadCountBy?: Record<string, number>;
+  unreadCountById?: Record<string, number>;
   lastReadAtBy?: Record<string, string>;
+  lastReadAtById?: Record<string, string>;
   messages: Message[];
 }
 
@@ -185,6 +197,8 @@ export interface NotificationItem {
 export interface DisputeReport {
   id: string;
   orderId?: string;
+  reporterId?: string;
+  sellerId?: string;
   sellerUsername: string;
   productTitle?: string;
   reason: string;

@@ -2844,6 +2844,209 @@ async function main() {
     } finally {
       await esBot.stop();
     }
+
+    // 7.cascade-del-anti-relink: Complete deletion cascade, cross-party preservation («الحساب محذوف»),
+    // frozen conversation lock (403), secondary keyring deletion, and same username/email re-registration isolation
+    const esCas = startServerInstance({ port: 3206, env: { NODE_ENV: 'development', TRUST_PROXY: 'true', LIVE_TEST_BOT_SECRET: TEST_SECRET } });
+    try {
+      await waitForHealth(esCas.base);
+      const casUname = `cas_a_${runId}`;
+      const casEmail = `cas_a_${runId}@gmail.com`;
+      const casA = await registerApiUser(esCas.base, { displayName: 'CasUserA', username: casUname, email: casEmail, password: 'CasA#StrongPass1' });
+      const casB = await registerApiUser(esCas.base, { displayName: 'CasUserB', username: `cas_b_${runId}`, email: `cas_b_${runId}@gmail.com`, password: 'CasB#StrongPass1' });
+      const casC = await registerApiUser(esCas.base, { displayName: 'CasUserC', username: `cas_c_${runId}`, email: `cas_c_${runId}@gmail.com`, password: 'CasC#StrongPass1' });
+
+      // Seed A's post, B's post (+ A's comment & like on B's post), A's product, B's product (+ A's review on B's product),
+      // B's cart containing A's product, two orders (B buys from A, A buys from B), and A<->B conversation
+      const aPostId = `post_cas_a_${runId}`;
+      const bPostId = `post_cas_b_${runId}`;
+      const aCommentId = `cmt_cas_a_${runId}`;
+      const aProdId = `prod_cas_a_${runId}`;
+      const bProdId = `prod_cas_b_${runId}`;
+      const aRevId = `rev_cas_a_${runId}`;
+      const orderBFromA = `ord_ba_${runId}`;
+      const orderAFromB = `ord_ab_${runId}`;
+      const convAB = `conv_ab_${runId}`;
+      const nowIso = new Date().toISOString();
+
+      await req(esCas.base, 'POST', '/api/posts', {
+        id: aPostId, userId: casA.user.id, author: { id: casA.user.id, username: casUname, displayName: 'CasUserA' },
+        title: 'Post A', description: 'Owned by A', createdAt: nowIso, comments: [], likedUserIds: [casA.user.id], likesCount: 1
+      });
+      await req(esCas.base, 'POST', '/api/posts', {
+        id: bPostId, userId: casB.user.id, author: { id: casB.user.id, username: casB.user.username, displayName: 'CasUserB' },
+        title: 'Post B', description: 'Owned by B', createdAt: nowIso,
+        comments: [{ id: aCommentId, userId: casA.user.id, username: casUname, text: 'Comment from A', createdAt: nowIso }],
+        likedUserIds: [casA.user.id, casB.user.id], likesCount: 2
+      });
+      await req(esCas.base, 'POST', '/api/products', {
+        id: aProdId, sellerId: casA.user.id, seller: { username: casUname, displayName: 'CasUserA' },
+        title: 'Product A', price: 15, reviews: [], likedUserIds: [casA.user.id], likesCount: 1, createdAt: nowIso
+      });
+      await req(esCas.base, 'POST', '/api/products', {
+        id: bProdId, sellerId: casB.user.id, seller: { username: casB.user.username, displayName: 'CasUserB' },
+        title: 'Product B', price: 25,
+        reviews: [{ id: aRevId, buyerId: casA.user.id, username: casUname, rating: 5, comment: 'Nice B', createdAt: nowIso }],
+        likedUserIds: [casA.user.id, casB.user.id], likesCount: 2, createdAt: nowIso
+      });
+      await req(esCas.base, 'POST', '/api/cart', {
+        userId: casB.user.id,
+        items: [
+          { product: { id: aProdId, title: 'Product A', price: 15 }, quantity: 1 },
+          { product: { id: bProdId, title: 'Product B', price: 25 }, quantity: 1 }
+        ]
+      });
+      await req(esCas.base, 'POST', '/api/orders', [
+        {
+          id: orderBFromA, buyerId: casB.user.id, buyerDisplayName: 'CasUserB',
+          sellerId: casA.user.id, sellerUsername: casUname, sellerDisplayName: 'CasUserA',
+          productId: aProdId, productTitle: 'Product A', quantity: 1, unitPrice: 15, totalPaid: 15, purchasedAt: nowIso
+        },
+        {
+          id: orderAFromB, buyerId: casA.user.id, buyerDisplayName: 'CasUserA',
+          sellerId: casB.user.id, sellerUsername: casB.user.username, sellerDisplayName: 'CasUserB',
+          productId: bProdId, productTitle: 'Product B', quantity: 1, unitPrice: 25, totalPaid: 25, purchasedAt: nowIso
+        }
+      ]);
+      await req(esCas.base, 'POST', '/api/conversations', {
+        id: convAB, type: 'social',
+        creatorId: casA.user.id, creatorUsername: casUname, creatorDisplayName: 'CasUserA',
+        participantId: casB.user.id, participantUsername: casB.user.username, participantDisplayName: 'CasUserB',
+        messages: [{ id: `msg_ab_${runId}`, senderId: casA.user.id, senderUsername: casUname, text: 'Hello B', createdAt: nowIso }],
+        lastMessage: 'Hello B', lastMessageTime: nowIso
+      });
+
+      // Seed a pending verify OTP and pending reset OTP for A (keyed by canonEmail AND userId) to verify full cleanup
+      const preDelState = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      preDelState.pendingVerifyOtps = preDelState.pendingVerifyOtps || {};
+      preDelState.pendingVerifyOtps[casEmail] = { code: '111222', userId: casA.user.id, email: casEmail, canonicalEmail: casEmail, createdAt: Date.now(), expiresAt: Date.now() + 600000, attempts: 0 };
+      preDelState.pendingResetOtps = preDelState.pendingResetOtps || {};
+      preDelState.pendingResetOtps[casEmail] = { code: '333444', userId: casA.user.id, email: casEmail, canonicalEmail: casEmail, createdAt: Date.now(), expiresAt: Date.now() + 600000, attempts: 0 };
+      fs.writeFileSync(statePath, JSON.stringify(preDelState, null, 2), 'utf8');
+
+      // Restart esCas so in-memory OTP maps load the seeded entries
+      await esCas.stop();
+      const esCas2 = startServerInstance({ port: 3206, env: { NODE_ENV: 'development', TRUST_PROXY: 'true', LIVE_TEST_BOT_SECRET: TEST_SECRET } });
+      await waitForHealth(esCas2.base);
+
+      // Delete A via secondary keyring cookie (active session is C!)
+      const casDelRes = await req(esCas2.base, 'POST', '/api/auth/delete-account', {
+        userId: casA.user.id, password: 'CasA#StrongPass1'
+      }, { Cookie: casC.cookie });
+
+      // Verify C's session is still active after deleting non-active A
+      const cStillAlive = await req(esCas2.base, 'GET', '/api/auth/me', undefined, { Cookie: casC.cookie });
+
+      // Verify pending verify & reset OTP maps keyed by canonEmail were wiped on deletion
+      const postDelState = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      const otpMapsCleared = !postDelState.pendingVerifyOtps?.[casEmail] && !postDelState.pendingResetOtps?.[casEmail];
+
+      // Verify cascade on posts, comments, likes, products, reviews, rating, and B's cart
+      const postsAfter = await req(esCas2.base, 'GET', '/api/posts');
+      const aPostGone = !(postsAfter.json || []).some(p => p.id === aPostId);
+      const bPostAfter = (postsAfter.json || []).find(p => p.id === bPostId);
+      const aCommentGone = Boolean(bPostAfter && !(bPostAfter.comments || []).some(c => c.id === aCommentId));
+      const aLikeGoneFromPost = Boolean(bPostAfter && !(bPostAfter.likedUserIds || []).includes(casA.user.id) && bPostAfter.likedUserIds?.includes(casB.user.id));
+
+      const prodsAfter = await req(esCas2.base, 'GET', '/api/products');
+      const aProdGone = !(prodsAfter.json || []).some(p => p.id === aProdId);
+      const bProdAfter = (prodsAfter.json || []).find(p => p.id === bProdId);
+      const aRevGone = Boolean(bProdAfter && !(bProdAfter.reviews || []).some(r => r.id === aRevId) && bProdAfter.rating === 0 && bProdAfter.seller?.rating === 0);
+      const aLikeGoneFromProd = Boolean(bProdAfter && !(bProdAfter.likedUserIds || []).includes(casA.user.id) && bProdAfter.likedUserIds?.includes(casB.user.id));
+
+      const bCartAfter = await req(esCas2.base, 'GET', `/api/cart?userId=${encodeURIComponent(casB.user.id)}`);
+      const aProdRemovedFromBCart = Array.isArray(bCartAfter.json) && !bCartAfter.json.some(i => i?.product?.id === aProdId) && bCartAfter.json.some(i => i?.product?.id === bProdId);
+
+      // Verify B's orders (both as buyer and as seller) preserved & marked «الحساب محذوف»
+      const bBuyerOrders = await req(esCas2.base, 'GET', `/api/orders?buyerId=${encodeURIComponent(casB.user.id)}`);
+      const bSellerOrders = await req(esCas2.base, 'GET', `/api/orders?sellerId=${encodeURIComponent(casB.user.id)}`);
+      const ordBA = (bBuyerOrders.json || []).find(o => o.id === orderBFromA);
+      const ordAB = (bSellerOrders.json || []).find(o => o.id === orderAFromB);
+      const ordPreserved = Boolean(
+        ordBA && ordBA.sellerDeleted === true && String(ordBA.sellerDisplayName || '').includes('الحساب محذوف') &&
+        ordAB && ordAB.buyerDeleted === true && String(ordAB.buyerDisplayName || '').includes('الحساب محذوف')
+      );
+
+      // Verify B's conversation preserved & marked «الحساب محذوف», and sending new message returns 403
+      const bConvsAfter = await req(esCas2.base, 'GET', `/api/conversations?userId=${encodeURIComponent(casB.user.id)}`);
+      const oldConvForB = (bConvsAfter.json || []).find(c => c.id === convAB);
+      const convPreservedAndMarked = Boolean(
+        oldConvForB && oldConvForB.creatorDeleted === true &&
+        String(oldConvForB.creatorDisplayName || '').includes('الحساب محذوف') &&
+        Array.isArray(oldConvForB.deletedParticipantIds) && oldConvForB.deletedParticipantIds.includes(casA.user.id)
+      );
+      const sendBlocked = await req(esCas2.base, 'POST', `/api/conversations/${encodeURIComponent(convAB)}/messages`, {
+        message: { id: `msg_blocked_${runId}`, senderId: casB.user.id, senderUsername: casB.user.username, text: 'Try after delete', createdAt: new Date().toISOString() }
+      });
+
+      // Verify product seller CAN delete a review on their own product while unrelated A2 gets 403
+      const cRevId = `rev_c_on_b_${runId}`;
+      await req(esCas2.base, 'POST', '/api/products', {
+        ...bProdAfter,
+        reviews: [{ id: cRevId, buyerId: casC.user.id, username: casC.user.username, rating: 4, comment: 'From C', createdAt: nowIso }]
+      });
+
+      // Re-register A2 with the EXACT SAME username and email (new userId!)
+      const casA2 = await registerApiUser(esCas2.base, { displayName: 'CasUserA2', username: casUname, email: casEmail, password: 'CasA2#StrongPass1' });
+      const newUidDifferent = casA2.user.id !== casA.user.id;
+      const a2BuyerOrders = await req(esCas2.base, 'GET', `/api/orders?buyerId=${encodeURIComponent(casA2.user.id)}`);
+      const a2SellerOrders = await req(esCas2.base, 'GET', `/api/orders?sellerId=${encodeURIComponent(casA2.user.id)}`);
+      const a2Convs = await req(esCas2.base, 'GET', `/api/conversations?userId=${encodeURIComponent(casA2.user.id)}`);
+      const a2LegacyConvs = await req(esCas2.base, 'GET', `/api/conversations?username=${encodeURIComponent(casUname)}`);
+
+      // A2 must NOT be able to delete B's post/product/review using requesterUserId, while seller B CAN delete review on B's product
+      const a2DelBPost = await req(esCas2.base, 'DELETE', `/api/posts/${encodeURIComponent(bPostId)}?requesterUserId=${encodeURIComponent(casA2.user.id)}`);
+      const a2DelBProd = await req(esCas2.base, 'DELETE', `/api/products/${encodeURIComponent(bProdId)}?requesterUserId=${encodeURIComponent(casA2.user.id)}`);
+      const a2DelCRev = await req(esCas2.base, 'DELETE', `/api/products/${encodeURIComponent(bProdId)}/reviews/${encodeURIComponent(cRevId)}?requesterUserId=${encodeURIComponent(casA2.user.id)}`);
+      const bSellerDelCRev = await req(esCas2.base, 'DELETE', `/api/products/${encodeURIComponent(bProdId)}/reviews/${encodeURIComponent(cRevId)}?requesterUserId=${encodeURIComponent(casB.user.id)}`);
+
+      // Starting a new conversation between B and A2 creates a brand-new ID and keeps old conv marked deleted
+      const newConvId = `conv_new_a2b_${runId}`;
+      const newConvRes = await req(esCas2.base, 'POST', '/api/conversations', {
+        id: newConvId, type: 'social',
+        creatorId: casB.user.id, creatorUsername: casB.user.username, creatorDisplayName: 'CasUserB',
+        participantId: casA2.user.id, participantUsername: casUname, participantDisplayName: 'CasUserA2',
+        messages: [{ id: `msg_new_${runId}`, senderId: casB.user.id, senderUsername: casB.user.username, text: 'Fresh chat', createdAt: new Date().toISOString() }],
+        lastMessage: 'Fresh chat', lastMessageTime: new Date().toISOString()
+      });
+      const bConvsFinal = await req(esCas2.base, 'GET', `/api/conversations?userId=${encodeURIComponent(casB.user.id)}`);
+      const oldConvStillDeleted = (bConvsFinal.json || []).find(c => c.id === convAB)?.creatorDeleted === true;
+      const newConvSeparate = Boolean(newConvRes.status === 200 && newConvRes.json?.id === newConvId && newConvId !== convAB);
+
+      record('7.cascade-del-anti-relink', 7,
+        casDelRes.status === 200 &&
+        cStillAlive.status === 200 && cStillAlive.json?.user?.id === casC.user.id &&
+        otpMapsCleared &&
+        aPostGone && aCommentGone && aLikeGoneFromPost &&
+        aProdGone && aRevGone && aLikeGoneFromProd &&
+        aProdRemovedFromBCart &&
+        ordPreserved &&
+        convPreservedAndMarked && sendBlocked.status === 403 && sendBlocked.json?.error === 'CONVERSATION_PARTICIPANT_DELETED' &&
+        newUidDifferent &&
+        (a2BuyerOrders.json || []).length === 0 && (a2SellerOrders.json || []).length === 0 &&
+        (a2Convs.json || []).length === 0 && !(a2LegacyConvs.json || []).some(c => c.id === convAB) &&
+        a2DelBPost.status === 403 && a2DelBProd.status === 403 && a2DelCRev.status === 403 && bSellerDelCRev.status === 200 &&
+        newConvSeparate && oldConvStillDeleted,
+        'حذف شامل لحساب المستخدم مع إبقاء معاملات ومحادثات الطرف الآخر بوسم «الحساب محذوف» وقفل الإرسال (403) ومنع إعادة الربط عند إعادة التسجيل بنفس الاسم والإيميل',
+        `del=${casDelRes.status}, cAlive=${cStillAlive.status}, otpCleared=${otpMapsCleared}, post=${aPostGone}/${aCommentGone}/${aLikeGoneFromPost}, prod=${aProdGone}/${aRevGone}/${aLikeGoneFromProd}, cart=${aProdRemovedFromBCart}, ord=${ordPreserved}, conv=${convPreservedAndMarked}, send=${sendBlocked.status}, newUid=${newUidDifferent}, a2Ord=${(a2BuyerOrders.json||[]).length}/${(a2SellerOrders.json||[]).length}, a2Conv=${(a2Convs.json||[]).length}, a2Legacy=${(a2LegacyConvs.json||[]).some(c=>c.id===convAB)}, delB=${a2DelBPost.status}/${a2DelBProd.status}/${a2DelCRev.status}/${bSellerDelCRev.status}, newConv=${newConvSeparate}/${oldConvStillDeleted}`);
+
+      // Delete B as well — verify both-party deleted old orders & old conversation are permanently purged!
+      const casBDelRes = await req(esCas2.base, 'POST', '/api/auth/delete-account', {
+        userId: casB.user.id, password: 'CasB#StrongPass1'
+      }, { Cookie: casB.cookie });
+      const ordersAllDisk = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'orders.json'), 'utf8'));
+      const convsAllDisk = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'conversations.json'), 'utf8'));
+      const oldOrdersPurged = !ordersAllDisk.some(o => o.id === orderBFromA || o.id === orderAFromB);
+      const oldConvPurged = !convsAllDisk.some(c => c.id === convAB);
+      const a2NewConvKept = convsAllDisk.some(c => c.id === newConvId && c.creatorDeleted === true);
+      record('7.both-deleted-purge', 7,
+        casBDelRes.status === 200 && oldOrdersPurged && oldConvPurged && a2NewConvKept,
+        'حذف الطلبات والمحادثة القديمة نهائياً بعد حذف الطرفين مع إبقاء المحادثة الجديدة لحساب A2 موسومة بـ «الحساب محذوف» للطرف الثاني',
+        `bDel=${casBDelRes.status}, oldOrdersPurged=${oldOrdersPurged}, oldConvPurged=${oldConvPurged}, a2NewConvKept=${a2NewConvKept}`);
+      await esCas2.stop();
+    } finally {
+      await esCas.stop();
+    }
   } finally {
     restoreDataDir(snap);
   }

@@ -33,7 +33,7 @@ interface SocialFeedProps {
   onDeleteComment?: (postId: string, commentId: string) => void;
   onOpenCreatePost: () => void;
   onOpenReportModal: (targetType: 'post' | 'product', targetId: string, targetName: string) => void;
-  onOpenDirectChat: (username: string, displayName: string, avatar: string) => void;
+  onOpenDirectChat: (username: string, displayName: string, avatar: string, productTitle?: string, targetUserId?: string) => void;
 }
 
 interface PostCardProps {
@@ -48,7 +48,7 @@ interface PostCardProps {
   onAddComment: (postId: string, text: string) => void;
   onDeleteComment?: (postId: string, commentId: string) => void;
   onOpenReportModal: (targetType: 'post' | 'product', targetId: string, targetName: string) => void;
-  onOpenDirectChat: (username: string, displayName: string, avatar: string) => void;
+  onOpenDirectChat: (username: string, displayName: string, avatar: string, productTitle?: string, targetUserId?: string) => void;
   onOpenLightbox: (
     mediaList: MediaItem[],
     initialIndex: number,
@@ -120,7 +120,9 @@ const PostCard: React.FC<PostCardProps> = React.memo(({
                 onClick={() => onOpenDirectChat(
                   post.author?.username || 'user',
                   post.author?.displayName || 'مستخدم',
-                  post.author?.avatar || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80'
+                  post.author?.avatar || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80',
+                  undefined,
+                  post.author?.id || post.userId
                 )}
                 className="hover:text-indigo-600 dark:hover:text-indigo-400 cursor-pointer font-medium"
               >
@@ -137,7 +139,9 @@ const PostCard: React.FC<PostCardProps> = React.memo(({
             onClick={() => onOpenDirectChat(
               post.author?.username || 'user',
               post.author?.displayName || 'مستخدم',
-              post.author?.avatar || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80'
+              post.author?.avatar || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80',
+              undefined,
+              post.author?.id || post.userId
             )}
             className="text-xs text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 font-bold px-2.5 py-1 rounded-lg transition"
           >
@@ -367,9 +371,11 @@ const PostCard: React.FC<PostCardProps> = React.memo(({
         <div className="space-y-2">
           {post.comments && post.comments.length > 0 ? (
             post.comments.map(comment => {
-              const canDelete = currentUser && currentUser.id !== 'guest' && (
-                (comment.username && currentUser.username && comment.username.toLowerCase() === currentUser.username.toLowerCase()) ||
-                (comment.userId && currentUser.id && comment.userId === currentUser.id)
+              const canDelete = Boolean(
+                currentUser &&
+                currentUser.id !== 'guest' &&
+                comment.userId &&
+                comment.userId === currentUser.id
               );
 
               return (
@@ -380,14 +386,14 @@ const PostCard: React.FC<PostCardProps> = React.memo(({
                   <img
                     src={comment.userAvatar}
                     alt={comment.username}
-                    onClick={() => onOpenDirectChat(comment.username, comment.username, comment.userAvatar)}
+                    onClick={() => onOpenDirectChat(comment.username, comment.username, comment.userAvatar, undefined, comment.userId)}
                     className="w-7 h-7 rounded-lg object-cover ring-1 ring-slate-200 dark:ring-slate-700 mt-0.5 cursor-pointer hover:opacity-80 transition shrink-0"
                     title={`مراسلة @${comment.username}`}
                   />
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center justify-between">
                       <span
-                        onClick={() => onOpenDirectChat(comment.username, comment.username, comment.userAvatar)}
+                        onClick={() => onOpenDirectChat(comment.username, comment.username, comment.userAvatar, undefined, comment.userId)}
                         className="font-bold text-[11px] text-slate-800 dark:text-slate-200 cursor-pointer hover:text-indigo-600 dark:hover:text-indigo-400 transition"
                       >
                         @{comment.username}
@@ -465,8 +471,8 @@ export const SocialFeed: React.FC<SocialFeedProps> = ({
     []
   );
   const stableOpenDirectChat = React.useCallback(
-    (username: string, displayName: string, avatar: string) =>
-      callbacksRef.current.onOpenDirectChat(username, displayName, avatar),
+    (username: string, displayName: string, avatar: string, productTitle?: string, targetUserId?: string) =>
+      callbacksRef.current.onOpenDirectChat(username, displayName, avatar, productTitle, targetUserId),
     []
   );
   
