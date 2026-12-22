@@ -853,7 +853,7 @@ async function runMessagesE2ESuite(browser, trackers, errors, runId) {
       await pageBuyer.locator('[data-testid="nav-section-social"]').first().click();
     }, 'SuiteC-Buyer6Reloads');
 
-    // 7. Seller deletes Social conversation -> verify permanent deletion across reload & server
+    // 7. Seller deletes Social conversation -> verify per-user hiding for Seller, preservation for Buyer, and permanent deletion once both delete
     await pageSeller.locator('[data-testid="nav-section-social"]').first().click();
     await pageSeller.locator('[data-testid="nav-tab-social-messages"]').click();
     await pageSeller.locator(`[data-testid="conv-delete-${socialConvId}"]`).click();
@@ -866,12 +866,36 @@ async function runMessagesE2ESuite(browser, trackers, errors, runId) {
     await pageSeller.locator('[data-testid="messages-hub-social"]').waitFor({ timeout: 8000 });
     assert((await pageSeller.locator(`[data-testid="conv-card-${socialConvId}"]`).count()) === 0, 'Deleted social conversation resurrected after reload!');
 
-    const srvConvsSeller = await (await fetch(`${BASE_URL}/api/conversations?username=${encodeURIComponent(sellerUser.username)}`)).json();
-    assert(Array.isArray(srvConvsSeller) && srvConvsSeller.some(c => c.id === marketConvId) && !srvConvsSeller.some(c => c.id === socialConvId), 'Seller server conversations missing marketConvId or still contain deleted socialConvId!');
-    const srvConvsBuyer = await (await fetch(`${BASE_URL}/api/conversations?username=${encodeURIComponent(buyerUser.username)}`)).json();
-    assert(Array.isArray(srvConvsBuyer) && srvConvsBuyer.some(c => c.id === marketConvId) && !srvConvsBuyer.some(c => c.id === socialConvId), 'Buyer server conversations missing marketConvId or still contain deleted socialConvId!');
+    const sellerId = await pageSeller.evaluate(() => {
+      try { return JSON.parse(localStorage.getItem('socialcart_user') || 'null')?.id || ''; } catch { return ''; }
+    });
+    const buyerId = await pageBuyer.evaluate(() => {
+      try { return JSON.parse(localStorage.getItem('socialcart_user') || 'null')?.id || ''; } catch { return ''; }
+    });
+    assert(sellerId && buyerId, `Missing sellerId (${sellerId}) or buyerId (${buyerId}) for conversation deletion check`);
 
-    console.log(ANSI.boldGreen('✅ Suite C passed: Social & Market messages verified across 6 reloads / 15s + clean BrowserContext + server deletion!'));
+    const srvConvsSeller = await (await fetch(`${BASE_URL}/api/conversations?userId=${encodeURIComponent(sellerId)}`)).json();
+    assert(Array.isArray(srvConvsSeller) && srvConvsSeller.some(c => c.id === marketConvId) && !srvConvsSeller.some(c => c.id === socialConvId), 'Seller server conversations missing marketConvId or still contain deleted socialConvId!');
+
+    // Buyer retains their copy until Buyer also deletes it (per-user hiding)
+    const srvConvsBuyerBefore = await (await fetch(`${BASE_URL}/api/conversations?userId=${encodeURIComponent(buyerId)}`)).json();
+    assert(Array.isArray(srvConvsBuyerBefore) && srvConvsBuyerBefore.some(c => c.id === marketConvId) && srvConvsBuyerBefore.some(c => c.id === socialConvId), 'Buyer server conversations unexpectedly lost socialConvId when only Seller deleted it!');
+
+    // Buyer now deletes their copy -> conversation should be permanently purged for both sides while marketConvId remains
+    await pageBuyer.locator('[data-testid="nav-section-social"]').first().click();
+    await pageBuyer.locator('[data-testid="nav-tab-social-messages"]').click();
+    await pageBuyer.locator(`[data-testid="conv-card-${socialConvId}"]`).waitFor({ timeout: 8000 });
+    await pageBuyer.locator(`[data-testid="conv-delete-${socialConvId}"]`).click();
+    await pageBuyer.locator('[data-testid="confirm-delete-chat-btn"]').click();
+    await pageBuyer.locator(`[data-testid="conv-card-${socialConvId}"]`).waitFor({ state: 'detached', timeout: 8000 });
+    await pageBuyer.waitForTimeout(500);
+
+    const srvConvsBuyerAfter = await (await fetch(`${BASE_URL}/api/conversations?userId=${encodeURIComponent(buyerId)}`)).json();
+    assert(Array.isArray(srvConvsBuyerAfter) && srvConvsBuyerAfter.some(c => c.id === marketConvId) && !srvConvsBuyerAfter.some(c => c.id === socialConvId), 'Buyer server conversations missing marketConvId or still contain deleted socialConvId!');
+    const srvConvsAllAfter = await (await fetch(`${BASE_URL}/api/conversations`)).json();
+    assert(Array.isArray(srvConvsAllAfter) && srvConvsAllAfter.some(c => c.id === marketConvId) && !srvConvsAllAfter.some(c => c.id === socialConvId), 'socialConvId was not permanently removed from server after both parties deleted it!');
+
+    console.log(ANSI.boldGreen('✅ Suite C passed: Social & Market messages verified across 6 reloads / 15s + clean BrowserContext + per-user & both-party deletion!'));
   } finally {
     await ctxSeller.close();
     await ctxBuyer.close();
