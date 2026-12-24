@@ -877,11 +877,15 @@ async function runMessagesE2ESuite(browser, trackers, errors, runId) {
     });
     assert(sellerId && buyerId, `Missing sellerId (${sellerId}) or buyerId (${buyerId}) for conversation deletion check`);
 
-    const srvConvsSeller = await (await fetch(`${BASE_URL}/api/conversations?userId=${encodeURIComponent(sellerId)}`)).json();
+    const srvConvsSellerRes = await pageSeller.request.get(`${BASE_URL}/api/conversations?userId=${encodeURIComponent(sellerId)}`);
+    assert(srvConvsSellerRes.ok(), `Expected authenticated Seller GET /api/conversations to succeed, got ${srvConvsSellerRes.status()}`);
+    const srvConvsSeller = await srvConvsSellerRes.json();
     assert(Array.isArray(srvConvsSeller) && srvConvsSeller.some(c => c.id === marketConvId) && !srvConvsSeller.some(c => c.id === socialConvId), 'Seller server conversations missing marketConvId or still contain deleted socialConvId!');
 
     // Buyer retains their copy until Buyer also deletes it (per-user hiding)
-    const srvConvsBuyerBefore = await (await fetch(`${BASE_URL}/api/conversations?userId=${encodeURIComponent(buyerId)}`)).json();
+    const srvConvsBuyerBeforeRes = await pageBuyer.request.get(`${BASE_URL}/api/conversations?userId=${encodeURIComponent(buyerId)}`);
+    assert(srvConvsBuyerBeforeRes.ok(), `Expected authenticated Buyer GET /api/conversations to succeed, got ${srvConvsBuyerBeforeRes.status()}`);
+    const srvConvsBuyerBefore = await srvConvsBuyerBeforeRes.json();
     assert(Array.isArray(srvConvsBuyerBefore) && srvConvsBuyerBefore.some(c => c.id === marketConvId) && srvConvsBuyerBefore.some(c => c.id === socialConvId), 'Buyer server conversations unexpectedly lost socialConvId when only Seller deleted it!');
 
     // Buyer now deletes their copy -> conversation should be permanently purged for both sides while marketConvId remains
@@ -893,10 +897,17 @@ async function runMessagesE2ESuite(browser, trackers, errors, runId) {
     await pageBuyer.locator(`[data-testid="conv-card-${socialConvId}"]`).waitFor({ state: 'detached', timeout: 8000 });
     await pageBuyer.waitForTimeout(500);
 
-    const srvConvsBuyerAfter = await (await fetch(`${BASE_URL}/api/conversations?userId=${encodeURIComponent(buyerId)}`)).json();
+    const srvConvsBuyerAfterRes = await pageBuyer.request.get(`${BASE_URL}/api/conversations?userId=${encodeURIComponent(buyerId)}`);
+    assert(srvConvsBuyerAfterRes.ok(), `Expected authenticated Buyer GET /api/conversations after delete to succeed, got ${srvConvsBuyerAfterRes.status()}`);
+    const srvConvsBuyerAfter = await srvConvsBuyerAfterRes.json();
     assert(Array.isArray(srvConvsBuyerAfter) && srvConvsBuyerAfter.some(c => c.id === marketConvId) && !srvConvsBuyerAfter.some(c => c.id === socialConvId), 'Buyer server conversations missing marketConvId or still contain deleted socialConvId!');
-    const srvConvsAllAfter = await (await fetch(`${BASE_URL}/api/conversations`)).json();
-    assert(Array.isArray(srvConvsAllAfter) && srvConvsAllAfter.some(c => c.id === marketConvId) && !srvConvsAllAfter.some(c => c.id === socialConvId), 'socialConvId was not permanently removed from server after both parties deleted it!');
+
+    const unauthConvsRes = await fetch(`${BASE_URL}/api/conversations`);
+    assert(unauthConvsRes.status === 401, `Expected unauthenticated GET /api/conversations to return 401, got ${unauthConvsRes.status}`);
+    if (fs.existsSync(CONVERSATIONS_FILE)) {
+      const srvConvsAllAfter = JSON.parse(fs.readFileSync(CONVERSATIONS_FILE, 'utf8'));
+      assert(Array.isArray(srvConvsAllAfter) && srvConvsAllAfter.some(c => c.id === marketConvId) && !srvConvsAllAfter.some(c => c.id === socialConvId), 'socialConvId was not permanently removed from server after both parties deleted it!');
+    }
 
     console.log(ANSI.boldGreen('✅ Suite C passed: Social & Market messages verified across 6 reloads / 15s + clean BrowserContext + per-user & both-party deletion!'));
   } finally {
@@ -1062,7 +1073,9 @@ async function runMarketplaceAndCartE2ESuite(browser, trackers, errors, runId) {
     }, 'SuiteD-Buyer6Reloads');
 
     // Verify server JSON directly (/api/cart + /api/products)
-    const srvCart = await (await fetch(`${BASE_URL}/api/cart?userId=${encodeURIComponent(buyerUserId)}`)).json();
+    const srvCartRes = await pageBuyer.request.get(`${BASE_URL}/api/cart?userId=${encodeURIComponent(buyerUserId)}`);
+    assert(srvCartRes.ok(), `Expected authenticated GET /api/cart to succeed, got ${srvCartRes.status()}`);
+    const srvCart = await srvCartRes.json();
     assert(Array.isArray(srvCart) && srvCart.length === 1, `Expected 1 server cart item, got ${JSON.stringify(srvCart)}`);
     assert(srvCart[0].product?.id === prod1Id && srvCart[0].quantity === 3, `Server cart mismatch: ${JSON.stringify(srvCart)}`);
 
@@ -1214,7 +1227,9 @@ async function runCheckoutPurchasesReviewsSuite(browser, trackers, errors, runId
     const declineErrText = await pageBuyer.locator('[data-testid="checkout-card-error"]').innerText();
     assert(declineErrText.includes('0002'), `Expected 0002 decline error message, got: ${declineErrText}`);
 
-    const ordersAfterDecline = await (await fetch(`${BASE_URL}/api/orders?userId=${encodeURIComponent(buyerUserId)}`)).json();
+    const ordersAfterDeclineRes = await pageBuyer.request.get(`${BASE_URL}/api/orders?userId=${encodeURIComponent(buyerUserId)}`);
+    assert(ordersAfterDeclineRes.ok(), `Expected authenticated GET /api/orders after decline to succeed, got ${ordersAfterDeclineRes.status()}`);
+    const ordersAfterDecline = await ordersAfterDeclineRes.json();
     assert(Array.isArray(ordersAfterDecline) && ordersAfterDecline.length === 0, 'Declined card unexpectedly created an order!');
 
     // 5. Complete checkout with valid Visa + simulated client-side 3DS code '1234' -> Step 4 Success -> Cart clears & salesCount = 3
@@ -1390,7 +1405,9 @@ async function runCheckoutPurchasesReviewsSuite(browser, trackers, errors, runId
       await pageBuyer.locator('[data-testid="nav-section-social"]').first().click();
     }, 'SuiteE-DeleteReviewAndRefund6Reloads');
 
-    const finalSrvOrders = await (await fetch(`${BASE_URL}/api/orders?userId=${encodeURIComponent(buyerUserId)}`)).json();
+    const finalSrvOrdersRes = await pageBuyer.request.get(`${BASE_URL}/api/orders?userId=${encodeURIComponent(buyerUserId)}`);
+    assert(finalSrvOrdersRes.ok(), `Expected authenticated GET /api/orders to succeed, got ${finalSrvOrdersRes.status()}`);
+    const finalSrvOrders = await finalSrvOrdersRes.json();
     const finalOrder = finalSrvOrders.find(o => o.id === orderId);
     assert(finalOrder && finalOrder.status === 'refunded' && finalOrder.hasRatedSeller === true, `Server order refund/rated mismatch: ${JSON.stringify(finalOrder)}`);
 
@@ -1626,31 +1643,7 @@ async function cleanupTestData(trackers) {
     }
   }
 
-  try {
-    const srvConvs = await (await fetch(`${BASE_URL}/api/conversations`)).json();
-    const convIdsToDelete = new Set(trackers.createdConvIds);
-    for (const c of (Array.isArray(srvConvs) ? srvConvs : [])) {
-      const cu = (c?.creatorUsername || '').toLowerCase().trim();
-      const pu = (c?.participantUsername || '').toLowerCase().trim();
-      const parts = Array.isArray(c?.participants) ? c.participants.map(x => String(x || '').toLowerCase().trim()) : [];
-      if (
-        trackers.createdUsernames.has(cu) ||
-        trackers.createdUsernames.has(pu) ||
-        parts.some(x => trackers.createdUsernames.has(x) || isE2ETestUsername(x)) ||
-        isE2ETestUsername(cu) ||
-        isE2ETestUsername(pu)
-      ) {
-        convIdsToDelete.add(c.id);
-      }
-    }
-    for (const convId of convIdsToDelete) {
-      await fetch(`${BASE_URL}/api/conversations/${encodeURIComponent(convId)}`, { method: 'DELETE' }).catch(() => {});
-    }
-  } catch {
-    for (const convId of trackers.createdConvIds) {
-      await fetch(`${BASE_URL}/api/conversations/${encodeURIComponent(convId)}`, { method: 'DELETE' }).catch(() => {});
-    }
-  }
+  // Conversations are protected by session auth; step 3 removes test records directly from CONVERSATIONS_FILE.
 
   // 2. Collect user IDs of any deleted test users from users.json BEFORE removing them so carts.json is cleaned too
   const remainingRealUserIds = new Set();
