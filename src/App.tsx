@@ -2915,20 +2915,27 @@ export default function App() {
     localStorage.setItem('socialcart_registered_users', JSON.stringify(registeredUsers));
 
     // 3. Persist safe profile fields to server REST API and Firebase Firestore
-    saveRemoteUser({
-      id: nextUser.id,
-      displayName: nextUser.displayName,
-      username: nextUser.username,
-      avatar: nextUser.avatar,
-      bio: nextUser.bio,
-      savedCard: nextUser.savedCard,
-      joinedDate: nextUser.joinedDate,
-      isVerifiedSeller: nextUser.isVerifiedSeller,
-      sellerRating: nextUser.sellerRating,
-      sellerReviewsCount: nextUser.sellerReviewsCount,
-      totalSales: nextUser.totalSales,
-      trustScore: nextUser.trustScore
-    } as User, getActiveSyncSignal());
+    const hasServerProfileFields =
+      'displayName' in safeProfileUpdates ||
+      'username' in safeProfileUpdates ||
+      'avatar' in safeProfileUpdates ||
+      'bio' in safeProfileUpdates;
+    const syncSignal = getActiveSyncSignal();
+    const saveUserPromise = hasServerProfileFields
+      ? saveRemoteUser({
+          id: nextUser.id,
+          displayName: nextUser.displayName,
+          username: nextUser.username,
+          avatar: nextUser.avatar,
+          bio: nextUser.bio,
+          joinedDate: nextUser.joinedDate,
+          isVerifiedSeller: nextUser.isVerifiedSeller,
+          sellerRating: nextUser.sellerRating,
+          sellerReviewsCount: nextUser.sellerReviewsCount,
+          totalSales: nextUser.totalSales,
+          trustScore: nextUser.trustScore
+        } as User, syncSignal)
+      : Promise.resolve(null);
 
     // 4. If logged into Firebase Auth, synchronize profile fields safely
     if (auth.currentUser && (safeProfileUpdates.displayName || safeProfileUpdates.avatar)) {
@@ -2972,12 +2979,15 @@ export default function App() {
       bumpPostMutationEpoch();
       postsRef.current = applyAuthorUpdate(postsRef.current);
       setPosts(prevPosts => applyAuthorUpdate(prevPosts));
-      syncRemoteAuthorProfile({
-        userId: currentUser.id,
-        oldUsername,
-        newUsername,
-        displayName: newDisplayName,
-        avatar: newAvatar
+      void saveUserPromise.then(savedUser => {
+        if (!savedUser || syncSignal?.aborted) return;
+        return syncRemoteAuthorProfile({
+          userId: currentUser.id,
+          oldUsername,
+          newUsername,
+          displayName: savedUser.displayName || newDisplayName,
+          avatar: savedUser.avatar || newAvatar
+        });
       });
 
       const updatedProds = products

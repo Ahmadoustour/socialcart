@@ -1153,9 +1153,10 @@ export async function fetchRemoteUser(identifier: string): Promise<User | null> 
 export async function saveRemoteUser(user: User, signal?: AbortSignal): Promise<User | null> {
   if (!user || (!user.id && !user.email) || signal?.aborted) return null;
 
-  // Never persist plaintext passwords in Firestore or raw profile sync payloads
+  // Never persist plaintext passwords or card data through the generic profile sync route
   const safeUser: Partial<User> = { ...user };
   delete safeUser.password;
+  delete safeUser.savedCard;
 
   let resolvedUser: User | null = null;
   try {
