@@ -1879,7 +1879,7 @@ async function runSecurityAndUniquenessSuite(browser, trackers, errors, runId) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      id: `e2e_unauth_${runId}`,
+      id: `post_${crypto.randomUUID()}`,
       title: `Unauth Check ${runId}`,
       description: 'Should be rejected'
     })
@@ -1910,7 +1910,7 @@ async function runSecurityAndUniquenessSuite(browser, trackers, errors, runId) {
     await registerUser(page1, userPrimary, trackers);
 
     // 3b. Authenticated XSS Sanitization on POST /api/posts (title, description) + anti-spoofing on author.displayName
-    const xssPostId = `e2e_xss_${runId}`;
+    const xssPostId = `post_${crypto.randomUUID()}`;
     trackers.createdPostIds.add(xssPostId);
     const xssRes = await page1.request.post(`${BASE_URL}/api/posts`, {
       data: {
@@ -1950,7 +1950,7 @@ async function runSecurityAndUniquenessSuite(browser, trackers, errors, runId) {
     assert(restoreUserRes.ok(), `[SuiteG] Failed to restore primary user displayName: HTTP ${restoreUserRes.status()}`);
 
     // UI Check: MediaLightboxModal on a post with image
-    suiteGPostId = `e2e_media_${runId}`;
+    suiteGPostId = `post_${crypto.randomUUID()}`;
     trackers.createdPostIds.add(suiteGPostId);
     const createdMediaPost = await page1.evaluate(async (pid) => {
       const u = JSON.parse(localStorage.getItem('socialcart_user') || '{}');
