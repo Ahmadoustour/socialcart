@@ -2200,7 +2200,8 @@ authHelpers = registerAuthSecurityRoutes(app, {
         const matches = emailsToClear.some(em =>
           kl === em ||
           kl === `otp:${em}` ||
-          kl.startsWith(`sec-otp:${em}:`)
+          kl.startsWith(`sec-otp:${em}:`) ||
+          kl.startsWith(`sec-alert:${em}:`)
         );
         if (matches) {
           lastOtpSentTimes.delete(key);

@@ -271,88 +271,69 @@ async function main() {
     }
     record('1.retired-email-setup', emailRetiredVerified, 'تغيير بريد A من E1 إلى E2 وتسجيل E1 في قائمة البريد المتقاعد', `status=${reqEmailChg.status}, activeEmail=${activeEmailA}, retired=${emailRetiredVerified}`);
 
-    // 1c. Seed ALL user activities for A, B, C
+    // 1c. Seed ALL user activities for A, B, C using valid UUIDs and authenticated session cookies
     const nowIso = new Date().toISOString();
-    const postAId = `post_e2e_a_${runId}`;
-    const postBId = `post_e2e_b_${runId}`;
-    const cmtAOnBId = `cmt_e2e_a_${runId}`;
-    const cmtBOnBId = `cmt_e2e_b_${runId}`;
-    const prodAId = `prod_e2e_a_${runId}`;
-    const prodBId = `prod_e2e_b_${runId}`;
-    const revAOnBId = `rev_e2e_a_${runId}`;
-    const revCOnBId = `rev_e2e_c_${runId}`;
-    const ordBFromAId = `ord_e2e_ba_${runId}`;
-    const ordAFromBId = `ord_e2e_ab_${runId}`;
-    const convSocialId = `conv_e2e_soc_${runId}`;
-    const convMarketId = `conv_e2e_mkt_${runId}`;
+    const postAId = `post_${crypto.randomUUID()}`;
+    const postBId = `post_${crypto.randomUUID()}`;
+    const cmtAOnBId = `c_${crypto.randomUUID()}`;
+    const cmtBOnBId = `c_${crypto.randomUUID()}`;
+    const prodAId = `prod_${crypto.randomUUID()}`;
+    const prodBId = `prod_${crypto.randomUUID()}`;
+    const revAOnBId = `rev_${crypto.randomUUID()}`;
+    const revCOnBId = `rev_${crypto.randomUUID()}`;
+    const ordBFromAId = `ord_${crypto.randomUUID()}`;
+    const ordAFromBId = `ord_${crypto.randomUUID()}`;
+    const ordCFromBId = `ord_${crypto.randomUUID()}`;
+    const convSocialId = `conv_${crypto.randomUUID()}`;
+    const convMarketId = `conv_${crypto.randomUUID()}`;
 
     await req('POST', '/api/posts', {
       id: postAId,
-      userId: userA.user.id,
-      author: { id: userA.user.id, username: unameA, displayName: 'Account Alpha', avatar: '' },
       title: `ALPHA_POST_${runId}`,
       description: `منشور من A للاختبار ${runId}`,
       category: 'general',
-      media: [],
-      createdAt: nowIso,
-      comments: [],
-      likedUserIds: [userA.user.id, userB.user.id],
-      likesCount: 2
-    });
+      media: []
+    }, { Cookie: userA.cookie });
+    await req('POST', `/api/posts/${encodeURIComponent(postAId)}/like`, { desiredLiked: true }, { Cookie: userA.cookie });
+    await req('POST', `/api/posts/${encodeURIComponent(postAId)}/like`, { desiredLiked: true }, { Cookie: userB.cookie });
 
     await req('POST', '/api/posts', {
       id: postBId,
-      userId: userB.user.id,
-      author: { id: userB.user.id, username: unameB, displayName: 'Account Bravo', avatar: '' },
       title: `BRAVO_POST_${runId}`,
       description: `منشور من B يجب أن يبقى ${runId}`,
       category: 'general',
-      media: [],
-      createdAt: nowIso,
-      comments: [
-        { id: cmtAOnBId, userId: userA.user.id, username: unameA, text: `ALPHA_COMMENT_${runId}`, createdAt: nowIso },
-        { id: cmtBOnBId, userId: userB.user.id, username: unameB, text: `BRAVO_COMMENT_${runId}`, createdAt: nowIso }
-      ],
-      likedUserIds: [userA.user.id, userB.user.id],
-      likesCount: 2
-    });
+      media: []
+    }, { Cookie: userB.cookie });
+    await req('POST', `/api/posts/${encodeURIComponent(postBId)}/comments`, {
+      id: cmtAOnBId,
+      text: `ALPHA_COMMENT_${runId}`
+    }, { Cookie: userA.cookie });
+    await req('POST', `/api/posts/${encodeURIComponent(postBId)}/comments`, {
+      id: cmtBOnBId,
+      text: `BRAVO_COMMENT_${runId}`
+    }, { Cookie: userB.cookie });
+    await req('POST', `/api/posts/${encodeURIComponent(postBId)}/like`, { desiredLiked: true }, { Cookie: userA.cookie });
+    await req('POST', `/api/posts/${encodeURIComponent(postBId)}/like`, { desiredLiked: true }, { Cookie: userB.cookie });
 
     await req('POST', '/api/products', {
       id: prodAId,
-      sellerId: userA.user.id,
-      seller: { username: unameA, displayName: 'Account Alpha', avatar: '', rating: 5, reviewsCount: 0, totalSales: 1, isVerified: true },
       title: `ALPHA_PRODUCT_${runId}`,
       description: 'منتج من الحساب المحذوف',
       category: 'قوالب برمجية',
       price: 20,
       media: [],
-      fileUrl: 'https://example.com/a.zip',
-      salesCount: 1,
-      reviews: [],
-      likedUserIds: [userA.user.id, userB.user.id],
-      likesCount: 2,
-      createdAt: nowIso
-    });
+      fileUrl: 'https://example.com/a.zip'
+    }, { Cookie: userA.cookie });
 
     await req('POST', '/api/products', {
       id: prodBId,
-      sellerId: userB.user.id,
-      seller: { username: unameB, displayName: 'Account Bravo', avatar: '', rating: 3, reviewsCount: 2, totalSales: 1, isVerified: true },
       title: `BRAVO_PRODUCT_${runId}`,
       description: 'منتج من B يجب أن يبقى',
       category: 'قوالب برمجية',
       price: 30,
       media: [],
-      fileUrl: 'https://example.com/b.zip',
-      salesCount: 1,
-      reviews: [
-        { id: revAOnBId, buyerId: userA.user.id, buyerUsername: unameA, rating: 1, comment: `ALPHA_REVIEW_${runId}`, date: nowIso, productTitle: `BRAVO_PRODUCT_${runId}` },
-        { id: revCOnBId, buyerId: userC.user.id, buyerUsername: unameC, rating: 5, comment: `CHARLIE_REVIEW_${runId}`, date: nowIso, productTitle: `BRAVO_PRODUCT_${runId}` }
-      ],
-      likedUserIds: [userA.user.id, userB.user.id],
-      likesCount: 2,
-      createdAt: nowIso
-    });
+      fileUrl: 'https://example.com/b.zip'
+    }, { Cookie: userB.cookie });
 
     // B's cart contains BOTH A's product (must vanish!) and B's product (must remain!)
     await req('POST', '/api/cart', {
@@ -361,120 +342,82 @@ async function main() {
         { product: { id: prodAId, title: `ALPHA_PRODUCT_${runId}`, price: 20, sellerId: userA.user.id, seller: { username: unameA, displayName: 'Account Alpha' }, media: [] }, quantity: 1 },
         { product: { id: prodBId, title: `BRAVO_PRODUCT_${runId}`, price: 30, sellerId: userB.user.id, seller: { username: unameB, displayName: 'Account Bravo' }, media: [] }, quantity: 2 }
       ]
-    });
+    }, { Cookie: userB.cookie });
     // A's own cart
     await req('POST', '/api/cart', {
       userId: userA.user.id,
       items: [
         { product: { id: prodBId, title: `BRAVO_PRODUCT_${runId}`, price: 30, sellerId: userB.user.id, seller: { username: unameB, displayName: 'Account Bravo' }, media: [] }, quantity: 1 }
       ]
-    });
+    }, { Cookie: userA.cookie });
     // C's own cart (must stay untouched after deleting A)
     await req('POST', '/api/cart', {
       userId: userC.user.id,
       items: [
         { product: { id: prodBId, title: `BRAVO_PRODUCT_${runId}`, price: 30, sellerId: userB.user.id, seller: { username: unameB, displayName: 'Account Bravo' }, media: [] }, quantity: 1 }
       ]
-    });
+    }, { Cookie: userC.cookie });
 
-    // Orders: B buys A's product AND A buys B's product
-    await req('POST', '/api/orders', [
-      {
-        id: ordBFromAId,
-        productId: prodAId,
-        productTitle: `ALPHA_PRODUCT_${runId}`,
-        productImage: 'https://images.unsplash.com/photo-1551288049-bebda4e38f71?w=400&auto=format&fit=crop&q=60',
-        category: 'قوالب برمجية',
-        sellerId: userA.user.id,
-        sellerUsername: unameA,
-        sellerDisplayName: 'Account Alpha',
-        buyerId: userB.user.id,
-        buyerUsername: unameB,
-        buyerDisplayName: 'Account Bravo',
-        buyerEmail: emailB,
-        unitPrice: 20,
-        quantity: 1,
-        totalPaid: 20,
-        purchasedAt: nowIso,
-        downloadUrl: 'https://example.com/a.zip',
-        isEscrowReleased: false,
-        escrowReleaseDate: 'متبقي 14 يوماً بحماية الضمان Escrow',
-        status: 'completed',
-        hasRatedSeller: false
-      },
-      {
-        id: ordAFromBId,
-        productId: prodBId,
-        productTitle: `BRAVO_PRODUCT_${runId}`,
-        productImage: 'https://images.unsplash.com/photo-1551288049-bebda4e38f71?w=400&auto=format&fit=crop&q=60',
-        category: 'قوالب برمجية',
-        sellerId: userB.user.id,
-        sellerUsername: unameB,
-        sellerDisplayName: 'Account Bravo',
-        buyerId: userA.user.id,
-        buyerUsername: unameA,
-        buyerDisplayName: 'Account Alpha',
-        buyerEmail: activeEmailA,
-        unitPrice: 30,
-        quantity: 1,
-        totalPaid: 30,
-        purchasedAt: nowIso,
-        downloadUrl: 'https://example.com/b.zip',
-        isEscrowReleased: false,
-        escrowReleaseDate: 'متبقي 14 يوماً بحماية الضمان Escrow',
-        status: 'completed',
-        hasRatedSeller: false
-      }
-    ]);
+    // Orders: B buys A's product, A buys B's product, and C buys B's product (enabling verified reviews)
+    await req('POST', '/api/orders', {
+      id: ordBFromAId,
+      productId: prodAId,
+      quantity: 1
+    }, { Cookie: userB.cookie });
+    await req('POST', '/api/orders', {
+      id: ordAFromBId,
+      productId: prodBId,
+      quantity: 1
+    }, { Cookie: userA.cookie });
+    await req('POST', '/api/orders', {
+      id: ordCFromBId,
+      productId: prodBId,
+      quantity: 1
+    }, { Cookie: userC.cookie });
+
+    // Verified reviews on B's product from A (1 star) and C (5 stars)
+    await req('POST', '/api/products', {
+      id: prodBId,
+      reviews: [
+        { id: revAOnBId, buyerId: userA.user.id, rating: 1, comment: `ALPHA_REVIEW_${runId}` }
+      ]
+    }, { Cookie: userA.cookie });
+    await req('POST', '/api/products', {
+      id: prodBId,
+      reviews: [
+        { id: revCOnBId, buyerId: userC.user.id, rating: 5, comment: `CHARLIE_REVIEW_${runId}` }
+      ]
+    }, { Cookie: userC.cookie });
 
     // Social & Market conversations between A and B
     await req('POST', '/api/conversations', {
       id: convSocialId,
       type: 'social',
-      userId: userA.user.id,
-      creatorId: userA.user.id,
-      creatorUsername: unameA,
-      creatorDisplayName: 'Account Alpha',
-      creatorAvatar: '',
       participantId: userB.user.id,
       participantUsername: unameB,
       participantDisplayName: 'Account Bravo',
-      participantAvatar: '',
-      isVerified: true,
-      lastMessage: `SOC_MSG_FROM_B_${runId}`,
-      lastMessageTime: nowIso,
-      unreadCount: 0,
-      unreadCountBy: { [unameA]: 0, [unameB]: 0 },
-      unreadCountById: { [userA.user.id]: 0, [userB.user.id]: 0 },
       messages: [
-        { id: `m_soc_a_${runId}`, senderId: userA.user.id, senderUsername: unameA, text: `SOC_MSG_FROM_A_${runId}`, createdAt: nowIso, readBy: [unameA, unameB], readByIds: [userA.user.id, userB.user.id] },
-        { id: `m_soc_b_${runId}`, senderId: userB.user.id, senderUsername: unameB, text: `SOC_MSG_FROM_B_${runId}`, createdAt: new Date(Date.now() + 1000).toISOString(), readBy: [unameA, unameB], readByIds: [userA.user.id, userB.user.id] }
+        { id: `msg_${crypto.randomUUID()}`, text: `SOC_MSG_FROM_A_${runId}` }
       ]
-    });
+    }, { Cookie: userA.cookie });
+    await req('POST', `/api/conversations/${encodeURIComponent(convSocialId)}/messages`, {
+      message: { id: `msg_${crypto.randomUUID()}`, text: `SOC_MSG_FROM_B_${runId}` }
+    }, { Cookie: userB.cookie });
+
     await req('POST', '/api/conversations', {
       id: convMarketId,
       type: 'market',
       relatedProductTitle: `ALPHA_PRODUCT_${runId}`,
-      userId: userB.user.id,
-      creatorId: userB.user.id,
-      creatorUsername: unameB,
-      creatorDisplayName: 'Account Bravo',
-      creatorAvatar: '',
       participantId: userA.user.id,
       participantUsername: unameA,
       participantDisplayName: 'Account Alpha',
-      participantAvatar: '',
-      isVerified: true,
-      lastMessage: `MKT_MSG_FROM_A_${runId}`,
-      lastMessageTime: nowIso,
-      unreadCount: 0,
-      unreadCountBy: { [unameA]: 0, [unameB]: 0 },
-      unreadCountById: { [userA.user.id]: 0, [userB.user.id]: 0 },
       messages: [
-        { id: `m_mkt_b_${runId}`, senderId: userB.user.id, senderUsername: unameB, text: `MKT_MSG_FROM_B_${runId}`, createdAt: nowIso, readBy: [unameA, unameB], readByIds: [userA.user.id, userB.user.id] },
-        { id: `m_mkt_a_${runId}`, senderId: userA.user.id, senderUsername: unameA, text: `MKT_MSG_FROM_A_${runId}`, createdAt: new Date(Date.now() + 1000).toISOString(), readBy: [unameA, unameB], readByIds: [userA.user.id, userB.user.id] }
+        { id: `msg_${crypto.randomUUID()}`, text: `MKT_MSG_FROM_B_${runId}` }
       ]
-    });
+    }, { Cookie: userB.cookie });
+    await req('POST', `/api/conversations/${encodeURIComponent(convMarketId)}/messages`, {
+      message: { id: `msg_${crypto.randomUUID()}`, text: `MKT_MSG_FROM_A_${runId}` }
+    }, { Cookie: userA.cookie });
 
     // Seed pending OTPs (verify, reset, email-change) keyed by userId AND canonicalEmail
     // Shift A's email-change OTP lastSentAt back 120s so we can immediately request delete OTP without sleeping 60s,
@@ -515,12 +458,11 @@ async function main() {
     server = startServerInstance();
     await waitForHealth(server.base);
 
-    // Populate live in-memory lastOtpSentTimes for A's active AND retired emails (otp: and sec-otp: prefixes)
-    await req('POST', '/api/email/send-otp', { email: activeEmailA, username: unameA });
-    await req('POST', '/api/email/send-otp', { email: emailA1, username: unameA });
-    await req('POST', '/api/email/security-alert', { email: activeEmailA, username: unameA, actionType: 'card_change_requested', otpCode: '123456' });
-    const preDelCdActive = await req('POST', '/api/email/send-otp', { email: activeEmailA, username: unameA });
-    const preDelCdSec = await req('POST', '/api/email/security-alert', { email: activeEmailA, username: unameA, actionType: 'card_change_requested', otpCode: '123456' });
+    // Populate live in-memory lastOtpSentTimes for A's active email (otp: and sec-alert: prefixes) using A's authenticated session
+    await req('POST', '/api/email/send-otp', {}, { Cookie: userA.cookie });
+    await req('POST', '/api/email/security-alert', { actionType: 'card_change_requested' }, { Cookie: userA.cookie });
+    const preDelCdActive = await req('POST', '/api/email/send-otp', {}, { Cookie: userA.cookie });
+    const preDelCdSec = await req('POST', '/api/email/security-alert', { actionType: 'card_change_requested' }, { Cookie: userA.cookie });
     record('1.last-otp-cooldown-seeded', preDelCdActive.status === 429 && preDelCdSec.status === 429,
       'تأكيد تفعيل عدّاد التبريد (lastOtpSentTimes) لبريد A قبل الحذف',
       `otp=${preDelCdActive.status}, secOtp=${preDelCdSec.status}`);
@@ -741,7 +683,7 @@ async function main() {
 
     // Check C is alive & untouched (session, cart, review on B's product)
     const cMe = await req('GET', '/api/auth/me', undefined, { Cookie: userC.cookie });
-    const cCartRes = await req('GET', `/api/cart?userId=${encodeURIComponent(userC.user.id)}`);
+    const cCartRes = await req('GET', `/api/cart?userId=${encodeURIComponent(userC.user.id)}`, undefined, { Cookie: userC.cookie });
     const prodsAfterA = (await req('GET', '/api/products')).json || [];
     const prodBAfterA = prodsAfterA.find(p => p.id === prodBId);
     const cReviewIntact = Boolean(prodBAfterA && (prodBAfterA.reviews || []).some(r => r.id === revCOnBId));
@@ -770,11 +712,10 @@ async function main() {
     const aCartGone = !cartsDisk[userA.user.id] && !cartsDisk[safeIdA];
     const bCartProdAGone = Array.isArray(cartsDisk[userB.user.id]) && !cartsDisk[userB.user.id].some(i => i?.product?.id === prodAId) && cartsDisk[userB.user.id].some(i => i?.product?.id === prodBId);
 
-    // Confirm lastOtpSentTimes was purged for BOTH activeEmailA, retired emailA1, and sec-otp:<activeEmailA>:*
-    const postDelOtpActive = await req('POST', '/api/email/send-otp', { email: activeEmailA, username: unameA });
-    const postDelOtpE1 = await req('POST', '/api/email/send-otp', { email: emailA1, username: unameA });
-    const postDelSecOtp = await req('POST', '/api/email/security-alert', { email: activeEmailA, username: unameA, actionType: 'card_change_requested', otpCode: '123456' });
-    const lastOtpCleared = postDelOtpActive.status === 200 && postDelOtpE1.status === 200 && postDelSecOtp.status === 200;
+    // Revoked session of deleted A must be rejected on email OTP endpoints (lastOtpSentTimes purge is also verified live on A2 below)
+    const postDelOtpActive = await req('POST', '/api/email/send-otp', {}, { Cookie: userA.cookie });
+    const postDelSecOtp = await req('POST', '/api/email/security-alert', { actionType: 'card_change_requested' }, { Cookie: userA.cookie });
+    const revokedEmailBlocked = postDelOtpActive.status === 401 && postDelSecOtp.status === 401;
     const stepUpAfterDel = preDelStepUpToken
       ? await req('POST', '/api/auth/consume-step-up', { stepUpToken: preDelStepUpToken, action: 'CHANGE_PASSWORD' }, { Cookie: userA.cookie })
       : { status: 401 };
@@ -783,58 +724,60 @@ async function main() {
     record('2.security-stores-purged',
       aInRevoked && !aSessionsLeft && aUserGone && aCartGone && bCartProdAGone &&
       !retiredHasA && !pendingVerifyHasA && !pendingResetHasA && !pendingChgHasA &&
-      !pendingRegHasA && !otpRatesHasA && !throttlesHasA && lastOtpCleared && stepUpRejected,
-      'تنظيف كامل لمخازن الخادم الأمنية (revoked_users، الجلسات، المستخدم، السلال، البريد المتقاعد E1/E2، OTP، pendingRegistrations، otpRates، throttles، stepUpToken، وlastOtpSentTimes)',
-      `rev=${aInRevoked}, sessLeft=${aSessionsLeft}, userGone=${aUserGone}, aCartGone=${aCartGone}, bCartClean=${bCartProdAGone}, retired=${retiredHasA}, pv=${pendingVerifyHasA}, pr=${pendingResetHasA}, pc=${pendingChgHasA}, preg=${pendingRegHasA}, rates=${otpRatesHasA}, thr=${throttlesHasA}, su=${stepUpAfterDel.status}, lastOtp=${postDelOtpActive.status}/${postDelOtpE1.status}/${postDelSecOtp.status}`);
+      !pendingRegHasA && !otpRatesHasA && !throttlesHasA && revokedEmailBlocked && stepUpRejected,
+      'تنظيف كامل لمخازن الخادم الأمنية (revoked_users، الجلسات، المستخدم، السلال، البريد المتقاعد E1/E2، OTP، pendingRegistrations، otpRates، throttles، stepUpToken، ورفض جلسة A المحذوفة)',
+      `rev=${aInRevoked}, sessLeft=${aSessionsLeft}, userGone=${aUserGone}, aCartGone=${aCartGone}, bCartClean=${bCartProdAGone}, retired=${retiredHasA}, pv=${pendingVerifyHasA}, pr=${pendingResetHasA}, pc=${pendingChgHasA}, preg=${pendingRegHasA}, rates=${otpRatesHasA}, thr=${throttlesHasA}, su=${stepUpAfterDel.status}, revokedOtp=${postDelOtpActive.status}/${postDelSecOtp.status}`);
 
-    // Check user lookup endpoints do NOT return deleted A
-    const allUsersRes = await req('GET', '/api/users');
+    // Check user lookup endpoints do NOT return deleted A (authenticated B for /api/users list)
+    const allUsersRes = await req('GET', '/api/users', undefined, { Cookie: userB.cookie });
+    const allUsersArr = Array.isArray(allUsersRes.json) ? allUsersRes.json : [];
     const getByIdRes = await req('GET', `/api/users/${encodeURIComponent(userA.user.id)}`);
     const getByUnameRes = await req('GET', `/api/users/${encodeURIComponent(unameA)}`);
     const getByEmailRes = await req('GET', `/api/users/${encodeURIComponent(activeEmailA)}`);
     const resolveRes = await req('GET', `/api/auth/resolve-identifier?identifier=${encodeURIComponent(unameA)}`);
     record('2.user-lookups-hidden',
-      !(allUsersRes.json || []).some(u => u && u.id === userA.user.id) &&
+      allUsersRes.status === 200 && Array.isArray(allUsersRes.json) &&
+      !allUsersArr.some(u => u && u.id === userA.user.id) &&
       getByIdRes.status >= 400 && getByUnameRes.status === 404 && getByEmailRes.status === 404 && resolveRes.status === 404,
       'إخفاء الحساب المحذوف A من جميع مسارات البحث (/api/users و /api/users/:id|username|email و resolve-identifier)',
-      `allHasA=${(allUsersRes.json||[]).some(u=>u?.id===userA.user.id)}, id=${getByIdRes.status}, uname=${getByUnameRes.status}, email=${getByEmailRes.status}, resolve=${resolveRes.status}`);
+      `allStatus=${allUsersRes.status}, allHasA=${allUsersArr.some(u=>u?.id===userA.user.id)}, id=${getByIdRes.status}, uname=${getByUnameRes.status}, email=${getByEmailRes.status}, resolve=${resolveRes.status}`);
 
-    // Check delayed zombie overwrite/send locks + buyerEmail anti-restore + cart anti-revive
+    // Check delayed zombie overwrite/send locks + buyerEmail anti-restore + cart anti-revive (authenticated as B)
     await req('POST', '/api/orders', {
       id: ordBFromAId,
       sellerId: 'hijacked_id',
       sellerDeleted: false,
       sellerDisplayName: 'Hijacked'
-    });
+    }, { Cookie: userB.cookie });
     await req('POST', '/api/orders', {
       id: ordAFromBId,
       buyerDeleted: false,
       buyerEmail: 'restored_leak@gmail.com'
-    });
+    }, { Cookie: userB.cookie });
     await req('POST', '/api/cart', {
       userId: userB.user.id,
       items: [
         { product: { id: prodAId, title: `ALPHA_PRODUCT_${runId}`, price: 20, sellerId: userA.user.id, seller: { username: unameA, displayName: 'Account Alpha' }, media: [] }, quantity: 1 },
         { product: { id: prodBId, title: `BRAVO_PRODUCT_${runId}`, price: 30, sellerId: userB.user.id, seller: { username: unameB, displayName: 'Account Bravo' }, media: [] }, quantity: 2 }
       ]
-    });
-    const bCartAfterReviveAttempt = (await req('GET', `/api/cart?userId=${encodeURIComponent(userB.user.id)}`)).json || [];
-    const cartAntiReviveOk = !bCartAfterReviveAttempt.some(i => i?.product?.id === prodAId) && bCartAfterReviveAttempt.some(i => i?.product?.id === prodBId);
-    const ordCheckAfterHijack = ((await req('GET', `/api/orders?buyerId=${encodeURIComponent(userB.user.id)}`)).json || []).find(o => o.id === ordBFromAId);
-    const ordABAfterEmailSpoof = ((await req('GET', `/api/orders?sellerId=${encodeURIComponent(userB.user.id)}`)).json || []).find(o => o.id === ordAFromBId);
+    }, { Cookie: userB.cookie });
+    const bCartAfterReviveAttempt = (await req('GET', `/api/cart?userId=${encodeURIComponent(userB.user.id)}`, undefined, { Cookie: userB.cookie })).json || [];
+    const cartAntiReviveOk = Array.isArray(bCartAfterReviveAttempt) && !bCartAfterReviveAttempt.some(i => i?.product?.id === prodAId) && bCartAfterReviveAttempt.some(i => i?.product?.id === prodBId);
+    const ordCheckAfterHijack = ((await req('GET', `/api/orders?buyerId=${encodeURIComponent(userB.user.id)}`, undefined, { Cookie: userB.cookie })).json || []).find(o => o.id === ordBFromAId);
+    const ordABAfterEmailSpoof = ((await req('GET', `/api/orders?sellerId=${encodeURIComponent(userB.user.id)}`, undefined, { Cookie: userB.cookie })).json || []).find(o => o.id === ordAFromBId);
     const sendSocBlocked = await req('POST', `/api/conversations/${encodeURIComponent(convSocialId)}/messages`, {
-      message: { id: `m_blk_soc_${runId}`, senderId: userB.user.id, senderUsername: unameB, text: 'blocked', createdAt: new Date().toISOString() }
-    });
+      message: { id: `msg_${crypto.randomUUID()}`, text: 'blocked', createdAt: new Date().toISOString() }
+    }, { Cookie: userB.cookie });
     const sendMktBlocked = await req('POST', `/api/conversations/${encodeURIComponent(convMarketId)}/messages`, {
-      message: { id: `m_blk_mkt_${runId}`, senderId: userB.user.id, senderUsername: unameB, text: 'blocked', createdAt: new Date().toISOString() }
-    });
+      message: { id: `msg_${crypto.randomUUID()}`, text: 'blocked', createdAt: new Date().toISOString() }
+    }, { Cookie: userB.cookie });
     const overwriteConvBlocked = await req('POST', '/api/conversations', {
       id: convSocialId,
       type: 'social',
       creatorId: userA.user.id,
       participantId: userB.user.id,
       creatorDeleted: false
-    });
+    }, { Cookie: userB.cookie });
     record('2.frozen-locks-and-anti-hijack',
       Boolean(ordCheckAfterHijack?.sellerDeleted && ordCheckAfterHijack?.sellerId === userA.user.id && String(ordCheckAfterHijack?.sellerDisplayName || '').includes('الحساب محذوف')) &&
       Boolean(ordABAfterEmailSpoof?.buyerDeleted && ordABAfterEmailSpoof?.buyerEmail === '') &&
@@ -955,8 +898,8 @@ async function main() {
       }
 
       // Seller orders check (B as seller sees deleted buyer A with empty email)
-      const sellerOrdsApi = await req('GET', `/api/orders?sellerId=${encodeURIComponent(userB.user.id)}`);
-      const ordAB = (sellerOrdsApi.json || []).find(o => o.id === ordAFromBId);
+      const sellerOrdsApi = await req('GET', `/api/orders?sellerId=${encodeURIComponent(userB.user.id)}`, undefined, { Cookie: userB.cookie });
+      const ordAB = (Array.isArray(sellerOrdsApi.json) ? sellerOrdsApi.json : []).find(o => o.id === ordAFromBId);
       const sellerOrdOk = Boolean(ordAB && ordAB.buyerDeleted === true && ordAB.buyerEmail === '' && String(ordAB.buyerDisplayName || '').includes('الحساب محذوف'));
 
       const cycleOk = feedOk && socOk && !hasProdA && hasProdB && ratingOk && cartOk && purOk && mktOk && sellerOrdOk;
@@ -976,18 +919,18 @@ async function main() {
     await waitForHealth(server.base);
     const postsRestart = (await req('GET', '/api/posts')).json || [];
     const prodsRestart = (await req('GET', '/api/products')).json || [];
-    const bCartRestart = (await req('GET', `/api/cart?userId=${encodeURIComponent(userB.user.id)}`)).json || [];
-    const bBuyerOrdsRestart = (await req('GET', `/api/orders?buyerId=${encodeURIComponent(userB.user.id)}`)).json || [];
+    const bCartRestart = (await req('GET', `/api/cart?userId=${encodeURIComponent(userB.user.id)}`, undefined, { Cookie: userB.cookie })).json || [];
+    const bBuyerOrdsRestart = (await req('GET', `/api/orders?buyerId=${encodeURIComponent(userB.user.id)}`, undefined, { Cookie: userB.cookie })).json || [];
     const sendAfterRestart = await req('POST', `/api/conversations/${encodeURIComponent(convSocialId)}/messages`, {
-      message: { id: `m_rst_${runId}`, senderId: userB.user.id, senderUsername: unameB, text: 'after restart', createdAt: new Date().toISOString() }
-    });
+      message: { id: `msg_${crypto.randomUUID()}`, text: 'after restart', createdAt: new Date().toISOString() }
+    }, { Cookie: userB.cookie });
     const overwriteAfterRestart = await req('POST', '/api/conversations', {
       id: convSocialId,
       type: 'social',
       creatorId: userA.user.id,
       participantId: userB.user.id,
       creatorDeleted: false
-    });
+    }, { Cookie: userB.cookie });
     const bPostRestart = postsRestart.find(p => p.id === postBId);
     const bProdRestart = prodsRestart.find(p => p.id === prodBId);
     const bOrdRestart = bBuyerOrdsRestart.find(o => o.id === ordBFromAId);
@@ -1004,22 +947,25 @@ async function main() {
 
     // 6. Re-register A2 with SAME username and SAME email (and verify retired E1 is also freed/unblocked!)
     const userA2 = await registerApiUser({ displayName: 'Account Alpha Reborn', username: unameA, email: activeEmailA, password: passA2 });
-    const hsRes = await req('POST', '/api/auth/handshake', {});
+    const hsRes = await req('POST', '/api/auth/handshake', {}, { 'x-live-test-secret': TEST_SECRET });
     const e1Avail = await req('GET', `/api/auth/check-availability?email=${encodeURIComponent(emailA1)}`, undefined, {
-      'x-handshake-token': hsRes.json?.handshakeToken || ''
+      'x-handshake-token': hsRes.json?.handshakeToken || '',
+      'x-live-test-secret': TEST_SECRET
     });
     const a2NewUid = userA2.user.id !== userA.user.id;
-    const a2BuyerOrds = (await req('GET', `/api/orders?buyerId=${encodeURIComponent(userA2.user.id)}`)).json || [];
-    const a2SellerOrds = (await req('GET', `/api/orders?sellerId=${encodeURIComponent(userA2.user.id)}`)).json || [];
-    const a2Convs = (await req('GET', `/api/conversations?userId=${encodeURIComponent(userA2.user.id)}`)).json || [];
-    const a2LegacyConvs = (await req('GET', `/api/conversations?username=${encodeURIComponent(unameA)}`)).json || [];
+    const a2OtpFresh = await req('POST', '/api/email/send-otp', {}, { Cookie: userA2.cookie });
+    const a2SecOtpFresh = await req('POST', '/api/email/security-alert', { actionType: 'card_change_requested' }, { Cookie: userA2.cookie });
+    const a2BuyerOrds = (await req('GET', `/api/orders?buyerId=${encodeURIComponent(userA2.user.id)}`, undefined, { Cookie: userA2.cookie })).json || [];
+    const a2SellerOrds = (await req('GET', `/api/orders?sellerId=${encodeURIComponent(userA2.user.id)}`, undefined, { Cookie: userA2.cookie })).json || [];
+    const a2Convs = (await req('GET', `/api/conversations?userId=${encodeURIComponent(userA2.user.id)}`, undefined, { Cookie: userA2.cookie })).json || [];
+    const a2LegacyConvs = (await req('GET', `/api/conversations?username=${encodeURIComponent(unameA)}`, undefined, { Cookie: userA2.cookie })).json || [];
 
     // Strict ID permissions check (post, product, comment, review)
-    const a2DelBPost = await req('DELETE', `/api/posts/${encodeURIComponent(postBId)}?requesterUserId=${encodeURIComponent(userA2.user.id)}`);
-    const a2DelBComment = await req('DELETE', `/api/posts/${encodeURIComponent(postBId)}/comments/${encodeURIComponent(cmtBOnBId)}?requesterUserId=${encodeURIComponent(userA2.user.id)}`);
-    const a2DelBProd = await req('DELETE', `/api/products/${encodeURIComponent(prodBId)}?requesterUserId=${encodeURIComponent(userA2.user.id)}`);
-    const a2DelCRev = await req('DELETE', `/api/products/${encodeURIComponent(prodBId)}/reviews/${encodeURIComponent(revCOnBId)}?requesterUserId=${encodeURIComponent(userA2.user.id)}`);
-    const bDelCRev = await req('DELETE', `/api/products/${encodeURIComponent(prodBId)}/reviews/${encodeURIComponent(revCOnBId)}?requesterUserId=${encodeURIComponent(userB.user.id)}`);
+    const a2DelBPost = await req('DELETE', `/api/posts/${encodeURIComponent(postBId)}`, undefined, { Cookie: userA2.cookie });
+    const a2DelBComment = await req('DELETE', `/api/posts/${encodeURIComponent(postBId)}/comments/${encodeURIComponent(cmtBOnBId)}`, undefined, { Cookie: userA2.cookie });
+    const a2DelBProd = await req('DELETE', `/api/products/${encodeURIComponent(prodBId)}`, undefined, { Cookie: userA2.cookie });
+    const a2DelCRev = await req('DELETE', `/api/products/${encodeURIComponent(prodBId)}/reviews/${encodeURIComponent(revCOnBId)}`, undefined, { Cookie: userA2.cookie });
+    const bDelCRev = await req('DELETE', `/api/products/${encodeURIComponent(prodBId)}/reviews/${encodeURIComponent(revCOnBId)}`, undefined, { Cookie: userB.cookie });
 
     // Log A2 into browser pre-seeded with stale shared_conversations_pool & old A keys -> must NOT leak old data!
     const ctxA2 = await browser.newContext({ viewport: { width: 1280, height: 800 } });
@@ -1056,53 +1002,35 @@ async function main() {
     }, userA2.user.id);
 
     // New Social & Market chats + NEW order between B and A2 -> completely separate IDs; old chats stay locked & marked deleted!
-    const newSocConvId = `conv_new_soc_a2b_${runId}`;
-    const newMktConvId = `conv_new_mkt_a2b_${runId}`;
-    const newOrdA2BId = `ord_new_a2b_${runId}`;
+    const newSocConvId = `conv_${crypto.randomUUID()}`;
+    const newMktConvId = `conv_${crypto.randomUUID()}`;
+    const newOrdA2BId = `ord_${crypto.randomUUID()}`;
     const createNewOrd = await req('POST', '/api/orders', {
       id: newOrdA2BId,
       productId: prodBId,
-      productTitle: `BRAVO_PRODUCT_${runId}`,
-      category: 'قوالب برمجية',
-      sellerId: userB.user.id,
-      sellerUsername: unameB,
-      sellerDisplayName: 'Account Bravo',
-      buyerId: userA2.user.id,
-      buyerUsername: unameA,
-      buyerDisplayName: 'Account Alpha Reborn',
-      buyerEmail: activeEmailA,
-      unitPrice: 30,
-      quantity: 1,
-      totalPaid: 30,
-      purchasedAt: new Date().toISOString(),
-      status: 'completed'
-    });
+      quantity: 1
+    }, { Cookie: userA2.cookie });
     const createNewSoc = await req('POST', '/api/conversations', {
       id: newSocConvId, type: 'social',
-      creatorId: userB.user.id, creatorUsername: unameB, creatorDisplayName: 'Account Bravo',
       participantId: userA2.user.id, participantUsername: unameA, participantDisplayName: 'Account Alpha Reborn',
-      unreadCountById: { [userB.user.id]: 0, [userA2.user.id]: 1 },
-      messages: [{ id: `m_ns_${runId}`, senderId: userB.user.id, senderUsername: unameB, text: 'FRESH_SOC', createdAt: new Date().toISOString() }],
-      lastMessage: 'FRESH_SOC', lastMessageTime: new Date().toISOString()
-    });
+      messages: [{ id: `msg_${crypto.randomUUID()}`, text: 'FRESH_SOC' }]
+    }, { Cookie: userB.cookie });
     const createNewMkt = await req('POST', '/api/conversations', {
       id: newMktConvId, type: 'market', relatedProductTitle: `BRAVO_PRODUCT_${runId}`,
-      creatorId: userB.user.id, creatorUsername: unameB, creatorDisplayName: 'Account Bravo',
       participantId: userA2.user.id, participantUsername: unameA, participantDisplayName: 'Account Alpha Reborn',
-      unreadCountById: { [userB.user.id]: 0, [userA2.user.id]: 1 },
-      messages: [{ id: `m_nm_${runId}`, senderId: userB.user.id, senderUsername: unameB, text: 'FRESH_MKT', createdAt: new Date().toISOString() }],
-      lastMessage: 'FRESH_MKT', lastMessageTime: new Date().toISOString()
-    });
-    const bConvsCheck = (await req('GET', `/api/conversations?userId=${encodeURIComponent(userB.user.id)}`)).json || [];
+      messages: [{ id: `msg_${crypto.randomUUID()}`, text: 'FRESH_MKT' }]
+    }, { Cookie: userB.cookie });
+    const bConvsCheck = (await req('GET', `/api/conversations?userId=${encodeURIComponent(userB.user.id)}`, undefined, { Cookie: userB.cookie })).json || [];
     const oldSocStillDeleted = bConvsCheck.find(c => c.id === convSocialId)?.creatorDeleted === true;
     const oldMktStillDeleted = bConvsCheck.find(c => c.id === convMarketId)?.participantDeleted === true;
-    const a2ConvsAfterNew = (await req('GET', `/api/conversations?userId=${encodeURIComponent(userA2.user.id)}`)).json || [];
+    const a2ConvsAfterNew = (await req('GET', `/api/conversations?userId=${encodeURIComponent(userA2.user.id)}`, undefined, { Cookie: userA2.cookie })).json || [];
     const a2OnlySeesNew = a2ConvsAfterNew.length === 2 && a2ConvsAfterNew.every(c => (c.id === newSocConvId || c.id === newMktConvId) && c.unreadCount === 1);
-    const a2OrdsAfterNew = (await req('GET', `/api/orders?buyerId=${encodeURIComponent(userA2.user.id)}`)).json || [];
+    const a2OrdsAfterNew = (await req('GET', `/api/orders?buyerId=${encodeURIComponent(userA2.user.id)}`, undefined, { Cookie: userA2.cookie })).json || [];
     const a2OnlySeesNewOrd = a2OrdsAfterNew.length === 1 && a2OrdsAfterNew[0]?.id === newOrdA2BId;
 
     record('5.re-register-a2-isolation',
       a2NewUid &&
+      a2OtpFresh.status === 200 && a2SecOtpFresh.status === 200 &&
       (e1Avail.json?.emailAvailable === true || e1Avail.json?.available === true) &&
       a2BuyerOrds.length === 0 && a2SellerOrds.length === 0 &&
       a2Convs.length === 0 && !a2LegacyConvs.some(c => c.id === convSocialId || c.id === convMarketId) &&
@@ -1111,8 +1039,8 @@ async function main() {
       createNewOrd.status === 200 && a2OnlySeesNewOrd &&
       createNewSoc.status === 200 && createNewMkt.status === 200 &&
       oldSocStillDeleted && oldMktStillDeleted && a2OnlySeesNew,
-      'إعادة التسجيل بنفس اسم المستخدم والبريد (A2): معرّف جديد، تحرير E1 المتقاعد، عزل كامل، عدم تسرب مجمع المحادثات المحلي القديم، مناعة ضد إشارة الخروج، صلاحيات صارمة، طلب ومحادثات جديدة منفصلة',
-      `newUid=${a2NewUid}, e1Avail=${e1Avail.json?.available}, a2Ords=${a2BuyerOrds.length}/${a2SellerOrds.length}, a2Convs=${a2Convs.length}, perms=${a2DelBPost.status}/${a2DelBComment.status}/${a2DelBProd.status}/${a2DelCRev.status}/${bDelCRev.status}, noPoolLeak=${a2NoStalePoolLeak}, stayIn=${a2StillLoggedIn}, newOrd=${a2OnlySeesNewOrd}, oldDel=${oldSocStillDeleted}/${oldMktStillDeleted}, a2New=${a2OnlySeesNew}`);
+      'إعادة التسجيل بنفس اسم المستخدم والبريد (A2): معرّف جديد، تصفير تبريد OTP، تحرير E1 المتقاعد، عزل كامل، عدم تسرب مجمع المحادثات المحلي القديم، مناعة ضد إشارة الخروج، صلاحيات صارمة، طلب ومحادثات جديدة منفصلة',
+      `newUid=${a2NewUid}, otpFresh=${a2OtpFresh.status}/${a2SecOtpFresh.status}, e1Avail=${e1Avail.json?.available}, a2Ords=${a2BuyerOrds.length}/${a2SellerOrds.length}, a2Convs=${a2Convs.length}, perms=${a2DelBPost.status}/${a2DelBComment.status}/${a2DelBProd.status}/${a2DelCRev.status}/${bDelCRev.status}, noPoolLeak=${a2NoStalePoolLeak}, stayIn=${a2StillLoggedIn}, newOrd=${a2OnlySeesNewOrd}, oldDel=${oldSocStillDeleted}/${oldMktStillDeleted}, a2New=${a2OnlySeesNew}`);
 
     // 7. Delete B too -> verify both-party deleted old orders & conversations are permanently purged from disk
     const delBRes = await req('POST', '/api/auth/delete-account', {
