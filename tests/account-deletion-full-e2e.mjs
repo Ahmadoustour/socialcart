@@ -149,17 +149,27 @@ async function req(method, endpoint, body = undefined, headers = {}) {
 }
 
 async function registerApiUser(u) {
-  const res = await req('POST', '/api/auth/register', u, {
+  const res = await req('POST', '/api/users', u, {
     'x-live-test-secret': TEST_SECRET
   });
-  if ((res.status !== 200 && res.status !== 201) || !res.json?.user?.id) {
+  const createdUser = res.json?.user || res.json;
+  if ((res.status !== 200 && res.status !== 201) || !createdUser?.id) {
     throw new Error(`Failed to register ${u.username}: ${res.status} ${res.text}`);
   }
+  const loginRes = await req('POST', '/api/auth/login', {
+    identifier: u.email || u.username,
+    password: u.password
+  }, {
+    'x-live-test-secret': TEST_SECRET
+  });
+  if (loginRes.status !== 200) {
+    throw new Error(`Failed to login ${u.username} after registration: ${loginRes.status} ${loginRes.text}`);
+  }
   return {
-    ...res,
-    cookie: extractCookie(res.res, 'sc_session'),
-    keyring: extractCookie(res.res, 'sc_keyring'),
-    user: res.json.user
+    ...loginRes,
+    cookie: extractCookie(loginRes.res, 'sc_session'),
+    keyring: extractCookie(loginRes.res, 'sc_keyring'),
+    user: loginRes.json?.user || createdUser
   };
 }
 
