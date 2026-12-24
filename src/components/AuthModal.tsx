@@ -538,7 +538,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
     const emailCheck = validateEmailFormat(resetEmail.trim());
     if (!emailCheck.valid) {
-      setErrorMsg(emailCheck.reason || 'يرجى إدخال بريد إلكتروني صحيح لاستلام رمز إعادة التعيين.');
+      setErrorMsg(
+        emailCheck.reason && emailCheck.reason.includes('ASCII')
+          ? emailCheck.reason
+          : 'يرجى إدخال بريد إلكتروني صحيح لاستلام رمز إعادة التعيين.'
+      );
       return;
     }
     const email = canonicalizeEmail(resetEmail);
