@@ -2445,14 +2445,13 @@ export default function App() {
 
   const handleDeleteReview = async (productId: string, reviewId: string) => {
     bumpProductMutationEpoch();
-    const updatedProductsToSync: Product[] = [];
     const nextProducts = (productsRef.current.length > 0 ? productsRef.current : products).map(p => {
       if (p.id === productId) {
         const nextReviews = (p.reviews || []).filter(r => r.id !== reviewId);
         const avg = nextReviews.length > 0
           ? Number((nextReviews.reduce((s, r) => s + Number(r.rating || 0), 0) / nextReviews.length).toFixed(1))
           : 0;
-        const updatedProd = {
+        return {
           ...p,
           rating: avg,
           reviews: nextReviews,
@@ -2462,8 +2461,6 @@ export default function App() {
             reviewsCount: nextReviews.length
           }
         };
-        updatedProductsToSync.push(updatedProd);
-        return updatedProd;
       }
       return p;
     });
@@ -2471,10 +2468,6 @@ export default function App() {
     setProducts(nextProducts);
 
     await deleteRemoteReview(productId, reviewId, currentUser?.id && currentUser.id !== 'guest' ? currentUser.id : undefined);
-
-    for (const prod of updatedProductsToSync) {
-      await saveRemoteProduct(prod);
-    }
   };
 
   // 6. Report and Refund Submission

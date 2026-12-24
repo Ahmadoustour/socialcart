@@ -2137,6 +2137,7 @@ app.delete("/api/products/:productId/reviews/:reviewId", (req, res) => {
         ? Number((updatedReviews.reduce((acc: number, r: any) => acc + Number(r.rating || 0), 0) / reviewsCount).toFixed(1))
         : 0;
       
+      products[prodIndex].rating = avgRating;
       products[prodIndex].reviews = updatedReviews;
       if (products[prodIndex].seller) {
         products[prodIndex].seller.reviewsCount = reviewsCount;
