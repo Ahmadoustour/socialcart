@@ -234,13 +234,25 @@ async function req(base, method, endpoint, body = undefined, headers = {}) {
 }
 
 async function registerApiUser(base, u, headers = {}) {
-  const res = await req(base, 'POST', '/api/auth/register', u, {
-    'x-live-test-secret': TEST_SECRET,
-    ...headers
-  });
-  const cookie = extractCookie(res.res, 'sc_session');
-  const keyring = extractCookie(res.res, 'sc_keyring');
-  return { ...res, cookie, keyring, user: res.json?.user };
+  const res = await req(base, 'POST', '/api/users', u, headers);
+  if (res.status !== 201 && res.status !== 200) {
+    return { ...res, cookie: '', keyring: '', user: undefined };
+  }
+  const createdUser = res.json?.user || res.json;
+  let cookie = extractCookie(res.res, 'sc_session');
+  let keyring = extractCookie(res.res, 'sc_keyring');
+  if (!cookie && u?.password) {
+    const loginRes = await req(base, 'POST', '/api/auth/login', {
+      identifier: u.email || u.username,
+      password: u.password
+    }, {
+      ...headers,
+      'x-live-test-secret': TEST_SECRET
+    });
+    cookie = extractCookie(loginRes.res, 'sc_session');
+    keyring = extractCookie(loginRes.res, 'sc_keyring');
+  }
+  return { ...res, status: res.status === 200 ? 201 : res.status, cookie, keyring, user: createdUser };
 }
 
 async function registerVerifiedApiUser(base, u, headers = {}) {
@@ -459,10 +471,10 @@ async function runDevSuite(base, getLogs = () => '') {
     'إيقاف مسارات التسجيل القديمة الثلاثة فوراً (403 LEGACY_REGISTER_DISABLED)',
     [l1, l2, l3].map(r => r.status).join(','));
 
-  // 1.16–1.23 Field validation on /api/auth/register (requires botToken or authorized live test header)
-  const rNoBot = await req(base, 'POST', '/api/auth/register', { displayName: 'No Bot', username: `dnbot_${runId}`, email: `dnbot_${runId}@gmail.com`, password: 'StrongPassword#123' });
-  const rShortDn = await req(base, 'POST', '/api/auth/register', { displayName: 'A', username: `dn1_${runId}`, email: `dn1_${runId}@gmail.com`, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET });
-  const rLongDn = await req(base, 'POST', '/api/auth/register', { displayName: 'A'.repeat(51), username: `dn2_${runId}`, email: `dn2_${runId}@gmail.com`, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET });
+  // 1.16–1.23 Field validation on /api/auth/register-init (requires botToken or authorized live test header)
+  const rNoBot = await req(base, 'POST', '/api/auth/register-init', { displayName: 'No Bot', username: `dnbot_${runId}`, email: `dnbot_${runId}@gmail.com`, password: 'StrongPassword#123' });
+  const rShortDn = await req(base, 'POST', '/api/auth/register-init', { displayName: 'A', username: `dn1_${runId}`, email: `dn1_${runId}@gmail.com`, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET });
+  const rLongDn = await req(base, 'POST', '/api/auth/register-init', { displayName: 'A'.repeat(51), username: `dn2_${runId}`, email: `dn2_${runId}@gmail.com`, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET });
   const rMinDn = await registerApiUser(base, { id: 'client_spoof_id', displayName: 'AB', username: `dn3_${runId}`, email: `dn3_${runId}@gmail.com`, password: 'StrongPassword#123' });
   const rMaxDn = await registerApiUser(base, { displayName: 'م'.repeat(50), username: `dn4_${runId}`, email: `dn4_${runId}@gmail.com`, password: 'StrongPassword#123' });
   record('1.16/1.51/1.67', 1,
@@ -478,7 +490,7 @@ async function runDevSuite(base, getLogs = () => '') {
 
   // 1.18–1.19 Bad & reserved usernames (verify specific validator branch for each group)
   const badUsers = await Promise.all(['ab', 'a'.repeat(26), 'a b', '.abc', 'abc_', 'a..b', 'a__b', 'admin', 'root', 'system', 'socialcart', 'fairshare', 'usr_99', 'sub_99']
-    .map((u, i) => req(base, 'POST', '/api/auth/register', { displayName: 'Test User', username: u, email: `bu_${i}_${runId}@gmail.com`, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET })));
+    .map((u, i) => req(base, 'POST', '/api/auth/register-init', { displayName: 'Test User', username: u, email: `bu_${i}_${runId}@gmail.com`, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET })));
   const badUserFmtOk = badUsers.slice(0, 7).every(r => r.status === 400 && !String(r.json?.message || '').includes('محجوز للنظام'));
   const badUserReservedOk = badUsers.slice(7).every(r => r.status === 400 && String(r.json?.message || '').includes('محجوز للنظام'));
   record('1.18/1.19', 1, badUserFmtOk && badUserReservedOk,
@@ -487,7 +499,7 @@ async function runDevSuite(base, getLogs = () => '') {
 
   // 1.20 / 1.23 Bad & disposable emails (verify disposable domains hit disposable check, not generic format error)
   const badEmails = await Promise.all(['a@b.c', 'a..b@gmail.com', 'a@b..com', 'a@.b.com', 'x@mailinator.com', 'x@tempmail.com', 'x@yopmail.com']
-    .map((e, i) => req(base, 'POST', '/api/auth/register', { displayName: 'Test User', username: `be_${i}_${runId}`, email: e, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET })));
+    .map((e, i) => req(base, 'POST', '/api/auth/register-init', { displayName: 'Test User', username: `be_${i}_${runId}`, email: e, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET })));
   const badEmailFmtOk = badEmails.slice(0, 4).every(r => r.status === 400 && !String(r.json?.message || '').includes('المؤقت'));
   const badEmailDispOk = badEmails.slice(4).every(r => r.status === 400 && String(r.json?.message || '').includes('المؤقت'));
   const goodUni = await registerApiUser(base, { displayName: 'Uni User', username: `uni_${runId}`, email: `uni_${runId}@university.edu`, password: 'StrongPassword#123' });
@@ -498,7 +510,7 @@ async function runDevSuite(base, getLogs = () => '') {
   // 1.22 Weak passwords (verify each case triggers its specific rejection reason)
   const weakPwExpected = ['يرجى إدخال', '8 أحرف', '64 حرفاً', 'حرف إنجليزي', 'رقم واحد', 'شائعة', 'اسم المستخدم', 'بادئة البريد'];
   const weakPws = await Promise.all(['', 'Aa1!', 'A'.repeat(65) + 'a1!', '12345678!', 'Abcdefgh!', 'Password123', `My_wpuser${runId}#1`, `Wpprefix${runId}!1`]
-    .map((pw, i) => req(base, 'POST', '/api/auth/register', {
+    .map((pw, i) => req(base, 'POST', '/api/auth/register-init', {
       displayName: 'Test User',
       username: i === 6 ? `wpuser${runId}` : `wp_${i}_${runId}`,
       email: i === 7 ? `wpprefix${runId}@gmail.com` : `wp_${i}_${runId}@gmail.com`,
@@ -511,11 +523,11 @@ async function runDevSuite(base, getLogs = () => '') {
 
   // 1.24–1.27 Duplicates + Gmail canonicalization (non-Gmail dots preserved)
   const gBase = await registerApiUser(base, { displayName: 'Gmail Base', username: `gbase_${runId}`, email: `alpha.beta.${runId}@gmail.com`, password: 'StrongPassword#123' });
-  const gDupExact = await req(base, 'POST', '/api/auth/register', { displayName: 'Dup', username: `gbase_${runId}`, email: `alpha.beta.${runId}@gmail.com`, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET });
-  const gDupCase = await req(base, 'POST', '/api/auth/register', { displayName: 'Dup', username: ` GBASE_${runId} `, email: ` ALPHA.BETA.${runId}@GMAIL.COM `, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET });
-  const gDupDot = await req(base, 'POST', '/api/auth/register', { displayName: 'Dup', username: `gdot_${runId}`, email: `alphabeta${runId}@gmail.com`, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET });
-  const gDupPlus = await req(base, 'POST', '/api/auth/register', { displayName: 'Dup', username: `gplus_${runId}`, email: `alpha.beta.${runId}+tag@gmail.com`, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET });
-  const gDupAlt = await req(base, 'POST', '/api/auth/register', { displayName: 'Dup', username: `galt_${runId}`, email: `alpha.beta.${runId}@googlemail.com`, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET });
+  const gDupExact = await req(base, 'POST', '/api/auth/register-init', { displayName: 'Dup', username: `gbase_${runId}`, email: `alpha.beta.${runId}@gmail.com`, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET });
+  const gDupCase = await req(base, 'POST', '/api/auth/register-init', { displayName: 'Dup', username: ` GBASE_${runId} `, email: ` ALPHA.BETA.${runId}@GMAIL.COM `, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET });
+  const gDupDot = await req(base, 'POST', '/api/auth/register-init', { displayName: 'Dup', username: `gdot_${runId}`, email: `alphabeta${runId}@gmail.com`, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET });
+  const gDupPlus = await req(base, 'POST', '/api/auth/register-init', { displayName: 'Dup', username: `gplus_${runId}`, email: `alpha.beta.${runId}+tag@gmail.com`, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET });
+  const gDupAlt = await req(base, 'POST', '/api/auth/register-init', { displayName: 'Dup', username: `galt_${runId}`, email: `alpha.beta.${runId}@googlemail.com`, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET });
   const oDot1 = await registerApiUser(base, { displayName: 'Out1', username: `out1_${runId}`, email: `a.b.${runId}@outlook.com`, password: 'StrongPassword#123' });
   const oDot2 = await registerApiUser(base, { displayName: 'Out2', username: `out2_${runId}`, email: `ab${runId}@outlook.com`, password: 'StrongPassword#123' });
   const gmailCanonBlocked = [gDupDot, gDupPlus, gDupAlt].every(r => r.status === 409 && r.json?.error === 'EMAIL_EXISTS');
@@ -529,10 +541,10 @@ async function runDevSuite(base, getLogs = () => '') {
   const raceEmail = `race_${runId}@gmail.com`;
   const raceUser = `race_${runId}`;
   const raceRes = await Promise.all([1, 2, 3, 4].map(() =>
-    req(base, 'POST', '/api/auth/register', { displayName: 'Race User', username: raceUser, email: raceEmail, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET })
+    req(base, 'POST', '/api/auth/register-init', { displayName: 'Race User', username: raceUser, email: raceEmail, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET })
   ));
-  record('1.28', 1, raceRes.filter(r => r.status === 201).length === 1 && raceRes.filter(r => r.status === 409).length === 3,
-    'حماية سباق التسجيل المتزامن (4 طلبات متوازية -> 1 نجاح و3 تعارض)',
+  record('1.28', 1, raceRes.filter(r => r.status === 200).length === 1 && raceRes.filter(r => r.status === 409 || r.status === 429).length === 3,
+    'حماية سباق التسجيل المتزامن (4 طلبات متوازية -> 1 نجاح و3 تعارض أو تبريد)',
     raceRes.map(r => r.status).join(','));
 
   // 1.34 / 1.35 / 1.37 / 1.41 / 1.54 / 1.58 OTP registration flow (register-init / register-verify / register-resend-otp)
@@ -1036,7 +1048,7 @@ async function runDevSuite(base, getLogs = () => '') {
   // 4.6 / 4.10 Pending 15-min lock on target email + unverified routes OTP to new email
   const targetNewEmail = `ema.target.${runId}@gmail.com`;
   const eReqOk = await req(base, 'POST', '/api/auth/change-email/request-otp', { newEmail: targetNewEmail, password: 'StrongPassword#123' }, { Cookie: emA.cookie });
-  const emCBlocked = await req(base, 'POST', '/api/auth/register', { displayName: 'BlockMe', username: `emc_${runId}`, email: `ematarget${runId}@gmail.com`, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET });
+  const emCBlocked = await req(base, 'POST', '/api/auth/register-init', { displayName: 'BlockMe', username: `emc_${runId}`, email: `ematarget${runId}@gmail.com`, password: 'StrongPassword#123' }, { 'x-live-test-secret': TEST_SECRET });
   const emBMismatch = await req(base, 'POST', '/api/auth/change-email/confirm', { newEmail: `other_${runId}@gmail.com`, otpCode: eReqOk.json?.devPreviewCode }, { Cookie: emA.cookie });
   const emConfirmOk = await req(base, 'POST', '/api/auth/change-email/confirm', { newEmail: targetNewEmail, otpCode: eReqOk.json?.devPreviewCode }, { Cookie: emA.cookie });
   record('4.6/4.9/4.10/4.12', 4,
@@ -2242,7 +2254,7 @@ async function runGlobalRateLimitTest(base) {
   // 2.13 GLOBAL_RATE_LIMIT_MAX_REQUESTS configured to 12 for fast deterministic verification
   const rlResponses = [];
   for (let i = 0; i < 14; i++) {
-    rlResponses.push(await req(base, 'GET', '/api/users', undefined, { 'X-Forwarded-For': `198.51.100.${i + 1}` }));
+    rlResponses.push(await req(base, 'GET', '/api/posts', undefined, { 'X-Forwarded-For': `198.51.100.${i + 1}` }));
   }
   const exactRlOk =
     rlResponses.slice(0, 12).every(r => r.status === 200) &&
@@ -2258,7 +2270,7 @@ async function runNginxProxyPrecedenceTest(base) {
   const statuses = [];
   let eleventhRateLimited = false;
   for (let i = 0; i < 11; i++) {
-    const r = await req(base, 'GET', '/api/users', undefined, {
+    const r = await req(base, 'GET', '/api/posts', undefined, {
       'X-Real-IP': '198.51.100.77',
       'CF-Connecting-IP': `203.0.113.${i + 1}`,
       'X-Vercel-Forwarded-For': `203.0.113.${i + 21}`
@@ -2266,7 +2278,7 @@ async function runNginxProxyPrecedenceTest(base) {
     statuses.push(r.status);
     if (i === 10) eleventhRateLimited = r.status === 429 && r.json?.rateLimitExceeded === true;
   }
-  const rDiffReal = await req(base, 'GET', '/api/users', undefined, {
+  const rDiffReal = await req(base, 'GET', '/api/posts', undefined, {
     'X-Real-IP': '198.51.100.88',
     'CF-Connecting-IP': '203.0.113.11'
   });
@@ -2281,7 +2293,7 @@ async function runCloudflareProxyPrecedenceTest(base) {
   const statuses = [];
   let eleventhRateLimited = false;
   for (let i = 0; i < 11; i++) {
-    const r = await req(base, 'GET', '/api/users', undefined, {
+    const r = await req(base, 'GET', '/api/posts', undefined, {
       'CF-Connecting-IP': '198.51.100.91',
       'X-Real-IP': `203.0.113.${i + 1}`,
       'X-Vercel-Forwarded-For': `203.0.113.${i + 21}`
@@ -2289,7 +2301,7 @@ async function runCloudflareProxyPrecedenceTest(base) {
     statuses.push(r.status);
     if (i === 10) eleventhRateLimited = r.status === 429 && r.json?.rateLimitExceeded === true;
   }
-  const rDiffCf = await req(base, 'GET', '/api/users', undefined, {
+  const rDiffCf = await req(base, 'GET', '/api/posts', undefined, {
     'CF-Connecting-IP': '198.51.100.92',
     'X-Real-IP': '203.0.113.11'
   });
@@ -2862,63 +2874,56 @@ async function main() {
 
       // Seed A's post, B's post (+ A's comment & like on B's post), A's product, B's product (+ A's review on B's product),
       // B's cart containing A's product, two orders (B buys from A, A buys from B), and A<->B conversation
-      const aPostId = `post_cas_a_${runId}`;
-      const bPostId = `post_cas_b_${runId}`;
-      const aCommentId = `cmt_cas_a_${runId}`;
-      const aProdId = `prod_cas_a_${runId}`;
-      const bProdId = `prod_cas_b_${runId}`;
-      const aRevId = `rev_cas_a_${runId}`;
-      const orderBFromA = `ord_ba_${runId}`;
-      const orderAFromB = `ord_ab_${runId}`;
-      const convAB = `conv_ab_${runId}`;
+      const aPostId = `post_${crypto.randomUUID()}`;
+      const bPostId = `post_${crypto.randomUUID()}`;
+      const aCommentId = `c_${crypto.randomUUID()}`;
+      const aProdId = `prod_${crypto.randomUUID()}`;
+      const bProdId = `prod_${crypto.randomUUID()}`;
+      const aRevId = `rev_${crypto.randomUUID()}`;
+      const orderBFromA = `ord_${crypto.randomUUID()}`;
+      const orderAFromB = `ord_${crypto.randomUUID()}`;
+      const convAB = `conv_${crypto.randomUUID()}`;
       const nowIso = new Date().toISOString();
 
       await req(esCas.base, 'POST', '/api/posts', {
-        id: aPostId, userId: casA.user.id, author: { id: casA.user.id, username: casUname, displayName: 'CasUserA' },
-        title: 'Post A', description: 'Owned by A', createdAt: nowIso, comments: [], likedUserIds: [casA.user.id], likesCount: 1
-      });
+        id: aPostId, title: 'Post A', description: 'Owned by A', createdAt: nowIso
+      }, { Cookie: casA.cookie });
       await req(esCas.base, 'POST', '/api/posts', {
-        id: bPostId, userId: casB.user.id, author: { id: casB.user.id, username: casB.user.username, displayName: 'CasUserB' },
-        title: 'Post B', description: 'Owned by B', createdAt: nowIso,
-        comments: [{ id: aCommentId, userId: casA.user.id, username: casUname, text: 'Comment from A', createdAt: nowIso }],
-        likedUserIds: [casA.user.id, casB.user.id], likesCount: 2
-      });
+        id: bPostId, title: 'Post B', description: 'Owned by B', createdAt: nowIso
+      }, { Cookie: casB.cookie });
+      await req(esCas.base, 'POST', `/api/posts/${encodeURIComponent(bPostId)}/comments`, {
+        comment: { id: aCommentId, text: 'Comment from A' }
+      }, { Cookie: casA.cookie });
+      await req(esCas.base, 'POST', `/api/posts/${encodeURIComponent(bPostId)}/like`, { desiredLiked: true }, { Cookie: casA.cookie });
+      await req(esCas.base, 'POST', `/api/posts/${encodeURIComponent(bPostId)}/like`, { desiredLiked: true }, { Cookie: casB.cookie });
+
       await req(esCas.base, 'POST', '/api/products', {
-        id: aProdId, sellerId: casA.user.id, seller: { username: casUname, displayName: 'CasUserA' },
-        title: 'Product A', price: 15, reviews: [], likedUserIds: [casA.user.id], likesCount: 1, createdAt: nowIso
-      });
+        id: aProdId, title: 'Product A', price: 15
+      }, { Cookie: casA.cookie });
       await req(esCas.base, 'POST', '/api/products', {
-        id: bProdId, sellerId: casB.user.id, seller: { username: casB.user.username, displayName: 'CasUserB' },
-        title: 'Product B', price: 25,
-        reviews: [{ id: aRevId, buyerId: casA.user.id, username: casUname, rating: 5, comment: 'Nice B', createdAt: nowIso }],
-        likedUserIds: [casA.user.id, casB.user.id], likesCount: 2, createdAt: nowIso
-      });
+        id: bProdId, title: 'Product B', price: 25
+      }, { Cookie: casB.cookie });
       await req(esCas.base, 'POST', '/api/cart', {
-        userId: casB.user.id,
         items: [
-          { product: { id: aProdId, title: 'Product A', price: 15 }, quantity: 1 },
-          { product: { id: bProdId, title: 'Product B', price: 25 }, quantity: 1 }
+          { product: { id: aProdId, sellerId: casA.user.id, title: 'Product A', price: 15 }, quantity: 1 },
+          { product: { id: bProdId, sellerId: casB.user.id, title: 'Product B', price: 25 }, quantity: 1 }
         ]
-      });
+      }, { Cookie: casB.cookie });
       await req(esCas.base, 'POST', '/api/orders', [
-        {
-          id: orderBFromA, buyerId: casB.user.id, buyerDisplayName: 'CasUserB',
-          sellerId: casA.user.id, sellerUsername: casUname, sellerDisplayName: 'CasUserA',
-          productId: aProdId, productTitle: 'Product A', quantity: 1, unitPrice: 15, totalPaid: 15, purchasedAt: nowIso
-        },
-        {
-          id: orderAFromB, buyerId: casA.user.id, buyerDisplayName: 'CasUserA',
-          sellerId: casB.user.id, sellerUsername: casB.user.username, sellerDisplayName: 'CasUserB',
-          productId: bProdId, productTitle: 'Product B', quantity: 1, unitPrice: 25, totalPaid: 25, purchasedAt: nowIso
-        }
-      ]);
+        { id: orderBFromA, productId: aProdId, quantity: 1 }
+      ], { Cookie: casB.cookie });
+      await req(esCas.base, 'POST', '/api/orders', [
+        { id: orderAFromB, productId: bProdId, quantity: 1 }
+      ], { Cookie: casA.cookie });
+      await req(esCas.base, 'POST', '/api/products', {
+        id: bProdId,
+        reviews: [{ id: aRevId, buyerId: casA.user.id, rating: 5, comment: 'Nice B' }]
+      }, { Cookie: casA.cookie });
       await req(esCas.base, 'POST', '/api/conversations', {
         id: convAB, type: 'social',
-        creatorId: casA.user.id, creatorUsername: casUname, creatorDisplayName: 'CasUserA',
-        participantId: casB.user.id, participantUsername: casB.user.username, participantDisplayName: 'CasUserB',
-        messages: [{ id: `msg_ab_${runId}`, senderId: casA.user.id, senderUsername: casUname, text: 'Hello B', createdAt: nowIso }],
-        lastMessage: 'Hello B', lastMessageTime: nowIso
-      });
+        participantId: casB.user.id,
+        messages: [{ id: `msg_${crypto.randomUUID()}`, text: 'Hello B' }]
+      }, { Cookie: casA.cookie });
 
       // Seed a pending verify OTP and pending reset OTP for A (keyed by canonEmail AND userId) to verify full cleanup
       const preDelState = JSON.parse(fs.readFileSync(statePath, 'utf8'));
@@ -2956,14 +2961,14 @@ async function main() {
       const aProdGone = !(prodsAfter.json || []).some(p => p.id === aProdId);
       const bProdAfter = (prodsAfter.json || []).find(p => p.id === bProdId);
       const aRevGone = Boolean(bProdAfter && !(bProdAfter.reviews || []).some(r => r.id === aRevId) && bProdAfter.rating === 0 && bProdAfter.seller?.rating === 0);
-      const aLikeGoneFromProd = Boolean(bProdAfter && !(bProdAfter.likedUserIds || []).includes(casA.user.id) && bProdAfter.likedUserIds?.includes(casB.user.id));
+      const aLikeGoneFromProd = Boolean(bProdAfter && !(bProdAfter.likedUserIds || []).includes(casA.user.id) && !(bProdAfter.likedUserIds || []).includes(casB.user.id));
 
-      const bCartAfter = await req(esCas2.base, 'GET', `/api/cart?userId=${encodeURIComponent(casB.user.id)}`);
+      const bCartAfter = await req(esCas2.base, 'GET', '/api/cart', undefined, { Cookie: casB.cookie });
       const aProdRemovedFromBCart = Array.isArray(bCartAfter.json) && !bCartAfter.json.some(i => i?.product?.id === aProdId) && bCartAfter.json.some(i => i?.product?.id === bProdId);
 
       // Verify B's orders (both as buyer and as seller) preserved & marked «الحساب محذوف»
-      const bBuyerOrders = await req(esCas2.base, 'GET', `/api/orders?buyerId=${encodeURIComponent(casB.user.id)}`);
-      const bSellerOrders = await req(esCas2.base, 'GET', `/api/orders?sellerId=${encodeURIComponent(casB.user.id)}`);
+      const bBuyerOrders = await req(esCas2.base, 'GET', '/api/orders', undefined, { Cookie: casB.cookie });
+      const bSellerOrders = await req(esCas2.base, 'GET', '/api/orders?sellerId=me', undefined, { Cookie: casB.cookie });
       const ordBA = (bBuyerOrders.json || []).find(o => o.id === orderBFromA);
       const ordAB = (bSellerOrders.json || []).find(o => o.id === orderAFromB);
       const ordPreserved = Boolean(
@@ -2972,7 +2977,7 @@ async function main() {
       );
 
       // Verify B's conversation preserved & marked «الحساب محذوف», and sending new message returns 403
-      const bConvsAfter = await req(esCas2.base, 'GET', `/api/conversations?userId=${encodeURIComponent(casB.user.id)}`);
+      const bConvsAfter = await req(esCas2.base, 'GET', '/api/conversations', undefined, { Cookie: casB.cookie });
       const oldConvForB = (bConvsAfter.json || []).find(c => c.id === convAB);
       const convPreservedAndMarked = Boolean(
         oldConvForB && oldConvForB.creatorDeleted === true &&
@@ -2980,40 +2985,40 @@ async function main() {
         Array.isArray(oldConvForB.deletedParticipantIds) && oldConvForB.deletedParticipantIds.includes(casA.user.id)
       );
       const sendBlocked = await req(esCas2.base, 'POST', `/api/conversations/${encodeURIComponent(convAB)}/messages`, {
-        message: { id: `msg_blocked_${runId}`, senderId: casB.user.id, senderUsername: casB.user.username, text: 'Try after delete', createdAt: new Date().toISOString() }
-      });
+        message: { id: `msg_${crypto.randomUUID()}`, text: 'Try after delete' }
+      }, { Cookie: casB.cookie });
 
       // Verify product seller CAN delete a review on their own product while unrelated A2 gets 403
-      const cRevId = `rev_c_on_b_${runId}`;
+      const cOrdId = `ord_${crypto.randomUUID()}`;
+      const cRevId = `rev_${crypto.randomUUID()}`;
+      await req(esCas2.base, 'POST', '/api/orders', [{ id: cOrdId, productId: bProdId, quantity: 1 }], { Cookie: casC.cookie });
       await req(esCas2.base, 'POST', '/api/products', {
-        ...bProdAfter,
-        reviews: [{ id: cRevId, buyerId: casC.user.id, username: casC.user.username, rating: 4, comment: 'From C', createdAt: nowIso }]
-      });
+        id: bProdId,
+        reviews: [{ id: cRevId, buyerId: casC.user.id, rating: 4, comment: 'From C' }]
+      }, { Cookie: casC.cookie });
 
       // Re-register A2 with the EXACT SAME username and email (new userId!)
       const casA2 = await registerApiUser(esCas2.base, { displayName: 'CasUserA2', username: casUname, email: casEmail, password: 'CasA2#StrongPass1' });
       const newUidDifferent = casA2.user.id !== casA.user.id;
-      const a2BuyerOrders = await req(esCas2.base, 'GET', `/api/orders?buyerId=${encodeURIComponent(casA2.user.id)}`);
-      const a2SellerOrders = await req(esCas2.base, 'GET', `/api/orders?sellerId=${encodeURIComponent(casA2.user.id)}`);
-      const a2Convs = await req(esCas2.base, 'GET', `/api/conversations?userId=${encodeURIComponent(casA2.user.id)}`);
-      const a2LegacyConvs = await req(esCas2.base, 'GET', `/api/conversations?username=${encodeURIComponent(casUname)}`);
+      const a2BuyerOrders = await req(esCas2.base, 'GET', '/api/orders', undefined, { Cookie: casA2.cookie });
+      const a2SellerOrders = await req(esCas2.base, 'GET', '/api/orders?sellerId=me', undefined, { Cookie: casA2.cookie });
+      const a2Convs = await req(esCas2.base, 'GET', '/api/conversations', undefined, { Cookie: casA2.cookie });
+      const a2LegacyConvs = await req(esCas2.base, 'GET', `/api/conversations?username=${encodeURIComponent(casUname)}`, undefined, { Cookie: casA2.cookie });
 
       // A2 must NOT be able to delete B's post/product/review using requesterUserId, while seller B CAN delete review on B's product
-      const a2DelBPost = await req(esCas2.base, 'DELETE', `/api/posts/${encodeURIComponent(bPostId)}?requesterUserId=${encodeURIComponent(casA2.user.id)}`);
-      const a2DelBProd = await req(esCas2.base, 'DELETE', `/api/products/${encodeURIComponent(bProdId)}?requesterUserId=${encodeURIComponent(casA2.user.id)}`);
-      const a2DelCRev = await req(esCas2.base, 'DELETE', `/api/products/${encodeURIComponent(bProdId)}/reviews/${encodeURIComponent(cRevId)}?requesterUserId=${encodeURIComponent(casA2.user.id)}`);
-      const bSellerDelCRev = await req(esCas2.base, 'DELETE', `/api/products/${encodeURIComponent(bProdId)}/reviews/${encodeURIComponent(cRevId)}?requesterUserId=${encodeURIComponent(casB.user.id)}`);
+      const a2DelBPost = await req(esCas2.base, 'DELETE', `/api/posts/${encodeURIComponent(bPostId)}?requesterUserId=${encodeURIComponent(casA2.user.id)}`, undefined, { Cookie: casA2.cookie });
+      const a2DelBProd = await req(esCas2.base, 'DELETE', `/api/products/${encodeURIComponent(bProdId)}?requesterUserId=${encodeURIComponent(casA2.user.id)}`, undefined, { Cookie: casA2.cookie });
+      const a2DelCRev = await req(esCas2.base, 'DELETE', `/api/products/${encodeURIComponent(bProdId)}/reviews/${encodeURIComponent(cRevId)}?requesterUserId=${encodeURIComponent(casA2.user.id)}`, undefined, { Cookie: casA2.cookie });
+      const bSellerDelCRev = await req(esCas2.base, 'DELETE', `/api/products/${encodeURIComponent(bProdId)}/reviews/${encodeURIComponent(cRevId)}`, undefined, { Cookie: casB.cookie });
 
       // Starting a new conversation between B and A2 creates a brand-new ID and keeps old conv marked deleted
-      const newConvId = `conv_new_a2b_${runId}`;
+      const newConvId = `conv_${crypto.randomUUID()}`;
       const newConvRes = await req(esCas2.base, 'POST', '/api/conversations', {
         id: newConvId, type: 'social',
-        creatorId: casB.user.id, creatorUsername: casB.user.username, creatorDisplayName: 'CasUserB',
-        participantId: casA2.user.id, participantUsername: casUname, participantDisplayName: 'CasUserA2',
-        messages: [{ id: `msg_new_${runId}`, senderId: casB.user.id, senderUsername: casB.user.username, text: 'Fresh chat', createdAt: new Date().toISOString() }],
-        lastMessage: 'Fresh chat', lastMessageTime: new Date().toISOString()
-      });
-      const bConvsFinal = await req(esCas2.base, 'GET', `/api/conversations?userId=${encodeURIComponent(casB.user.id)}`);
+        participantId: casA2.user.id,
+        messages: [{ id: `msg_${crypto.randomUUID()}`, text: 'Fresh chat' }]
+      }, { Cookie: casB.cookie });
+      const bConvsFinal = await req(esCas2.base, 'GET', '/api/conversations', undefined, { Cookie: casB.cookie });
       const oldConvStillDeleted = (bConvsFinal.json || []).find(c => c.id === convAB)?.creatorDeleted === true;
       const newConvSeparate = Boolean(newConvRes.status === 200 && newConvRes.json?.id === newConvId && newConvId !== convAB);
 

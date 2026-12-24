@@ -4644,6 +4644,7 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       }
 
       const rawPassword = typeof user.password === "string" && user.password.length > 0 ? user.password : undefined;
+      const { fpKey } = getDeviceFingerprint(req);
       // Explicit allow-list prevents injecting internal auth/security/seller-privilege fields
       const newUser = {
         id: `usr_${crypto.randomUUID()}`,
@@ -4661,6 +4662,8 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
         password: rawPassword ? hashPasswordScrypt(rawPassword) : undefined,
         passwordHistory: [],
         passwordChangeEvents: [],
+        originDevice: fpKey,
+        knownDevices: { [fpKey]: Date.now() },
         isEmailVerified: false,
         twoFactorEnabled: false,
         createdAt: new Date().toISOString()

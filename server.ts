@@ -235,6 +235,7 @@ app.use((req, res, next) => {
   if (isApiPath && isStateChanging && origin && !isOriginAllowed(req, origin)) {
     return res.status(403).json({
       success: false,
+      csrfBlocked: true,
       error: "ORIGIN_FORBIDDEN",
       message: "تم رفض الطلب لحماية حسابك من الطلبات غير المصرح بها."
     });
