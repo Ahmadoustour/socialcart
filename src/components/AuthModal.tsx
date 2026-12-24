@@ -18,7 +18,7 @@ import { User } from '../types';
 import { auth, googleProvider } from '../lib/firebase';
 import { saveRemoteUser, isFirebaseReady } from '../services/dataService';
 import { RobotVerification } from './RobotVerification';
-import { CooldownStorage, fetchWith502Retry, normalizeOtpDigits, validatePasswordStrength } from '../utils/authSecurity';
+import { CooldownStorage, canonicalizeEmail, fetchWith502Retry, normalizeOtpDigits, validateEmailFormat, validatePasswordStrength, validateUsernameFormat } from '../utils/authSecurity';
 import { 
   signInWithPopup, 
   signInWithEmailAndPassword, 
@@ -183,11 +183,12 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   // Debounced (1s) server availability check for registration username + anti-spam tracking (1.13 / 1.52)
   useEffect(() => {
     if (!isOpen || mode !== 'register' || regStep !== 'form') return;
-    const cleanUsername = regUsername.trim().toLowerCase().replace(/\s+/g, '');
-    if (cleanUsername.length < 3 || !/^[a-z0-9_.]+$/.test(cleanUsername)) {
+    const rawUsername = regUsername.trim();
+    if (rawUsername.length < 3 || !/^[a-zA-Z0-9_.]+$/.test(rawUsername)) {
       setUsernameCheckStatus('idle');
       return;
     }
+    const cleanUsername = rawUsername.toLowerCase();
     if (CooldownStorage.getRemainingSeconds('anti_spam_reg_lookup') > 0) {
       setAntiSpamRemaining(CooldownStorage.getRemainingSeconds('anti_spam_reg_lookup'));
       return;
@@ -277,7 +278,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         const savedUsersStr = localStorage.getItem('socialcart_registered_users');
         const savedUsers: User[] = savedUsersStr ? JSON.parse(savedUsersStr) : [];
         const matchIdx = savedUsers.findIndex(
-          u => u.id === safeUser.id || (u.email && safeUser.email && u.email.toLowerCase() === safeUser.email.toLowerCase())
+          u => u.id === safeUser.id || (u.email && safeUser.email && canonicalizeEmail(u.email) === canonicalizeEmail(safeUser.email))
         );
         if (matchIdx >= 0) {
           savedUsers[matchIdx] = stripClientPassword({ ...savedUsers[matchIdx], ...safeUser });
@@ -362,7 +363,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           try {
             const savedUsersStr = localStorage.getItem('socialcart_registered_users');
             const savedUsers: User[] = savedUsersStr ? JSON.parse(savedUsersStr) : [];
-            const userMatch = savedUsers.find(u => u.username.toLowerCase() === identifier.toLowerCase());
+            const userMatch = /^[a-zA-Z0-9_.]+$/.test(identifier)
+              ? savedUsers.find(u => u.username && /^[a-zA-Z0-9_.]+$/.test(u.username) && u.username.toLowerCase() === identifier.toLowerCase())
+              : undefined;
             if (userMatch?.email) emailToAuth = userMatch.email;
           } catch {}
         }
@@ -370,9 +373,19 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         try {
           const userCredential = await signInWithEmailAndPassword(auth, emailToAuth, loginPassword);
           const fbUser = userCredential.user;
+          const rawFbFallback = (fbUser.displayName || fbUser.email?.split('@')[0] || '')
+            .normalize('NFKC')
+            .toLowerCase()
+            .replace(/\s+/g, '_')
+            .replace(/[^a-z0-9_]/g, '')
+            .replace(/__+/g, '_')
+            .replace(/^_+|_+$/g, '');
+          const fallbackUsername = rawFbFallback.length >= 3 && /^[a-z0-9]/.test(rawFbFallback) && rawFbFallback !== 'user'
+            ? rawFbFallback.slice(0, 25)
+            : `member_${fbUser.uid.replace(/[^a-zA-Z0-9]/g, '').toLowerCase().slice(0, 8) || 'acc'}`;
           const appUser: User = {
             id: fbUser.uid,
-            username: (fbUser.displayName ? fbUser.displayName.toLowerCase().replace(/\s+/g, '_') : (fbUser.email?.split('@')[0] || 'user')),
+            username: fallbackUsername,
             displayName: fbUser.displayName || fbUser.email?.split('@')[0] || 'مستخدم مسجل',
             email: fbUser.email || emailToAuth,
             avatar: fbUser.photoURL || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80',
@@ -437,12 +450,23 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       const savedUsers: User[] = savedUsersStr ? JSON.parse(savedUsersStr) : [];
       const userMatch = savedUsers.find(u => 
         u.id === fbUser.uid || 
-        (u.email && fbUser.email && u.email.toLowerCase() === fbUser.email.toLowerCase())
+        (u.email && fbUser.email && canonicalizeEmail(u.email) === canonicalizeEmail(fbUser.email))
       );
+
+      const rawGoogleFallback = (fbUser.displayName || fbUser.email?.split('@')[0] || '')
+        .normalize('NFKC')
+        .toLowerCase()
+        .replace(/\s+/g, '_')
+        .replace(/[^a-z0-9_]/g, '')
+        .replace(/__+/g, '_')
+        .replace(/^_+|_+$/g, '');
+      const safeGoogleUsername = rawGoogleFallback.length >= 3 && /^[a-z0-9]/.test(rawGoogleFallback) && rawGoogleFallback !== 'user'
+        ? rawGoogleFallback.slice(0, 25)
+        : `member_${fbUser.uid.replace(/[^a-zA-Z0-9]/g, '').toLowerCase().slice(0, 8) || 'acc'}`;
 
       const appUser: User = {
         id: fbUser.uid,
-        username: userMatch?.username || (fbUser.displayName || 'user').toLowerCase().replace(/\s+/g, '_'),
+        username: userMatch?.username || safeGoogleUsername,
         displayName: userMatch?.displayName || fbUser.displayName || 'مستخدم جوجل',
         email: fbUser.email || userMatch?.email || 'user@example.com',
         avatar: userMatch?.avatar || fbUser.photoURL || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80',
@@ -459,7 +483,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       };
 
       const { password: _ignorePw, ...safeAppUser } = appUser;
-      const matchIdx = savedUsers.findIndex(u => u.id === safeAppUser.id || (u.email && safeAppUser.email && u.email.toLowerCase() === safeAppUser.email.toLowerCase()));
+      const matchIdx = savedUsers.findIndex(u => u.id === safeAppUser.id || (u.email && safeAppUser.email && canonicalizeEmail(u.email) === canonicalizeEmail(safeAppUser.email)));
       if (matchIdx >= 0) {
         const { password: _oldPw, ...existingSafe } = savedUsers[matchIdx];
         savedUsers[matchIdx] = { ...existingSafe, ...safeAppUser };
@@ -512,11 +536,12 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setErrorMsg('لا يوجد اتصال بالإنترنت حالياً.');
       return;
     }
-    const email = resetEmail.trim().toLowerCase();
-    if (!email || !email.includes('@') || !email.includes('.')) {
-      setErrorMsg('يرجى إدخال بريد إلكتروني صحيح لاستلام رمز إعادة التعيين.');
+    const emailCheck = validateEmailFormat(resetEmail.trim());
+    if (!emailCheck.valid) {
+      setErrorMsg(emailCheck.reason || 'يرجى إدخال بريد إلكتروني صحيح لاستلام رمز إعادة التعيين.');
       return;
     }
+    const email = canonicalizeEmail(resetEmail);
     setIsSubmitting(true);
     try {
       const res = await fetch('/api/auth/send-reset-otp', {
@@ -565,7 +590,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setIsSubmitting(true);
     try {
       const payload: Record<string, string> = {
-        email: resetEmail.trim().toLowerCase(),
+        email: canonicalizeEmail(resetEmail),
         otpCode: normalizedOtp,
         newPassword: resetNewPassword,
         confirmPassword: resetConfirmPassword,
@@ -591,7 +616,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setSuccessMsg('تم تغيير كلمة المرور بنجاح! يمكنك الآن تسجيل الدخول.');
       setIsResetMode(false);
       setResetStep('email');
-      setLoginIdentifier(resetEmail.trim().toLowerCase());
+      setLoginIdentifier(canonicalizeEmail(resetEmail));
       setLoginPassword('');
       setResetDevCode(null);
       setResetRequires2FA(false);
@@ -607,9 +632,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setErrorMsg(null);
     setSuccessMsg(null);
 
-    // Enforce username has no spaces whatsoever
-    const cleanUsername = regUsername.toLowerCase().replace(/\s+/g, '');
-    const cleanEmail = regEmail.trim().toLowerCase();
+    const rawUsername = regUsername.trim();
+    const rawEmail = regEmail.trim();
     const cleanName = regDisplayName.trim();
 
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -629,7 +653,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       return;
     }
 
-    if (!cleanName || !cleanUsername || !cleanEmail || !regPassword) {
+    if (!cleanName || !rawUsername || !rawEmail || !regPassword) {
       setErrorMsg('يرجى ملء جميع الحقول المطلوبة.');
       return;
     }
@@ -639,20 +663,21 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       return;
     }
 
-    if (cleanUsername.length < 3) {
-      setErrorMsg('اسم المستخدم يجب أن يتكون من 3 أحرف على الأقل.');
+    const usernameCheck = validateUsernameFormat(rawUsername);
+    if (!usernameCheck.valid) {
+      setErrorMsg(usernameCheck.reason || 'اسم المستخدم يجب أن يحتوي فقط على أحرف إنجليزية، أرقام، أو الرموز (_ .).');
       return;
     }
 
-    if (!/^[a-zA-Z0-9_.]+$/.test(cleanUsername)) {
-      setErrorMsg('اسم المستخدم يجب أن يحتوي فقط على أحرف إنجليزية، أرقام، أو الرموز (_ .).');
+    const emailCheck = validateEmailFormat(rawEmail);
+    if (!emailCheck.valid) {
+      setErrorMsg(emailCheck.reason || 'صيغة البريد الإلكتروني غير صالحة.');
       return;
     }
 
-    if (!cleanEmail.includes('@') || !cleanEmail.includes('.')) {
-      setErrorMsg('صيغة البريد الإلكتروني غير صالحة.');
-      return;
-    }
+    const cleanUsername = rawUsername.toLowerCase();
+    const cleanEmail = rawEmail.toLowerCase();
+    const canonEmail = canonicalizeEmail(cleanEmail);
 
     const pwCheck = validatePasswordStrength(regPassword, { username: cleanUsername, email: cleanEmail });
     if (!pwCheck.valid) {
@@ -669,8 +694,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     const savedUsersStr = localStorage.getItem('socialcart_registered_users');
     const savedUsers: User[] = savedUsersStr ? JSON.parse(savedUsersStr) : [];
 
-    const emailTakenLocally = savedUsers.some(u => u.email && u.email.trim().toLowerCase() === cleanEmail) ||
-      registeredEmails.some(em => em.trim().toLowerCase() === cleanEmail);
+    const emailTakenLocally = savedUsers.some(u => u.email && canonicalizeEmail(u.email) === canonEmail) ||
+      registeredEmails.some(em => canonicalizeEmail(em) === canonEmail);
 
     if (emailTakenLocally) {
       setErrorMsg(`⚠️ البريد الإلكتروني (${cleanEmail}) مسجل مسبقاً لدينا! لا يمكن إنشاء حساب جديد بنفس البريد.`);

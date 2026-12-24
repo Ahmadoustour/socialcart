@@ -20,6 +20,72 @@ const SESSION_SECRET = (process.env.SESSION_SECRET && process.env.SESSION_SECRET
   ? process.env.SESSION_SECRET
   : crypto.randomBytes(32).toString("hex");
 
+const INVISIBLE_OR_BIDI_RX = /[\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFEFF\uFFA0]/;
+const STRICT_ASCII_EMAIL_RX = /^[\x21-\x7E]+$/;
+
+function isStrictAsciiEmail(raw: unknown): boolean {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length < 6 || trimmed.length > 128) return false;
+  if (INVISIBLE_OR_BIDI_RX.test(trimmed) || !STRICT_ASCII_EMAIL_RX.test(trimmed)) return false;
+  const lower = trimmed.toLowerCase();
+  const parts = lower.split("@");
+  if (parts.length !== 2) return false;
+  const [local, domain] = parts;
+  if (!local || local.length > 64 || local.includes("..") || local.startsWith(".") || local.endsWith(".")) return false;
+  if (!domain || domain.includes("..") || domain.startsWith(".") || domain.endsWith(".") || !domain.includes(".")) return false;
+  const tld = domain.slice(domain.lastIndexOf(".") + 1);
+  if (tld.length < 2 || !/^[a-z]+$/.test(tld)) return false;
+  return /^[a-z0-9._%+'-]+@[a-z0-9.-]+\.[a-z]{2,}$/.test(lower);
+}
+
+function canonicalizeEmailKey(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  const isAscii = !INVISIBLE_OR_BIDI_RX.test(trimmed) && STRICT_ASCII_EMAIL_RX.test(trimmed);
+  const clean = isAscii
+    ? trimmed.toLowerCase()
+    : (/[\u037E\u1FEF\u212A]/.test(trimmed) ? trimmed : trimmed.normalize("NFC"));
+  const atIdx = clean.lastIndexOf("@");
+  if (atIdx <= 0) return clean;
+  let local = clean.slice(0, atIdx);
+  let domain = clean.slice(atIdx + 1);
+  if (domain === "googlemail.com") domain = "gmail.com";
+  if (domain === "gmail.com") {
+    const plusIdx = local.indexOf("+");
+    if (plusIdx >= 0) local = local.slice(0, plusIdx);
+    local = local.replace(/\./g, "");
+  }
+  return `${local}@${domain}`;
+}
+
+function stripHeaderCrlf(raw: unknown): string {
+  return String(raw ?? "").replace(/[\r\n]+/g, " ").trim();
+}
+
+function decodeMultiPass(input: string, maxPasses = 3): string {
+  let out = input;
+  for (let i = 0; i < maxPasses; i++) {
+    try {
+      const next = decodeURIComponent(out);
+      if (next === out) break;
+      out = next;
+    } catch {
+      break;
+    }
+  }
+  return out;
+}
+
+function escapeEmailHtml(raw: unknown): string {
+  return String(raw ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 // Proxy-aware trusted client IP resolver (ignores untrusted spoofed headers)
 function getTrustedClientIp(req: express.Request): string {
   const trustProxyMode = String(process.env.TRUST_PROXY || "").trim().toLowerCase();
@@ -218,7 +284,7 @@ app.use((req: any, res, next) => {
     return next();
   }
 
-  const reqPath = String(req.path || "").split("?")[0];
+  const reqPath = String(req.path || "").split("?")[0].toLowerCase();
   const isLargeRoute = LARGE_BODY_ROUTE_PATHS.has(reqPath) || reqPath.startsWith("/api/posts/") || reqPath.startsWith("/api/products/") || reqPath.startsWith("/api/conversations/");
   const jsonParser = isLargeRoute ? json5MbParser : json1MbParser;
   const urlParser = isLargeRoute ? urlencoded5MbParser : urlencoded1MbParser;
@@ -316,7 +382,7 @@ const RAW_SCAN_PATHS = new Set(["/api/security/scan-url", "/api/security/scan-co
 // Apply automatic recursive input sanitization on all incoming requests
 app.use((req, res, next) => {
   if (req.body && typeof req.body === "object") {
-    req.body = sanitizeObjectDeep(req.body, undefined, RAW_SCAN_PATHS.has(req.path));
+    req.body = sanitizeObjectDeep(req.body, undefined, RAW_SCAN_PATHS.has(String(req.path || "").toLowerCase()));
   }
   if (req.query && typeof req.query === "object") {
     req.query = sanitizeObjectDeep(req.query);
@@ -345,23 +411,20 @@ setInterval(() => {
 }, 3 * 60 * 1000);
 
 function getRateLimitIdentity(req: express.Request): string {
-  // Always key by authenticated session token hash OR trusted IP — NEVER spoofable x-device-id
-  const rawAuth = String(req.headers.authorization || "");
-  if (rawAuth.toLowerCase().startsWith("bearer ") && rawAuth.length > 10) {
-    return `tok:${crypto.createHash("sha256").update(rawAuth.slice(7).trim()).digest("hex").slice(0, 24)}`;
-  }
+  // Always key by trusted client IP — never trust unverified Authorization headers
   return `ip:${getTrustedClientIp(req)}`;
 }
 
 function rateLimit(options: { windowMs: number; max: number; message?: string; scopePrefix?: string }) {
   const { windowMs, max, message, scopePrefix } = options;
   return (req: express.Request, res: express.Response, next: express.NextFunction) => {
-    if (req.path === "/api/health" || req.path === "/health") {
+    const reqPathLower = String(req.path || "").toLowerCase();
+    if (reqPathLower === "/api/health" || reqPathLower === "/health") {
       return next();
     }
 
     const identity = getRateLimitIdentity(req);
-    const scope = scopePrefix || req.baseUrl || (req.path.startsWith("/api/email") ? "/api/email" : req.path.startsWith("/api/payment") ? "/api/payment" : "/api");
+    const scope = scopePrefix || req.baseUrl || (reqPathLower.startsWith("/api/email") ? "/api/email" : reqPathLower.startsWith("/api/payment") ? "/api/payment" : "/api");
     const key = `${identity}:${scope}`;
     const now = Date.now();
 
@@ -903,12 +966,15 @@ app.post(["/api/email/send-otp", "/email/send-otp"], async (req, res) => {
   try {
     const { email, otpCode, username } = req.body || {};
 
-    if (!email) {
-      return res.status(400).json({ error: "Email address is required." });
+    if (!email || !isStrictAsciiEmail(email)) {
+      return res.status(400).json({ error: "A valid ASCII email address is required." });
     }
 
-    // 60-Second Cooldown Check
-    const recipientKey = `otp:${email.toLowerCase().trim()}`;
+    const recipientEmail = String(email).trim().toLowerCase();
+    const canonEmail = canonicalizeEmailKey(recipientEmail);
+
+    // 60-Second Cooldown Check (canonical Gmail dot/+tag/googlemail key)
+    const recipientKey = `otp:${canonEmail}`;
     const now = Date.now();
     const lastSent = lastOtpSentTimes.get(recipientKey);
     if (lastSent && now - lastSent < 60000) {
@@ -922,22 +988,24 @@ app.post(["/api/email/send-otp", "/email/send-otp"], async (req, res) => {
     }
     lastOtpSentTimes.set(recipientKey, now);
 
-    const code = otpCode || String(crypto.randomInt(100000, 1000000));
+    const code = stripHeaderCrlf(otpCode || String(crypto.randomInt(100000, 1000000)));
+    const safeUsername = escapeEmailHtml(username || "عزيزنا المستخدم");
+    const safeCode = escapeEmailHtml(code);
 
     if (process.env.NODE_ENV !== "production") {
-      console.log(`📨 [Email Verification Dispatch] To: ${email}`);
+      console.log(`📨 [Email Verification Dispatch] To: ${recipientEmail}`);
     }
 
     const result = await sendSystemEmail({
-      to: email,
+      to: recipientEmail,
       subject: `🔐 رمز التحقق الخاص بحسابك في SocialCart: ${code}`,
       html: `
         <div dir="rtl" style="font-family: Arial, sans-serif; max-width: 500px; margin: 0 auto; padding: 25px; border: 1px solid #e2e8f0; border-radius: 16px; background-color: #ffffff;">
           <h2 style="color: #4f46e5; margin-bottom: 8px;">منصة SocialCart الموثقة</h2>
-          <p style="color: #475569; font-size: 14px;">مرحباً ${username || "عزيزنا المستخدم"}،</p>
+          <p style="color: #475569; font-size: 14px;">مرحباً ${safeUsername}،</p>
           <p style="color: #475569; font-size: 14px;">طلبك لتأكيد البريد الإلكتروني وتوثيق الأمان قيد المعالجة. يرجى استخدام رمز التحقق التالي:</p>
           <div style="background-color: #f1f5f9; padding: 16px; text-align: center; border-radius: 12px; margin: 20px 0;">
-            <span style="font-size: 32px; font-weight: bold; letter-spacing: 6px; color: #1e293b; font-family: monospace;">${code}</span>
+            <span style="font-size: 32px; font-weight: bold; letter-spacing: 6px; color: #1e293b; font-family: monospace;">${safeCode}</span>
           </div>
           <p style="color: #94a3b8; font-size: 12px;">هذا الرمز صالح لمدة 10 دقائق. لا تشارك هذا الرمز مع أي شخص لحماية حسابك.</p>
           <hr style="border: none; border-top: 1px solid #f1f5f9; margin: 20px 0;" />
@@ -976,13 +1044,17 @@ app.post(["/api/email/security-alert", "/email/security-alert"], async (req, res
       otpCode 
     } = req.body || {};
 
-    if (!email) {
-      return res.status(400).json({ error: "Email parameter is required." });
+    if (!email || !isStrictAsciiEmail(email)) {
+      return res.status(400).json({ error: "A valid ASCII email parameter is required." });
     }
 
-    // 60-Second Cooldown Check for OTP Requests
+    const recipientEmail = String(email).trim().toLowerCase();
+    const canonEmail = canonicalizeEmailKey(recipientEmail);
+    const cleanActionType = String(actionType || "").trim().toLowerCase();
+
+    // 60-Second Cooldown Check for OTP Requests (canonical Gmail dot/+tag/googlemail key)
     if (otpCode) {
-      const recipientKey = `sec-otp:${email.toLowerCase().trim()}:${actionType}`;
+      const recipientKey = `sec-otp:${canonEmail}:${cleanActionType}`;
       const now = Date.now();
       const lastSent = lastOtpSentTimes.get(recipientKey);
       if (lastSent && now - lastSent < 60000) {
@@ -997,6 +1069,15 @@ app.post(["/api/email/security-alert", "/email/security-alert"], async (req, res
       lastOtpSentTimes.set(recipientKey, now);
     }
 
+    const cleanOtpStr = otpCode ? stripHeaderCrlf(otpCode) : "";
+    const cleanLast4Str = cardLast4 ? stripHeaderCrlf(cardLast4) : "";
+    const safeUsername = escapeEmailHtml(username || "عزيزنا العضو");
+    const safeCardLast4 = escapeEmailHtml(cleanLast4Str || "****");
+    const safeCardType = escapeEmailHtml(cardType ? String(cardType).toUpperCase() : "بنكية");
+    const safeOldEmail = escapeEmailHtml(oldEmail || recipientEmail);
+    const safeNewEmail = escapeEmailHtml(newEmail || "الجديد");
+    const safeOtpCode = escapeEmailHtml(cleanOtpStr);
+
     const timestampStr = new Date().toLocaleString("ar-SA", { 
       timeZone: "Asia/Riyadh", 
       dateStyle: "full", 
@@ -1008,47 +1089,47 @@ app.post(["/api/email/security-alert", "/email/security-alert"], async (req, res
     let actionDescription = "تم تنفيذ إجراء أمني حساس في ملفك الشخصي.";
     let icon = "🛡️";
 
-    switch (actionType) {
+    switch (cleanActionType) {
       case "card_change_requested":
-        subject = `🔐 رمز الموافقة على ${cardLast4 ? "تعديل" : "إضافة"} البطاقة البنكية: ${otpCode || ""}`;
+        subject = `🔐 رمز الموافقة على ${cleanLast4Str ? "تعديل" : "إضافة"} البطاقة البنكية: ${cleanOtpStr}`;
         actionTitle = "طلب اعتماد وسيلة الدفع";
-        actionDescription = `تلقينا طلباً لإضافة أو تعديل بطاقة دفع مصرفية (${cardType ? cardType.toUpperCase() : "بطاقة"} تنتهي بـ ${cardLast4 || "****"}). لحماية أموالك من أي استخدام غير مصرح به، يرجى إدخال رمز الأمان التالي لإتمام العملية:`;
+        actionDescription = `تلقينا طلباً لإضافة أو تعديل بطاقة دفع مصرفية (${cardType ? safeCardType : "بطاقة"} تنتهي بـ ${safeCardLast4}). لحماية أموالك من أي استخدام غير مصرح به، يرجى إدخال رمز الأمان التالي لإتمام العملية:`;
         icon = "💳";
         break;
       case "card_removal_requested":
-        subject = `⚠️ رمز الموافقة على حذف البطاقة البنكية: ${otpCode || ""}`;
+        subject = `⚠️ رمز الموافقة على حذف البطاقة البنكية: ${cleanOtpStr}`;
         actionTitle = "طلب اعتماد إزالة وسيلة الدفع";
-        actionDescription = `تلقينا طلباً لإزالة وحذف البطاقة البنكية المنتهية بـ (${cardLast4 || "****"}) نهائياً من حسابك. لتأكيد هويتك واعتماد الحذف، يرجى إدخال رمز الأمان التالي:`;
+        actionDescription = `تلقينا طلباً لإزالة وحذف البطاقة البنكية المنتهية بـ (${safeCardLast4}) نهائياً من حسابك. لتأكيد هويتك واعتماد الحذف، يرجى إدخال رمز الأمان التالي:`;
         icon = "🗑️";
         break;
       case "card_added":
-        subject = `💳 إشعار أمني: تم إضافة بطاقة بنكية جديدة منتهية بـ (${cardLast4 || "****"})`;
+        subject = `💳 إشعار أمني: تم إضافة بطاقة بنكية جديدة منتهية بـ (${cleanLast4Str || "****"})`;
         actionTitle = "إضافة بطاقة دفع جديدة";
-        actionDescription = `تمت إضافة بطاقة ${cardType ? cardType.toUpperCase() : "بنكية"} تنتهي بالأرقام (${cardLast4 || "****"}) بنجاح إلى حسابك.`;
+        actionDescription = `تمت إضافة بطاقة ${safeCardType} تنتهي بالأرقام (${safeCardLast4}) بنجاح إلى حسابك.`;
         icon = "💳";
         break;
       case "card_updated":
-        subject = `💳 إشعار أمني: تم تحديث بيانات البطاقة البنكية (${cardLast4 || "****"})`;
+        subject = `💳 إشعار أمني: تم تحديث بيانات البطاقة البنكية (${cleanLast4Str || "****"})`;
         actionTitle = "تحديث وسيلة الدفع";
-        actionDescription = `تم تعديل بيانات بطاقتك البنكية المسجلة (المنتهية بـ ${cardLast4 || "****"}) بنجاح.`;
+        actionDescription = `تم تعديل بيانات بطاقتك البنكية المسجلة (المنتهية بـ ${safeCardLast4}) بنجاح.`;
         icon = "🔄";
         break;
       case "card_removed":
         subject = `⚠️ إشعار أمني: تم حذف البطاقة البنكية من حسابك`;
         actionTitle = "إزالة وسيلة الدفع";
-        actionDescription = `تم حذف البطاقة البنكية (المنتهية بـ ${cardLast4 || "****"}) نهائياً من حسابك.`;
+        actionDescription = `تم حذف البطاقة البنكية (المنتهية بـ ${safeCardLast4}) نهائياً من حسابك.`;
         icon = "🗑️";
         break;
       case "email_change_requested":
-        subject = `🔐 رمز الموافقة على تغيير البريد الإلكتروني: ${otpCode || ""}`;
+        subject = `🔐 رمز الموافقة على تغيير البريد الإلكتروني: ${cleanOtpStr}`;
         actionTitle = "طلب اعتماد تغيير البريد الإلكتروني";
-        actionDescription = `تلقينا طلباً لتغيير البريد الإلكتروني الخاص بحسابك من (${oldEmail || email}) إلى البريد الجديد (${newEmail || "الجديد"}). لحماية حسابك من الاختراق، يرجى إدخال رمز الأمان التالي للموافقة على عملية التحويل:`;
+        actionDescription = `تلقينا طلباً لتغيير البريد الإلكتروني الخاص بحسابك من (${safeOldEmail}) إلى البريد الجديد (${safeNewEmail}). لحماية حسابك من الاختراق، يرجى إدخال رمز الأمان التالي للموافقة على عملية التحويل:`;
         icon = "🔐";
         break;
       case "email_changed":
         subject = `✅ إشعار أمني: تم تغيير البريد الإلكتروني لحسابك بنجاح`;
         actionTitle = "تأكيد تغيير البريد الإلكتروني";
-        actionDescription = `تم تغيير البريد الإلكتروني الخاص بحسابك من (${oldEmail || "السابق"}) إلى (${newEmail || email}) بنجاح.`;
+        actionDescription = `تم تغيير البريد الإلكتروني الخاص بحسابك من (${escapeEmailHtml(oldEmail || "السابق")}) إلى (${escapeEmailHtml(newEmail || recipientEmail)}) بنجاح.`;
         icon = "✅";
         break;
     }
@@ -1061,13 +1142,13 @@ app.post(["/api/email/security-alert", "/email/security-alert"], async (req, res
           <span style="background-color: #eff6ff; color: #3b82f6; font-size: 11px; font-weight: bold; padding: 4px 12px; border-radius: 9999px;">نظام التحقق الآلي المباشر</span>
         </div>
         
-        <p style="font-size: 15px;">مرحباً <strong>${username || "عزيزنا العضو"}</strong>،</p>
+        <p style="font-size: 15px;">مرحباً <strong>${safeUsername}</strong>،</p>
         <p style="font-size: 14px; color: #475569; line-height: 1.6;">${actionDescription}</p>
 
         ${otpCode ? `
           <div style="background-color: #f8fafc; border: 2px dashed #6366f1; padding: 18px; text-align: center; border-radius: 12px; margin: 20px 0;">
             <p style="margin: 0 0 6px 0; color: #64748b; font-size: 12px;">رمز التحقق الأمني المعتمد (صالح لمدة 10 دقائق):</p>
-            <span style="font-size: 34px; font-weight: bold; letter-spacing: 6px; color: #4338ca; font-family: monospace;">${otpCode}</span>
+            <span style="font-size: 34px; font-weight: bold; letter-spacing: 6px; color: #4338ca; font-family: monospace;">${safeOtpCode}</span>
           </div>
         ` : ''}
 
@@ -1094,11 +1175,11 @@ app.post(["/api/email/security-alert", "/email/security-alert"], async (req, res
     `;
 
     if (process.env.NODE_ENV !== "production") {
-      console.log(`🛡️ [Security Alert Email Dispatch] To: ${email} | Action: ${actionType}`);
+      console.log(`🛡️ [Security Alert Email Dispatch] To: ${recipientEmail} | Action: ${cleanActionType}`);
     }
 
     const result = await sendSystemEmail({
-      to: email,
+      to: recipientEmail,
       subject,
       html: htmlBody
     });
@@ -1139,8 +1220,8 @@ function hasDangerousFileExtension(lower: string): string | null {
   try {
     if (lower.startsWith('http://') || lower.startsWith('https://')) {
       const parsed = new URL(lower);
-      pathToCheck = decodeURIComponent(parsed.pathname || '').toLowerCase();
-      const searchClean = decodeURIComponent(parsed.search || '').toLowerCase();
+      pathToCheck = decodeMultiPass(parsed.pathname || '').normalize('NFKC').toLowerCase();
+      const searchClean = decodeMultiPass(parsed.search || '').normalize('NFKC').toLowerCase();
       for (const ext of DANGEROUS_EXTENSIONS) {
         const escaped = ext.replace('.', '\\.');
         if (
@@ -1156,6 +1237,7 @@ function hasDangerousFileExtension(lower: string): string | null {
   } catch {
     pathToCheck = lower.split('?')[0].split('#')[0];
   }
+  pathToCheck = decodeMultiPass(pathToCheck).split('?')[0].split('#')[0].normalize('NFKC').toLowerCase();
   for (const ext of DANGEROUS_EXTENSIONS) {
     const escaped = ext.replace('.', '\\.');
     if (pathToCheck.endsWith(ext) || new RegExp(`${escaped}(?:[/?#]|$)`).test(pathToCheck)) {
@@ -1167,7 +1249,7 @@ function hasDangerousFileExtension(lower: string): string | null {
 
 function inspectContentForThreats(target: string): { isSafe: boolean; threats: string[]; score: number } {
   const threats: string[] = [];
-  const lower = (target || "").toLowerCase().trim();
+  const lower = (target || "").normalize("NFKC").toLowerCase().trim();
 
   // 1. Check dangerous protocol schemes (e.g. javascript:, vbscript:, data:text/html)
   if (lower.startsWith('javascript:')) {
@@ -1247,8 +1329,10 @@ app.post("/api/security/scan-url", async (req, res) => {
     }
 
     // Step 2: If VirusTotal API key is present and target is an HTTP/HTTPS URL, query VirusTotal v3
-    if (apiKey && (url.startsWith("http://") || url.startsWith("https://"))) {
-      const urlEncoded = Buffer.from(url).toString("base64").replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
+    const trimmedUrl = String(url).trim();
+    const urlLower = trimmedUrl.toLowerCase();
+    if (apiKey && (urlLower.startsWith("http://") || urlLower.startsWith("https://"))) {
+      const urlEncoded = Buffer.from(trimmedUrl).toString("base64").replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
       const vtResponse = await fetch(`https://www.virustotal.com/api/v3/urls/${urlEncoded}`, {
         headers: { "x-apikey": apiKey }
       });
@@ -1561,16 +1645,21 @@ app.delete("/api/posts/:postId/comments/:commentId", (req, res) => {
   }
 });
 
+function safeLowerAsciiHandle(raw: unknown): string {
+  const s = typeof raw === "string" ? raw.trim().replace(/^@+/, "") : "";
+  if (!s) return "";
+  return /^[a-zA-Z0-9_.+-]+$/.test(s) ? s.toLowerCase() : s;
+}
+
 // Atomic like/unlike endpoint (supports idempotent desiredLiked or toggle) to prevent race conditions and cross-account like overwrites
 app.post("/api/posts/:id/like", (req, res) => {
   try {
     const { id } = req.params;
     const { userId, username, postFallback, desiredLiked } = req.body || {};
-    const cleanU = (username || "").replace(/^@/, "").toLowerCase().trim();
-    const rawId = (userId || "").trim();
-    const lowerId = rawId.toLowerCase();
+    const cleanU = safeLowerAsciiHandle(username);
+    const rawId = typeof userId === "string" ? userId.trim() : "";
 
-    if ((!rawId || rawId === "guest") && (!cleanU || cleanU === "guest")) {
+    if ((!rawId || rawId.toLowerCase() === "guest") && (!cleanU || cleanU.toLowerCase() === "guest")) {
       return res.status(401).json({ error: "Guest users cannot like posts. Please log in." });
     }
 
@@ -1601,11 +1690,11 @@ app.post("/api/posts/:id/like", (req, res) => {
     );
 
     const matchesCurrentUser = (uid: any): boolean => {
-      if (!uid || uid === "guest") return false;
+      if (!uid || String(uid).trim().toLowerCase() === "guest") return false;
       const uStr = String(uid).trim();
-      const uLower = uStr.replace(/^@/, "").toLowerCase();
-      const matchesId = rawId ? (uStr === rawId || uLower === lowerId) : false;
-      const matchesUser = cleanU ? (uLower === cleanU) : false;
+      const uHandle = safeLowerAsciiHandle(uStr);
+      const matchesId = rawId ? (uStr === rawId) : false;
+      const matchesUser = cleanU ? (uHandle === cleanU) : false;
       return matchesId || matchesUser;
     };
 
@@ -1617,13 +1706,13 @@ app.post("/api/posts/:id/like", (req, res) => {
       likedUserIds = likedUserIds.filter(uid => !matchesCurrentUser(uid));
     } else {
       // Add like: preserve rawId (case sensitive) if valid and not guest, fallback to cleanU
-      const targetIdentifier = (rawId && rawId !== "guest") ? rawId : cleanU;
-      if (targetIdentifier && targetIdentifier !== "guest" && !isAlreadyLiked) {
+      const targetIdentifier = (rawId && rawId.toLowerCase() !== "guest") ? rawId : cleanU;
+      if (targetIdentifier && targetIdentifier.toLowerCase() !== "guest" && !isAlreadyLiked) {
         likedUserIds.push(targetIdentifier);
       }
     }
 
-    likedUserIds = Array.from(new Set(likedUserIds.filter(uid => uid && uid !== "guest")));
+    likedUserIds = Array.from(new Set(likedUserIds.filter(uid => uid && String(uid).trim().toLowerCase() !== "guest")));
 
     const updatedPost = {
       ...post,
@@ -1648,9 +1737,9 @@ app.post("/api/posts/:id/like", (req, res) => {
 app.post("/api/posts/sync-author", (req, res) => {
   try {
     const { userId, oldUsername, newUsername, displayName, avatar } = req.body || {};
-    const cleanOld = (oldUsername || "").replace(/^@/, "").toLowerCase().trim();
-    const cleanNew = (newUsername || "").replace(/^@/, "").toLowerCase().trim();
-    const cleanId = (userId || "").trim();
+    const cleanOld = safeLowerAsciiHandle(oldUsername);
+    const cleanNew = safeLowerAsciiHandle(newUsername);
+    const cleanId = typeof userId === "string" ? userId.trim() : "";
 
     if (!cleanId && !cleanOld && !cleanNew) {
       return res.status(400).json({ error: "Missing user identifier" });
@@ -1662,7 +1751,7 @@ app.post("/api/posts/sync-author", (req, res) => {
     const nextPosts = posts.map(p => {
       const pUserId = (p.userId || "").trim();
       const pAuthorId = (p.author?.id || "").trim();
-      const pAuthorUser = (p.author?.username || "").replace(/^@/, "").toLowerCase().trim();
+      const pAuthorUser = safeLowerAsciiHandle(p.author?.username);
 
       const isMatch = cleanId
         ? (pUserId === cleanId || pAuthorId === cleanId)
@@ -1855,14 +1944,14 @@ registerAuthSecurityRoutes(app, {
     try {
       // 1. Clear ALL OTP cooldown map entries for deleted emails (raw, otp:, sec-otp:<email>:<action>)
       const emailsToClear = Array.from(
-        new Set([deletedEmail, canonEmail, ...retiredEmails].filter(Boolean).map(e => e.toLowerCase().trim()))
+        new Set([deletedEmail, canonEmail, ...retiredEmails].filter(Boolean).map(e => canonicalizeEmailKey(e)))
       );
       for (const em of emailsToClear) {
         lastOtpSentTimes.delete(em);
         lastOtpSentTimes.delete(`otp:${em}`);
       }
       for (const key of Array.from(lastOtpSentTimes.keys())) {
-        const kl = key.toLowerCase();
+        const kl = key.normalize("NFC").toLowerCase();
         const matches = emailsToClear.some(em =>
           kl === em ||
           kl === `otp:${em}` ||
@@ -2116,8 +2205,8 @@ app.post(["/api/orders", "/orders"], (req, res) => {
 // 9.1. Cart Persistence APIs (Per-User)
 app.get(["/api/cart", "/cart"], (req, res) => {
   try {
-    const userId = typeof req.query.userId === "string" ? req.query.userId.trim().toLowerCase() : "";
-    if (!userId || userId === "guest") {
+    const userId = typeof req.query.userId === "string" ? req.query.userId.trim() : "";
+    if (!userId || userId.toLowerCase() === "guest") {
       return res.json([]);
     }
     const carts = readJsonFile<Record<string, any[]>>(CARTS_FILE, {});
@@ -2131,8 +2220,8 @@ app.get(["/api/cart", "/cart"], (req, res) => {
 app.post(["/api/cart", "/cart"], (req, res) => {
   try {
     const { userId, items } = req.body || {};
-    const cleanUserId = typeof userId === "string" ? userId.trim().toLowerCase() : "";
-    if (!cleanUserId || cleanUserId === "guest" || !Array.isArray(items)) {
+    const cleanUserId = typeof userId === "string" ? userId.trim() : "";
+    if (!cleanUserId || cleanUserId.toLowerCase() === "guest" || !Array.isArray(items)) {
       return res.status(400).json({ error: "Invalid cart payload" });
     }
     const carts = readJsonFile<Record<string, any[]>>(CARTS_FILE, {});
@@ -2173,7 +2262,7 @@ app.get(["/api/conversations", "/conversations"], (req, res) => {
     const convs = readJsonFile<any[]>(CONVERSATIONS_FILE, []);
 
     if (userId || username) {
-      const cleanUser = typeof username === "string" ? username.trim().toLowerCase().replace(/^@/, "") : "";
+      const cleanUser = safeLowerAsciiHandle(username);
       const cleanId = typeof userId === "string" ? userId.trim() : "";
 
       const filtered = convs.filter(c => {
@@ -2195,8 +2284,8 @@ app.get(["/api/conversations", "/conversations"], (req, res) => {
 
         // Legacy username-only lookup: NEVER return conversations belonging to a deleted side
         if (cleanUser) {
-          const creatorU = (c.creatorUsername || "").toLowerCase().replace(/^@/, "");
-          const participantU = (c.participantUsername || "").toLowerCase().replace(/^@/, "");
+          const creatorU = safeLowerAsciiHandle(c.creatorUsername);
+          const participantU = safeLowerAsciiHandle(c.participantUsername);
           const matchCreator = !c.creatorDeleted && creatorU === cleanUser;
           const matchParticipant = !c.participantDeleted && participantU === cleanUser;
           return Boolean(matchCreator || matchParticipant);
@@ -2217,9 +2306,9 @@ app.get(["/api/conversations", "/conversations"], (req, res) => {
               const readIds = Array.isArray(m.readByIds) ? m.readByIds : [];
               return !readIds.includes(cleanId);
             }
-            const sender = (m.senderUsername || "").toLowerCase().trim().replace(/^@+/, "");
+            const sender = safeLowerAsciiHandle(m.senderUsername);
             if (cleanUser && sender === cleanUser) return false;
-            const readList = Array.isArray(m.readBy) ? m.readBy.map((u: string) => (u || "").toLowerCase().trim().replace(/^@+/, "")) : [];
+            const readList = Array.isArray(m.readBy) ? m.readBy.map((u: string) => safeLowerAsciiHandle(u)) : [];
             return cleanUser ? !readList.includes(cleanUser) : true;
           }).length;
         }
@@ -2386,7 +2475,7 @@ app.put(["/api/conversations/:id/read", "/conversations/:id/read"], (req, res) =
     if (existingIndex >= 0) {
       const conv = convs[existingIndex];
       const cleanId = typeof userId === "string" ? userId.trim() : "";
-      const cleanU = (username || "").toLowerCase().trim().replace(/^@+/, "");
+      const cleanU = safeLowerAsciiHandle(username);
       const nowIso = new Date().toISOString();
       if (cleanId) {
         conv.unreadCountById = { ...(conv.unreadCountById || {}), [cleanId]: 0 };
@@ -2431,7 +2520,7 @@ app.put(["/api/conversations/:id/unread", "/conversations/:id/unread"], (req, re
     if (existingIndex >= 0) {
       const conv = convs[existingIndex];
       const cleanId = typeof userId === "string" ? userId.trim() : "";
-      const cleanU = (username || "").toLowerCase().trim().replace(/^@+/, "");
+      const cleanU = safeLowerAsciiHandle(username);
       const targetCount = Math.max(0, Number(unreadCount ?? 1));
       const nowIso = new Date().toISOString();
       if (cleanId) {

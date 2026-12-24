@@ -51,7 +51,7 @@ import {
   validateCardHolder,
   sendSecurityAlertEmail 
 } from '../utils/security';
-import { normalizeOtpDigits, validatePasswordStrength } from '../utils/authSecurity';
+import { canonicalizeEmail, normalizeOtpDigits, validateEmailFormat, validatePasswordStrength } from '../utils/authSecurity';
 
 const PRESET_AVATARS = [
   { id: 'av_1', label: 'مطور ومبرمج', url: 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=250&auto=format&fit=crop&q=80' },
@@ -686,30 +686,40 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     setInfoError(null);
     setInfoSuccess(false);
 
-    const cleanUsername = username.trim().toLowerCase().replace(/\s+/g, '');
-    const cleanEmail = email.trim().toLowerCase();
+    const rawUsername = username.trim();
+    const rawEmail = email.trim();
 
     if (/\s/.test(username)) {
       setInfoError('اسم المستخدم يجب أن يكون متصلاً دائماً وبدون مسافات.');
       return;
     }
 
-    if (!/^[a-zA-Z0-9_.-]+$/.test(cleanUsername)) {
+    if (!/^[a-zA-Z0-9_.-]+$/.test(rawUsername)) {
       setInfoError('اسم المستخدم يمكن أن يحتوي فقط على أحرف إنجليزية، أرقام، والرموز (_ . -).');
       return;
     }
 
+    const cleanUsername = rawUsername.toLowerCase();
+    const currentEmailCanon = canonicalizeEmail(currentUser.email || '');
+    const cleanEmail = rawEmail.toLowerCase();
+    const canonEmail = canonicalizeEmail(rawEmail);
+
     // Check username uniqueness if changed
     if (cleanUsername !== currentUser.username.toLowerCase()) {
-      if (registeredUsernames.includes(cleanUsername)) {
+      if (registeredUsernames.some(un => un.trim().toLowerCase() === cleanUsername)) {
         setInfoError('اسم المستخدم هذا محجوز بالفعل لمستخدم آخر، يرجى اختيار اسم متاح.');
         return;
       }
     }
 
-    // Check email uniqueness if changed
-    if (cleanEmail !== currentUser.email.toLowerCase()) {
-      if (registeredEmails.includes(cleanEmail)) {
+    // Check email format and uniqueness if changed
+    if (canonEmail !== currentEmailCanon) {
+      const emailCheck = validateEmailFormat(rawEmail);
+      if (!emailCheck.valid) {
+        setInfoError(emailCheck.reason || 'صيغة البريد الإلكتروني غير صالحة.');
+        return;
+      }
+      if (registeredEmails.some(em => canonicalizeEmail(em) === canonEmail)) {
         setInfoError('هذا البريد الإلكتروني مسجل مسبقاً بحساب آخر.');
         return;
       }
@@ -721,7 +731,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     }
 
     // Check if email has changed: Request server-side OTP sent to CURRENT (OLD) email!
-    if (cleanEmail !== currentUser.email.toLowerCase()) {
+    if (canonEmail !== currentEmailCanon) {
       setPendingNewEmail(cleanEmail);
       setIsSendingEmailChangeOtp(true);
       setEmailChangeOtp('');

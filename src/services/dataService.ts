@@ -1117,11 +1117,11 @@ export async function saveRemoteOrder(order: Order): Promise<void> {
 
 export async function fetchRemoteUser(identifier: string): Promise<User | null> {
   if (!identifier) return null;
-  const cleanId = identifier.trim().toLowerCase();
+  const rawId = identifier.trim();
 
   if (isFirebaseReady()) {
     try {
-      const userDoc = await getDoc(doc(db, 'users', identifier));
+      const userDoc = await getDoc(doc(db, 'users', rawId));
       if (userDoc.exists()) {
         const data = { ...(userDoc.data() as User) };
         delete data.password;
@@ -1131,7 +1131,7 @@ export async function fetchRemoteUser(identifier: string): Promise<User | null> 
   }
 
   try {
-    const res = await fetch(`/api/users/${encodeURIComponent(cleanId)}`, {
+    const res = await fetch(`/api/users/${encodeURIComponent(rawId)}`, {
       credentials: 'include'
     });
     if (res.ok) {

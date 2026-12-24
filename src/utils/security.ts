@@ -101,7 +101,7 @@ export function validateCardHolder(name: string): { isValid: boolean; errorMessa
     return { isValid: false, errorMessage: 'يرجى كتابة الاسم الأول واسم العائلة كما هو على البطاقة.' };
   }
 
-  const lower = trimmed.toLowerCase();
+  const lower = trimmed.normalize('NFKC').toLowerCase();
   const fakeKeywords = ['test', 'fake', 'dummy', 'name surname', 'card holder', 'user', 'demo', 'asdf', 'admin'];
   if (fakeKeywords.some(kw => lower.includes(kw))) {
     return { isValid: false, errorMessage: 'اسم حامل البطاقة غير حقيقي. يرجى إدخال اسمك الشخصي المطبوع على البطاقة.' };
@@ -161,14 +161,28 @@ const SUSPICIOUS_DOMAINS = [
 
 const HIGH_RISK_TLDS = ['.top', '.xyz', '.tk', '.ml', '.ga', '.cf', '.gq', '.buzz', '.fit', '.pw'];
 
+function decodeMultiPass(input: string, maxPasses = 3): string {
+  let out = input;
+  for (let i = 0; i < maxPasses; i++) {
+    try {
+      const next = decodeURIComponent(out);
+      if (next === out) break;
+      out = next;
+    } catch {
+      break;
+    }
+  }
+  return out;
+}
+
 function hasDangerousFileExtension(lower: string): string | null {
   if (!lower || lower.startsWith('data:') || lower.startsWith('blob:')) return null;
   let pathToCheck = lower;
   try {
     if (lower.startsWith('http://') || lower.startsWith('https://')) {
       const parsed = new URL(lower);
-      pathToCheck = decodeURIComponent(parsed.pathname || '').toLowerCase();
-      const searchClean = decodeURIComponent(parsed.search || '').toLowerCase();
+      pathToCheck = decodeMultiPass(parsed.pathname || '').normalize('NFKC').toLowerCase();
+      const searchClean = decodeMultiPass(parsed.search || '').normalize('NFKC').toLowerCase();
       for (const ext of DANGEROUS_EXTENSIONS) {
         const escaped = ext.replace('.', '\\.');
         if (
@@ -182,7 +196,10 @@ function hasDangerousFileExtension(lower: string): string | null {
       return null;
     }
   } catch {
-    pathToCheck = lower.split('?')[0].split('#')[0];
+    pathToCheck = decodeMultiPass(lower.split('?')[0].split('#')[0]).normalize('NFKC').toLowerCase();
+  }
+  if (!lower.startsWith('http://') && !lower.startsWith('https://')) {
+    pathToCheck = decodeMultiPass(lower.split('?')[0].split('#')[0]).normalize('NFKC').toLowerCase();
   }
   for (const ext of DANGEROUS_EXTENSIONS) {
     const escaped = ext.replace('.', '\\.');
@@ -195,7 +212,7 @@ function hasDangerousFileExtension(lower: string): string | null {
 
 export function scanUrlOrFile(url: string): SecurityScanResult {
   const threats: string[] = [];
-  const lower = (url || '').toLowerCase().trim();
+  const lower = (url || '').normalize('NFKC').toLowerCase().trim();
 
   // 1. Check protocol schemes
   let protocol: 'https' | 'http' | 'blob' | 'unknown' = 'unknown';
@@ -451,11 +468,15 @@ export function sanitizePayload<T>(data: T): T {
     return data.map(item => sanitizePayload(item)) as any;
   }
   if (typeof data === 'object') {
-    const cleaned: any = {};
+    const forbidden = new Set(['__proto__', 'constructor', 'prototype']);
+    const cleaned: Record<string, any> = Object.create(null);
     for (const [key, value] of Object.entries(data)) {
-      cleaned[sanitizeInput(key)] = sanitizePayload(value);
+      if (forbidden.has(key)) continue;
+      const safeKey = sanitizeInput(key);
+      if (forbidden.has(safeKey)) continue;
+      cleaned[safeKey] = sanitizePayload(value);
     }
-    return cleaned;
+    return { ...cleaned } as T;
   }
   return data;
 }

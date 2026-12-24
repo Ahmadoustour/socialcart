@@ -90,10 +90,16 @@ const GUEST_USER: User = {
   twoFactorEnabled: false
 };
 
-// Safe per-user local storage key generator
+// Safe per-user local storage key generator (preserves legacy keys for guest & usr_<hex-uuid>)
 const getUserStorageKey = (prefix: string, userId: string) => {
-  const safeId = userId ? userId.trim().toLowerCase().replace(/[^a-z0-9_]/g, '_') : 'guest';
-  return `${prefix}_${safeId}`;
+  const trimmed = userId ? userId.trim() : '';
+  if (!trimmed || trimmed.toLowerCase() === 'guest') {
+    return `${prefix}_guest`;
+  }
+  if (/^usr_[0-9a-f-]+$/i.test(trimmed)) {
+    return `${prefix}_${trimmed.toLowerCase().replace(/[^a-z0-9_]/g, '_')}`;
+  }
+  return `${prefix}_enc_${encodeURIComponent(trimmed)}`;
 };
 
 // Strip plaintext password before persisting user objects to browser storage/state
@@ -1040,7 +1046,18 @@ export default function App() {
           resolvedCard = matchedReg.savedCard;
         }
 
-        const resolvedUsername = matchedReg?.username || serverUser.username || existingUser.username || (fbUser.displayName ? fbUser.displayName.toLowerCase().replace(/\s+/g, '_') : (resolvedEmail ? resolvedEmail.split('@')[0] : 'user'));
+        const fallbackRawUsername = fbUser.displayName || (resolvedEmail ? resolvedEmail.split('@')[0] : '');
+        const cleanedFallback = fallbackRawUsername
+          .normalize('NFKC')
+          .toLowerCase()
+          .replace(/\s+/g, '_')
+          .replace(/[^a-z0-9_]/g, '')
+          .replace(/__+/g, '_')
+          .replace(/^_+|_+$/g, '');
+        const safeFallbackUsername = cleanedFallback.length >= 3 && /^[a-z0-9]/.test(cleanedFallback) && cleanedFallback !== 'user'
+          ? cleanedFallback.slice(0, 25)
+          : `member_${fbUser.uid.replace(/[^a-zA-Z0-9]/g, '').toLowerCase().slice(0, 8) || 'acc'}`;
+        const resolvedUsername = matchedReg?.username || serverUser.username || existingUser.username || safeFallbackUsername;
         const resolvedDisplayName = fbUser.displayName || matchedReg?.displayName || serverUser.displayName || existingUser.displayName || (resolvedEmail ? resolvedEmail.split('@')[0] : 'مستخدم مسجل');
 
         const mergedUser: User = {

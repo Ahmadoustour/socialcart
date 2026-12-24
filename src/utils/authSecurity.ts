@@ -76,6 +76,10 @@ const COMMON_WEAK_PASSWORDS = new Set<string>([
   'pass1234'
 ]);
 
+const INVISIBLE_OR_BIDI_RX = /[\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/;
+const STRICT_ASCII_EMAIL_RX = /^[\x21-\x7E]+$/;
+const STRICT_ASCII_USERNAME_RX = /^[a-zA-Z0-9_.]+$/;
+
 /**
  * Strips zero-width, BiDi, BOM, whitespace and separator marks,
  * converts Arabic-Indic (٠-٩), Persian (۰-۹), and Fullwidth (０-９) digits to ASCII,
@@ -97,10 +101,14 @@ export function normalizeOtpDigits(raw: unknown): string {
 
 /**
  * Canonicalizes Gmail / Googlemail addresses only (dots, +tag, domain alias).
- * Other domains are only lowercased and trimmed.
+ * Uses NFC normalization and ASCII-safe lowercasing without altering non-ASCII silently.
  */
 export function canonicalizeEmail(email: string): string {
-  const clean = String(email || '').trim().toLowerCase();
+  const trimmed = String(email || '').trim();
+  const isAscii = !INVISIBLE_OR_BIDI_RX.test(trimmed) && STRICT_ASCII_EMAIL_RX.test(trimmed);
+  const clean = isAscii
+    ? trimmed.toLowerCase()
+    : (/[\u037E\u1FEF\u212A]/.test(trimmed) ? trimmed : trimmed.normalize('NFC'));
   const atIdx = clean.lastIndexOf('@');
   if (atIdx <= 0) return clean;
   let local = clean.slice(0, atIdx);
@@ -115,7 +123,9 @@ export function canonicalizeEmail(email: string): string {
 }
 
 export function isDisposableEmail(email: string): boolean {
-  const clean = String(email || '').trim().toLowerCase();
+  const raw = String(email || '').trim().normalize('NFC');
+  if (!raw || INVISIBLE_OR_BIDI_RX.test(raw) || !STRICT_ASCII_EMAIL_RX.test(raw)) return false;
+  const clean = raw.toLowerCase();
   const atIdx = clean.lastIndexOf('@');
   if (atIdx <= 0) return false;
   const domain = clean.slice(atIdx + 1);
@@ -123,7 +133,14 @@ export function isDisposableEmail(email: string): boolean {
 }
 
 export function validateEmailFormat(email: string): { valid: boolean; reason?: string } {
-  const clean = String(email || '').trim().toLowerCase();
+  const raw = String(email || '').trim();
+  if (!raw) {
+    return { valid: false, reason: 'صيغة البريد الإلكتروني غير صالحة.' };
+  }
+  if (INVISIBLE_OR_BIDI_RX.test(raw) || !STRICT_ASCII_EMAIL_RX.test(raw)) {
+    return { valid: false, reason: 'البريد الإلكتروني يجب أن يحتوي فقط على أحرف إنجليزية وأرقام ورموز قياسية (ASCII) بدون أحرف مخفية.' };
+  }
+  const clean = raw.toLowerCase();
   if (clean.length < 6 || clean.length > 128) {
     return { valid: false, reason: 'البريد الإلكتروني يجب أن يكون بين 6 و128 حرفاً.' };
   }
@@ -139,10 +156,10 @@ export function validateEmailFormat(email: string): { valid: boolean; reason?: s
     return { valid: false, reason: 'صيغة نطاق البريد الإلكتروني غير صالحة.' };
   }
   const tld = domain.slice(domain.lastIndexOf('.') + 1);
-  if (tld.length < 2 || !/^[a-z]+$/i.test(tld)) {
+  if (tld.length < 2 || !/^[a-z]+$/.test(tld)) {
     return { valid: false, reason: 'لاحقة نطاق البريد الإلكتروني غير صالحة.' };
   }
-  if (!/^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(clean)) {
+  if (!/^[a-z0-9._%+'-]+@[a-z0-9.-]+\.[a-z]{2,}$/.test(clean)) {
     return { valid: false, reason: 'صيغة البريد الإلكتروني غير صالحة.' };
   }
   if (isDisposableEmail(clean)) {
@@ -153,13 +170,14 @@ export function validateEmailFormat(email: string): { valid: boolean; reason?: s
 
 export function validateUsernameFormat(username: string): { valid: boolean; reason?: string } {
   const raw = String(username || '').trim();
-  const clean = raw.toLowerCase();
-  if (clean.length < 3 || clean.length > 25) {
+  if (raw.length < 3 || raw.length > 25) {
     return { valid: false, reason: 'اسم المستخدم يجب أن يكون بين 3 و25 حرفاً.' };
   }
-  if (/\s/.test(raw) || !/^[a-z0-9_.]+$/.test(clean)) {
+  // Validate strict ASCII BEFORE .toLowerCase() so Unicode like U+212A (K) cannot fold into 'k'
+  if (/\s/.test(raw) || INVISIBLE_OR_BIDI_RX.test(raw) || !STRICT_ASCII_USERNAME_RX.test(raw)) {
     return { valid: false, reason: 'اسم المستخدم يقبل فقط الأحرف الإنجليزية والأرقام والنقطة والشرطة السفلية.' };
   }
+  const clean = raw.toLowerCase();
   if (!/^[a-z0-9]/.test(clean) || /[_.]$/.test(clean)) {
     return { valid: false, reason: 'اسم المستخدم يجب أن يبدأ بحرف أو رقم ولا ينتهي بنقطة أو شرطة سفلية.' };
   }
@@ -206,17 +224,18 @@ export function validatePasswordStrength(
     };
   }
 
-  const lower = pwd.toLowerCase();
+  // Use NFKC only for weak-password/identifier substring checks; actual password remains verbatim
+  const lower = pwd.normalize('NFKC').toLowerCase();
   if (COMMON_WEAK_PASSWORDS.has(lower)) {
     return { valid: false, entropyBits: 0, reason: 'كلمة المرور شائعة وضعيفة جداً، يرجى اختيار كلمة أقوى.' };
   }
 
-  const cleanUser = String(context?.username || '').trim().toLowerCase().replace(/^@+/, '');
+  const cleanUser = String(context?.username || '').trim().normalize('NFKC').toLowerCase().replace(/^@+/, '');
   if (cleanUser.length >= 3 && lower.includes(cleanUser)) {
     return { valid: false, entropyBits: 0, reason: 'لا يمكن أن تحتوي كلمة المرور على اسم المستخدم.' };
   }
 
-  const emailLocal = String(context?.email || '').trim().toLowerCase().split('@')[0] || '';
+  const emailLocal = String(context?.email || '').trim().normalize('NFKC').toLowerCase().split('@')[0] || '';
   if (emailLocal.length >= 3 && lower.includes(emailLocal)) {
     return { valid: false, entropyBits: 0, reason: 'لا يمكن أن تحتوي كلمة المرور على بادئة البريد الإلكتروني.' };
   }

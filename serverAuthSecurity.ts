@@ -156,8 +156,16 @@ function verifyLiteralPasswordTimingSafe(input: unknown, stored: unknown): boole
   return timingSafeStringEqual(input, stored);
 }
 
+const INVISIBLE_OR_BIDI_RX = /[\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/;
+const STRICT_ASCII_EMAIL_RX = /^[\x21-\x7E]+$/;
+const STRICT_ASCII_USERNAME_RX = /^[a-zA-Z0-9_.]+$/;
+
 function canonicalizeEmail(email: string): string {
-  const clean = String(email || "").trim().toLowerCase();
+  const trimmed = String(email || "").trim();
+  const isAscii = !INVISIBLE_OR_BIDI_RX.test(trimmed) && STRICT_ASCII_EMAIL_RX.test(trimmed);
+  const clean = isAscii
+    ? trimmed.toLowerCase()
+    : (/[\u037E\u1FEF\u212A]/.test(trimmed) ? trimmed : trimmed.normalize("NFC"));
   const atIdx = clean.lastIndexOf("@");
   if (atIdx <= 0) return clean;
   let local = clean.slice(0, atIdx);
@@ -215,14 +223,22 @@ function isHoneypotTriggered(body: any): boolean {
 }
 
 function isDisposableEmail(email: string): boolean {
-  const clean = String(email || "").trim().toLowerCase();
+  const raw = String(email || "").trim().normalize("NFC");
+  if (!raw || INVISIBLE_OR_BIDI_RX.test(raw) || !STRICT_ASCII_EMAIL_RX.test(raw)) return false;
+  const clean = raw.toLowerCase();
   const atIdx = clean.lastIndexOf("@");
   if (atIdx <= 0) return false;
   return DISPOSABLE_EMAIL_DOMAINS.has(clean.slice(atIdx + 1));
 }
 
 function validateEmailFormat(email: string): { valid: boolean; reason?: string } {
-  const clean = String(email || "").trim().toLowerCase();
+  const raw = String(email || "").trim();
+  if (!raw) return { valid: false, reason: "صيغة البريد الإلكتروني غير صالحة." };
+  // Enforce strict printable ASCII (no ZWSP, BiDi, homoglyphs, U+0130, U+212A) BEFORE .toLowerCase()
+  if (INVISIBLE_OR_BIDI_RX.test(raw) || !STRICT_ASCII_EMAIL_RX.test(raw)) {
+    return { valid: false, reason: "البريد الإلكتروني يجب أن يحتوي فقط على أحرف إنجليزية وأرقام ورموز قياسية (ASCII) بدون أحرف مخفية." };
+  }
+  const clean = raw.toLowerCase();
   if (clean.length < 6 || clean.length > 128) {
     return { valid: false, reason: "صيغة البريد الإلكتروني غير صالحة (6 إلى 128 حرفاً)." };
   }
@@ -236,10 +252,10 @@ function validateEmailFormat(email: string): { valid: boolean; reason?: string }
     return { valid: false, reason: "صيغة نطاق البريد الإلكتروني غير صالحة." };
   }
   const tld = domain.slice(domain.lastIndexOf(".") + 1);
-  if (tld.length < 2 || !/^[a-z]+$/i.test(tld)) {
+  if (tld.length < 2 || !/^[a-z]+$/.test(tld)) {
     return { valid: false, reason: "لاحقة نطاق البريد الإلكتروني غير صالحة." };
   }
-  if (!/^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(clean)) {
+  if (!/^[a-z0-9._%+'-]+@[a-z0-9.-]+\.[a-z]{2,}$/.test(clean)) {
     return { valid: false, reason: "صيغة البريد الإلكتروني غير صالحة." };
   }
   if (isDisposableEmail(clean)) {
@@ -250,13 +266,14 @@ function validateEmailFormat(email: string): { valid: boolean; reason?: string }
 
 function validateUsernameFormat(username: string): { valid: boolean; reason?: string } {
   const raw = String(username || "").trim();
-  const clean = raw.toLowerCase();
-  if (clean.length < 3 || clean.length > 25) {
+  if (raw.length < 3 || raw.length > 25) {
     return { valid: false, reason: "اسم المستخدم يجب أن يكون بين 3 و25 حرفاً." };
   }
-  if (/\s/.test(raw) || !/^[a-z0-9_.]+$/.test(clean)) {
+  // Enforce strict ASCII BEFORE .toLowerCase() so Unicode like U+212A (K) cannot fold into 'k'
+  if (/\s/.test(raw) || INVISIBLE_OR_BIDI_RX.test(raw) || !STRICT_ASCII_USERNAME_RX.test(raw)) {
     return { valid: false, reason: "اسم المستخدم يقبل فقط الأحرف الإنجليزية والأرقام والنقطة والشرطة السفلية." };
   }
+  const clean = raw.toLowerCase();
   if (!/^[a-z0-9]/.test(clean) || /[_.]$/.test(clean)) {
     return { valid: false, reason: "اسم المستخدم يجب أن يبدأ بحرف أو رقم ولا ينتهي بنقطة أو شرطة سفلية." };
   }
@@ -293,15 +310,16 @@ function validatePasswordStrength(password: string, context?: { username?: strin
   if (classes < 3) {
     return { valid: false, entropyBits: 0, reason: "كلمة المرور يجب أن تجمع 3 فئات على الأقل (صغيرة/كبيرة/رقم/رمز)." };
   }
-  const lower = pwd.toLowerCase();
+  // Use NFKC only for weak-password/identifier substring checks; actual password remains verbatim
+  const lower = pwd.normalize("NFKC").toLowerCase();
   if (COMMON_WEAK_PASSWORDS.has(lower)) {
     return { valid: false, entropyBits: 0, reason: "كلمة المرور شائعة وضعيفة جداً، يرجى اختيار كلمة أقوى." };
   }
-  const uname = String(context?.username || "").trim().toLowerCase().replace(/^@+/, "");
+  const uname = String(context?.username || "").trim().normalize("NFKC").toLowerCase().replace(/^@+/, "");
   if (uname.length >= 3 && lower.includes(uname)) {
     return { valid: false, entropyBits: 0, reason: "لا يمكن أن تحتوي كلمة المرور على اسم المستخدم." };
   }
-  const emailLocal = String(context?.email || "").trim().toLowerCase().split("@")[0] || "";
+  const emailLocal = String(context?.email || "").trim().normalize("NFKC").toLowerCase().split("@")[0] || "";
   if (emailLocal.length >= 3 && lower.includes(emailLocal)) {
     return { valid: false, entropyBits: 0, reason: "لا يمكن أن تحتوي كلمة المرور على بادئة البريد الإلكتروني." };
   }
@@ -388,7 +406,9 @@ function base32Encode(buf: Buffer): string {
 }
 
 function base32Decode(str: string): Buffer {
-  const clean = String(str || "").toUpperCase().replace(/[^A-Z2-7]/g, "");
+  // Strip non-ASCII BEFORE .toUpperCase() so Unicode chars like ı/ſ/ß cannot fold into Base32 alphabet
+  const asciiOnly = String(str || "").replace(/[^a-zA-Z2-7]/g, "");
+  const clean = asciiOnly.toUpperCase();
   let bits = 0;
   let value = 0;
   const out: number[] = [];
@@ -449,9 +469,13 @@ function generateBackupCodes(): { plainCodes: string[]; hashedCodes: string[] } 
 }
 
 function tryConsumeBackupCode(user: any, rawCode: string): { valid: boolean; remainingHashes: string[] } {
-  const normalized = String(rawCode || "").trim().toUpperCase();
+  const trimmed = String(rawCode || "").trim();
   const hashes: string[] = Array.isArray(user?.twoFactorBackupCodes) ? user.twoFactorBackupCodes : [];
-  if (!normalized || hashes.length === 0) return { valid: false, remainingHashes: hashes };
+  // Require strict ASCII hex/dash BEFORE .toUpperCase() so ligatures like ﬀ (U+FB00) cannot fold into FF
+  if (!trimmed || !/^[0-9a-fA-F-]+$/.test(trimmed) || hashes.length === 0) {
+    return { valid: false, remainingHashes: hashes };
+  }
+  const normalized = trimmed.toUpperCase();
   const idx = hashes.findIndex(h => typeof h === "string" && verifyLiteralPasswordTimingSafe(normalized, h));
   if (idx < 0) return { valid: false, remainingHashes: hashes };
   const remainingHashes = hashes.filter((_, i) => i !== idx);
@@ -1596,8 +1620,8 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     res.setHeader("Expires", "0");
 
     // Clear revoked cookie silently on public bypass routes (never block them with 401!)
-    const reqPath = String(req.path || "").split("?")[0];
-    const fullPath = String(req.originalUrl || req.url || "").split("?")[0];
+    const reqPath = String(req.path || "").split("?")[0].toLowerCase();
+    const fullPath = String(req.originalUrl || req.url || "").split("?")[0].toLowerCase();
     const isPublic = PUBLIC_BYPASS_PATHS.has(fullPath) || PUBLIC_BYPASS_PATHS.has(reqPath);
     if (isPublic) {
       const cookieTok = parseCookies(req)[SESSION_COOKIE_NAME];
@@ -1996,17 +2020,21 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     let usernameTaken = false;
     let emailTaken = false;
     if (username) {
-      const cleanU = username.trim().toLowerCase().replace(/\s+/g, "");
-      usernameTaken = users.some(u =>
-        u && (!excludeId || u.id !== excludeId) &&
-        !revokedDeletedUserIds.has(u.id) &&
-        u.username &&
-        String(u.username).trim().toLowerCase().replace(/\s+/g, "") === cleanU
-      );
+      const rawU = String(username).trim().replace(/\s+/g, "");
+      if (STRICT_ASCII_USERNAME_RX.test(rawU)) {
+        const cleanU = rawU.toLowerCase();
+        usernameTaken = users.some(u =>
+          u && (!excludeId || u.id !== excludeId) &&
+          !revokedDeletedUserIds.has(u.id) &&
+          u.username &&
+          String(u.username).trim().toLowerCase().replace(/\s+/g, "") === cleanU
+        );
+      }
     }
     if (email) {
-      const cleanE = email.trim().toLowerCase();
-      const canonE = canonicalizeEmail(cleanE);
+      const rawE = String(email).trim();
+      const canonE = canonicalizeEmail(rawE);
+      const cleanE = STRICT_ASCII_EMAIL_RX.test(rawE) ? rawE.toLowerCase() : rawE;
       emailTaken = users.some(u =>
         u && (!excludeId || u.id !== excludeId) &&
         !revokedDeletedUserIds.has(u.id) &&
@@ -2121,17 +2149,19 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     if (!botCheck.ok) return res.status(botCheck.status || 403).json(botCheck.body);
 
     const displayName = String(req.body?.displayName || req.body?.name || "").trim();
-    const cleanUsername = String(req.body?.username || "").trim().toLowerCase().replace(/\s+/g, "");
-    const cleanEmail = String(req.body?.email || "").trim().toLowerCase();
+    const rawUsernameInput = String(req.body?.username || "").trim();
+    const rawEmailInput = String(req.body?.email || "").trim();
     const password = typeof req.body?.password === "string" ? req.body.password : "";
 
     if (displayName.length < 2 || displayName.length > 50) {
       return res.status(400).json({ success: false, message: "الاسم الظاهر يجب أن يكون بين حرفين و50 حرفاً." });
     }
-    const uCheck = validateUsernameFormat(cleanUsername);
+    const uCheck = validateUsernameFormat(rawUsernameInput);
     if (!uCheck.valid) return res.status(400).json({ success: false, message: uCheck.reason });
-    const eCheck = validateEmailFormat(cleanEmail);
+    const eCheck = validateEmailFormat(rawEmailInput);
     if (!eCheck.valid) return res.status(400).json({ success: false, message: eCheck.reason });
+    const cleanUsername = rawUsernameInput.toLowerCase();
+    const cleanEmail = rawEmailInput.toLowerCase();
     const pCheck = validatePasswordStrength(password, { username: cleanUsername, email: cleanEmail });
     if (!pCheck.valid) return res.status(400).json({ success: false, message: pCheck.reason });
 
@@ -2211,17 +2241,19 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     if (!botCheck.ok) return res.status(botCheck.status || 403).json(botCheck.body);
 
     const displayName = String(req.body?.displayName || req.body?.name || "").trim();
-    const cleanUsername = String(req.body?.username || "").trim().toLowerCase().replace(/\s+/g, "");
-    const cleanEmail = String(req.body?.email || "").trim().toLowerCase();
+    const rawUsernameInput = String(req.body?.username || "").trim();
+    const rawEmailInput = String(req.body?.email || "").trim();
     const password = typeof req.body?.password === "string" ? req.body.password : "";
 
     if (displayName.length < 2 || displayName.length > 50) {
       return res.status(400).json({ success: false, message: "الاسم الظاهر يجب أن يكون بين حرفين و50 حرفاً." });
     }
-    const uCheck = validateUsernameFormat(cleanUsername);
+    const uCheck = validateUsernameFormat(rawUsernameInput);
     if (!uCheck.valid) return res.status(400).json({ success: false, message: uCheck.reason });
-    const eCheck = validateEmailFormat(cleanEmail);
+    const eCheck = validateEmailFormat(rawEmailInput);
     if (!eCheck.valid) return res.status(400).json({ success: false, message: eCheck.reason });
+    const cleanUsername = rawUsernameInput.toLowerCase();
+    const cleanEmail = rawEmailInput.toLowerCase();
     const pCheck = validatePasswordStrength(password, { username: cleanUsername, email: cleanEmail });
     if (!pCheck.valid) return res.status(400).json({ success: false, message: pCheck.reason });
 
@@ -2435,9 +2467,12 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     }
 
     const ip = getTrustedClientIp(req);
-    const cleanIdent = rawIdentifier.toLowerCase().replace(/^@+/, "");
-    const isEmail = cleanIdent.includes("@");
-    const canonIdent = isEmail ? canonicalizeEmail(cleanIdent) : cleanIdent.replace(/\s+/g, "");
+    const rawNoAt = rawIdentifier.replace(/^@+/, "");
+    const isEmail = rawNoAt.includes("@");
+    const isAsciiUsername = !isEmail && STRICT_ASCII_USERNAME_RX.test(rawNoAt.replace(/\s+/g, ""));
+    const canonIdent = isEmail
+      ? canonicalizeEmail(rawNoAt)
+      : (isAsciiUsername ? rawNoAt.replace(/\s+/g, "").toLowerCase() : rawNoAt.replace(/\s+/g, ""));
 
     const accountLockKey = `login_acct:${canonIdent}`;
     const ipLockKey = `login_ip:${ip}`;
@@ -2477,6 +2512,7 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     const userIdx = users.findIndex(u => {
       if (!u || revokedDeletedUserIds.has(u.id)) return false;
       if (isEmail) return Boolean(u.email && canonicalizeEmail(u.email) === canonIdent);
+      if (!isAsciiUsername) return false;
       return Boolean(u.username && String(u.username).trim().toLowerCase().replace(/\s+/g, "") === canonIdent);
     });
     const user = userIdx >= 0 ? users[userIdx] : null;
@@ -2722,14 +2758,18 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       if (!uRate.allowed) return res.status(429).json({ success: false, rateLimitExceeded: true, retryAfter: uRate.retryAfter });
     }
 
-    const q = String(req.query.identifier || req.query.q || "").trim().toLowerCase().replace(/^@+/, "");
-    if (!q) return res.status(400).json({ success: false, message: "المعرّف مطلوب." });
-    if (q.includes("@") && retiredEmailsStore.has(canonicalizeEmail(q))) {
+    const rawQ = String(req.query.identifier || req.query.q || "").trim();
+    if (!rawQ) return res.status(400).json({ success: false, message: "المعرّف مطلوب." });
+    const rawQNoAt = rawQ.replace(/^@+/, "");
+    const isEmailQ = rawQ.includes("@");
+    const canonEmailQ = isEmailQ ? canonicalizeEmail(rawQ) : "";
+    const usernameQ = !isEmailQ && STRICT_ASCII_USERNAME_RX.test(rawQNoAt) ? rawQNoAt.toLowerCase() : "";
+    if (isEmailQ && retiredEmailsStore.has(canonEmailQ)) {
       return res.status(404).json({ success: false, message: "لم يتم العثور على الحساب." });
     }
     const target = users.find(u =>
       u && !revokedDeletedUserIds.has(u.id) &&
-      (u.id === q || (u.username && u.username.toLowerCase() === q) || (u.email && canonicalizeEmail(u.email) === canonicalizeEmail(q)))
+      (u.id === rawQ || (usernameQ && u.username && u.username.toLowerCase() === usernameQ) || (canonEmailQ && u.email && canonicalizeEmail(u.email) === canonEmailQ))
     );
     if (!target) return res.status(404).json({ success: false, message: "لم يتم العثور على الحساب." });
     const isSelf = session.user?.id === target.id;
@@ -2855,9 +2895,10 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       user.avatar = String(req.body.avatar).trim();
     }
     if (wantsUsernameChange) {
-      const cleanU = String(req.body.username).trim().toLowerCase().replace(/\s+/g, "");
-      const uCheck = validateUsernameFormat(cleanU);
+      const rawNewU = String(req.body.username).trim();
+      const uCheck = validateUsernameFormat(rawNewU);
       if (!uCheck.valid) return res.status(400).json({ success: false, message: uCheck.reason });
+      const cleanU = rawNewU.toLowerCase();
       if (isUsernameOrEmailTaken(users, cleanU, undefined, user.id).usernameTaken) {
         return res.status(409).json({ success: false, error: "USERNAME_EXISTS", message: "اسم المستخدم محجوز بالفعل." });
       }
@@ -3236,9 +3277,10 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     const su = validateAndConsumeStepUp(req, user, "CHANGE_EMAIL");
     if (!su.ok) return res.status(su.status || 403).json(su.body);
 
-    const newEmail = String(req.body?.newEmail || "").trim().toLowerCase();
-    const eCheck = validateEmailFormat(newEmail);
+    const rawNewEmail = String(req.body?.newEmail || "").trim();
+    const eCheck = validateEmailFormat(rawNewEmail);
     if (!eCheck.valid) return res.status(400).json({ success: false, message: eCheck.reason });
+    const newEmail = rawNewEmail.toLowerCase();
 
     const currentEmail = String(user.email || "").trim().toLowerCase();
     const canonCurrent = canonicalizeEmail(currentEmail);
@@ -3550,15 +3592,13 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
   // Send Reset Password OTP (email-only, anti-enumeration, works with revoked cookie!)
   app.post("/api/auth/send-reset-otp", async (req, res) => {
     if (isHoneypotTriggered(req.body)) return res.status(403).json({ success: false, isBot: true, message: "تم حظر الطلب لاشتباه نشاط آلي." });
-    const rawEmail = String(req.body?.email || "").trim().toLowerCase();
-    if (!rawEmail || !rawEmail.includes("@")) {
+    const rawEmailInput = String(req.body?.email || "").trim();
+    if (!rawEmailInput || !rawEmailInput.includes("@")) {
       return res.status(400).json({ success: false, message: "يرجى إدخال البريد الإلكتروني الصحيح فقط." });
     }
-    if (rawEmail.length < 6 || rawEmail.length > 128) {
-      return res.status(400).json({ success: false, message: "طول البريد الإلكتروني غير صالح (6 إلى 128 حرفاً)." });
-    }
-    const eCheck = validateEmailFormat(rawEmail);
+    const eCheck = validateEmailFormat(rawEmailInput);
     if (!eCheck.valid) return res.status(400).json({ success: false, message: eCheck.reason });
+    const rawEmail = rawEmailInput.toLowerCase();
 
     const canon = canonicalizeEmail(rawEmail);
     // Anti-enumeration: identical 200 response for missing / unverified / retired emails!
@@ -3841,8 +3881,9 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     }
     clearThrottleKeys(pwdKeys);
 
-    const targetEmail = String(user.email || "").trim().toLowerCase();
-    if (!targetEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(targetEmail)) {
+    const rawTargetEmail = String(user.email || "").trim();
+    const targetEmail = rawTargetEmail.toLowerCase();
+    if (!rawTargetEmail || !validateEmailFormat(rawTargetEmail).valid) {
       return res.status(400).json({ success: false, emailMissing: true, message: "لا يوجد بريد إلكتروني صالح مرتبط بهذا الحساب." });
     }
 
@@ -4035,11 +4076,19 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       writeJsonFile(USERS_FILE, remainingUsers);
 
       const carts = readJsonFile<Record<string, any>>(CARTS_FILE, {});
-      const safeId = targetUserId.toLowerCase().replace(/[^a-z0-9_]/g, "_");
+      // Only map UUID-style IDs via safeId to avoid lossy collisions (e.g. usr_A-B vs usr_a.b vs usr_aİb)
+      const isStandardUuidId = /^usr_[0-9a-f-]+$/i.test(targetUserId);
+      const legacySafeId = isStandardUuidId ? targetUserId.toLowerCase().replace(/[^a-z0-9_]/g, "_") : "";
       let cartsChanged = false;
       for (const k of Object.keys(carts)) {
         const kl = k.toLowerCase();
-        if (k === targetUserId || kl === safeId || (uname && kl === uname) || (cleanEmail && kl === cleanEmail)) {
+        if (
+          k === targetUserId ||
+          (isStandardUuidId && kl === targetUserId.toLowerCase()) ||
+          (legacySafeId && kl === legacySafeId) ||
+          (uname && kl === uname) ||
+          (cleanEmail && kl === cleanEmail)
+        ) {
           delete carts[k];
           cartsChanged = true;
         }
@@ -4227,7 +4276,8 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     const reqUid = String(req.body?.userId || "").trim();
     if (reqUid && reqUid !== session.user.id) return res.status(403).json({ success: false, message: "غير مصرح." });
 
-    const action = String(req.body?.action || "").trim().toUpperCase();
+    const rawAction = String(req.body?.action || "").trim();
+    const action = /^[a-zA-Z0-9_]+$/.test(rawAction) ? rawAction.toUpperCase() : "";
     if (!SUPPORTED_STEP_UP_ACTIONS.has(action)) {
       return res.status(400).json({ success: false, message: "إجراء التحقق الإضافي غير مدعوم." });
     }
@@ -4276,7 +4326,11 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     const session = getAuthenticatedSession(req, users);
     if (!session.user) return res.status(401).json({ success: false, message: "يرجى تسجيل الدخول أولاً." });
     const token = String(req.body?.stepUpToken || req.headers["x-step-up-token"] || "").trim();
-    const expectedAction = String(req.body?.action || "").trim().toUpperCase();
+    const rawExpectedAction = String(req.body?.action || "").trim();
+    if (rawExpectedAction && !/^[a-zA-Z0-9_]+$/.test(rawExpectedAction)) {
+      return res.status(403).json({ success: false, actionMismatch: true, message: "الرمز مخصص لإجراء مختلف." });
+    }
+    const expectedAction = rawExpectedAction ? rawExpectedAction.toUpperCase() : "";
     const rec = token ? stepUpTokenStore.get(token) : undefined;
     if (!rec) return res.status(401).json({ success: false, tokenInvalid: true, message: "رمز غير صالح." });
     if (rec.userId !== session.user.id) return res.status(403).json({ success: false, message: "غير مصرح." });
@@ -4305,7 +4359,12 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
 
   app.get("/api/users/:identifier", (req, res) => {
     const { identifier } = req.params;
-    const decoded = decodeURIComponent(identifier).trim();
+    let decoded = "";
+    try {
+      decoded = decodeURIComponent(identifier).trim();
+    } catch {
+      return res.status(400).json({ error: "INVALID_IDENTIFIER", message: "صيغة المعرّف غير صالحة." });
+    }
     if (revokedDeletedUserIds.has(identifier) || revokedDeletedUserIds.has(decoded)) {
       return res.status(401).json({
         error: "ACCOUNT_DELETED",
@@ -4316,12 +4375,14 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       });
     }
     const users = readJsonFile<any[]>(USERS_FILE, []);
-    const cleanId = decoded.toLowerCase();
+    const cleanUsernameId = !decoded.includes("@") && STRICT_ASCII_USERNAME_RX.test(decoded) ? decoded.toLowerCase() : "";
+    const canonEmailId = decoded.includes("@") ? canonicalizeEmail(decoded) : "";
     const user = users.find(u =>
       u && !revokedDeletedUserIds.has(u.id) && (
         u.id === identifier ||
-        (u.email && u.email.toLowerCase() === cleanId) ||
-        (u.username && u.username.toLowerCase() === cleanId)
+        u.id === decoded ||
+        (canonEmailId && u.email && canonicalizeEmail(u.email) === canonEmailId) ||
+        (cleanUsernameId && u.username && u.username.toLowerCase() === cleanUsernameId)
       )
     );
     if (!user) return res.status(404).json({ error: "User not found" });
@@ -4353,8 +4414,8 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
         if (session.user && session.user.id !== existing.id) {
           return res.status(403).json({ error: "FORBIDDEN", message: "غير مصرح بتعديل بيانات حساب آخر." });
         }
-        const incomingEmail = user.email ? String(user.email).trim().toLowerCase() : "";
-        const existingEmail = existing.email ? String(existing.email).trim().toLowerCase() : "";
+        const incomingEmail = user.email ? String(user.email).trim() : "";
+        const existingEmail = existing.email ? String(existing.email).trim() : "";
         if (incomingEmail && existingEmail && canonicalizeEmail(incomingEmail) !== canonicalizeEmail(existingEmail)) {
           return res.status(403).json({ error: "USE_DEDICATED_AUTH_ROUTE", requiresEmailOtpVerification: true, message: "يرجى تغيير البريد الإلكتروني عبر مسار التحقق الأمني (OTP)." });
         }
@@ -4377,11 +4438,12 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
           }
         }
         if (user.username) {
-          const cleanU = String(user.username).trim().toLowerCase().replace(/\s+/g, "");
-          const uCheck = validateUsernameFormat(cleanU);
+          const rawU = String(user.username).trim();
+          const uCheck = validateUsernameFormat(rawU);
           if (!uCheck.valid) {
             return res.status(400).json({ error: "INVALID_USERNAME", message: uCheck.reason });
           }
+          const cleanU = rawU.toLowerCase();
           if (users.some(u => u.id !== user.id && u.username && String(u.username).trim().toLowerCase().replace(/\s+/g, "") === cleanU)) {
             return res.status(409).json({ error: "USERNAME_EXISTS", message: "اسم المستخدم محجوز بالفعل لمستخدم آخر" });
           }
@@ -4389,7 +4451,7 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
         users[existingIndex] = {
           ...existing,
           displayName: user.displayName !== undefined ? user.displayName : existing.displayName,
-          username: user.username ? String(user.username).trim().toLowerCase().replace(/\s+/g, "") : existing.username,
+          username: user.username ? String(user.username).trim().toLowerCase() : existing.username,
           avatar: user.avatar !== undefined ? String(user.avatar).trim() : existing.avatar,
           savedCard: "savedCard" in user ? user.savedCard : existing.savedCard,
           bio: user.bio !== undefined ? String(user.bio).slice(0, 400) : existing.bio,
@@ -4400,22 +4462,24 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       }
 
       // New user creation with strict validation (compatible with Firebase Google login & Suite G)
-      const cleanU = String(user.username || "").trim().toLowerCase().replace(/\s+/g, "");
-      const cleanE = String(user.email || "").trim().toLowerCase();
+      const rawU = String(user.username || "").trim();
+      const rawE = String(user.email || "").trim();
       if (user.displayName !== undefined) {
         const dn = String(user.displayName).trim();
         if (dn.length < 2 || dn.length > 50) {
           return res.status(400).json({ error: "INVALID_DISPLAY_NAME", message: "الاسم الظاهر يجب أن يكون بين حرفين و50 حرفاً." });
         }
       }
-      if (cleanU) {
-        const uCheck = validateUsernameFormat(cleanU);
+      if (rawU) {
+        const uCheck = validateUsernameFormat(rawU);
         if (!uCheck.valid) return res.status(400).json({ error: "INVALID_USERNAME", message: uCheck.reason });
       }
-      if (cleanE) {
-        const eCheck = validateEmailFormat(cleanE);
+      if (rawE) {
+        const eCheck = validateEmailFormat(rawE);
         if (!eCheck.valid) return res.status(400).json({ error: "INVALID_EMAIL", message: eCheck.reason });
       }
+      const cleanU = rawU.toLowerCase();
+      const cleanE = rawE.toLowerCase();
       if (typeof user.password === "string" && user.password.length > 0 && !user.password.startsWith("scrypt$")) {
         const pCheck = validatePasswordStrength(user.password, { username: cleanU, email: cleanE });
         if (!pCheck.valid) return res.status(400).json({ error: "WEAK_PASSWORD", message: pCheck.reason });
