@@ -1874,32 +1874,17 @@ async function runSecurityAndUniquenessSuite(browser, trackers, errors, runId) {
     assert(scanRes.ok && scanData.isSafe === false && Array.isArray(scanData.threats) && scanData.threats.length > 0, `[SuiteG] Dangerous URL was not blocked: HTTP ${scanRes.status} ${badUrl}`);
   }
 
-  // 3. XSS Sanitization on POST /api/posts (title, description, author.displayName)
-  const xssPostId = `e2e_xss_${runId}`;
-  trackers.createdPostIds.add(xssPostId);
-  const xssRes = await fetch(`${BASE_URL}/api/posts`, {
+  // 3. Unauthenticated POST /api/posts must return 401; XSS sanitization runs under authenticated session below
+  const unauthXssRes = await fetch(`${BASE_URL}/api/posts`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      id: xssPostId,
-      title: `XSS <SCRIPT>alert(1)</SCRIPT> Check ${runId}`,
-      description: 'Body <img src=x onerror=alert(1)> javascript:alert(2)',
-      author: { id: `e2e_u_${runId}`, username: `e2e_xss_${runId}`, displayName: 'XSS <iframe src="x"></iframe> Test' }
+      id: `e2e_unauth_${runId}`,
+      title: `Unauth Check ${runId}`,
+      description: 'Should be rejected'
     })
   });
-  const xssSaved = await xssRes.json();
-  const hasUnsafeMarkup = (postObj) => {
-    const combined = `${postObj?.title || ''}\n${postObj?.description || ''}\n${postObj?.author?.displayName || ''}`;
-    return /<script|<iframe|onerror\s*=|javascript\s*:/i.test(combined);
-  };
-  const hasSafeXssText = (postObj) =>
-    String(postObj?.title || '').includes(`Check ${runId}`) &&
-    String(postObj?.description || '').includes('Body') &&
-    String(postObj?.author?.displayName || '').includes('Test');
-  assert(xssRes.ok && !hasUnsafeMarkup(xssSaved) && hasSafeXssText(xssSaved), `[SuiteG] XSS sanitization failed or wiped safe text in response: ${JSON.stringify(xssSaved)}`);
-  const xssPersistedPosts = await (await fetch(`${BASE_URL}/api/posts`)).json();
-  const xssPersisted = Array.isArray(xssPersistedPosts) ? xssPersistedPosts.find(p => p.id === xssPostId) : null;
-  assert(xssPersisted && !hasUnsafeMarkup(xssPersisted) && hasSafeXssText(xssPersisted), `[SuiteG] XSS payload leaked or safe text wiped in persisted /api/posts: ${JSON.stringify(xssPersisted)}`);
+  assert(unauthXssRes.status === 401, `[SuiteG] Expected unauthenticated POST /api/posts to return 401, got ${unauthXssRes.status}`);
 
   // 4. Duplicate Gmail & Username Protection (Playwright UI + Server API)
   const userPrimary = {
@@ -1923,6 +1908,46 @@ async function runSecurityAndUniquenessSuite(browser, trackers, errors, runId) {
   try {
     await page1.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
     await registerUser(page1, userPrimary, trackers);
+
+    // 3b. Authenticated XSS Sanitization on POST /api/posts (title, description) + anti-spoofing on author.displayName
+    const xssPostId = `e2e_xss_${runId}`;
+    trackers.createdPostIds.add(xssPostId);
+    const xssRes = await page1.request.post(`${BASE_URL}/api/posts`, {
+      data: {
+        id: xssPostId,
+        title: `XSS <SCRIPT>alert(1)</SCRIPT> Check ${runId}`,
+        description: 'Body <img src=x onerror=alert(1)> javascript:alert(2)',
+        author: { id: `e2e_u_${runId}`, username: `e2e_xss_${runId}`, displayName: 'XSS <iframe src="x"></iframe> Test' }
+      }
+    });
+    const xssSaved = await xssRes.json();
+    const hasUnsafeMarkup = (postObj) => {
+      const combined = `${postObj?.title || ''}\n${postObj?.description || ''}\n${postObj?.author?.displayName || ''}`;
+      return /<script|<iframe|onerror\s*=|javascript\s*:/i.test(combined);
+    };
+    const hasSafeXssText = (postObj) =>
+      String(postObj?.title || '').includes(`Check ${runId}`) &&
+      String(postObj?.description || '').includes('Body') &&
+      String(postObj?.author?.displayName || '') === userPrimary.displayName;
+    assert(xssRes.ok() && !hasUnsafeMarkup(xssSaved) && hasSafeXssText(xssSaved), `[SuiteG] XSS sanitization or author anti-spoofing failed in response: ${JSON.stringify(xssSaved)}`);
+    const xssPersistedPosts = await (await fetch(`${BASE_URL}/api/posts`)).json();
+    const xssPersisted = Array.isArray(xssPersistedPosts) ? xssPersistedPosts.find(p => p.id === xssPostId) : null;
+    assert(xssPersisted && !hasUnsafeMarkup(xssPersisted) && hasSafeXssText(xssPersisted), `[SuiteG] XSS payload leaked or author spoofing occurred in persisted /api/posts: ${JSON.stringify(xssPersisted)}`);
+
+    // 3c. Verify displayName XSS sanitization on authenticated POST /api/users, then restore original displayName
+    const primaryId = await page1.evaluate(() => JSON.parse(localStorage.getItem('socialcart_user') || '{}').id || '');
+    const xssUserRes = await page1.request.post(`${BASE_URL}/api/users`, {
+      data: { id: primaryId, displayName: 'XSS <iframe src="x"></iframe> Test' }
+    });
+    const xssUser = await xssUserRes.json();
+    assert(
+      xssUserRes.ok() && !/<iframe/i.test(String(xssUser?.displayName || '')) && String(xssUser?.displayName || '').includes('Test'),
+      `[SuiteG] displayName XSS sanitization failed: ${JSON.stringify(xssUser)}`
+    );
+    const restoreUserRes = await page1.request.post(`${BASE_URL}/api/users`, {
+      data: { id: primaryId, displayName: userPrimary.displayName }
+    });
+    assert(restoreUserRes.ok(), `[SuiteG] Failed to restore primary user displayName: HTTP ${restoreUserRes.status()}`);
 
     // UI Check: MediaLightboxModal on a post with image
     suiteGPostId = `e2e_media_${runId}`;
