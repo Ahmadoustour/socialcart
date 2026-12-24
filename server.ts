@@ -2418,6 +2418,7 @@ app.post(["/api/orders", "/orders"], (req, res) => {
     }
     const orders = readJsonFile<any[]>(ORDERS_FILE, []);
     const catalog = readJsonFile<any[]>(PRODUCTS_FILE, []);
+    let catalogDirty = false;
     const incomingOrders = Array.isArray(payload) ? payload : [payload];
     let rejected = false;
 
@@ -2454,7 +2455,8 @@ app.post(["/api/orders", "/orders"], (req, res) => {
         };
       } else {
         // Require existing catalog product — never trust client-supplied price, sellerId, or downloadUrl
-        const product = catalog.find(p => p && p.id === newOrder.productId);
+        const productIdx = catalog.findIndex(p => p && p.id === newOrder.productId);
+        const product = productIdx >= 0 ? catalog[productIdx] : null;
         if (!product) {
           return res.status(404).json({
             error: "PRODUCT_NOT_FOUND",
@@ -2516,6 +2518,19 @@ app.post(["/api/orders", "/orders"], (req, res) => {
           purchasedAt: nowIso,
           createdAt: nowIso
         });
+        catalog[productIdx] = {
+          ...product,
+          salesCount: Math.max(0, Number(product.salesCount || 0)) + qty,
+          ...(product.seller
+            ? {
+                seller: {
+                  ...product.seller,
+                  totalSales: Math.max(0, Number(product.seller.totalSales || 0)) + qty
+                }
+              }
+            : {})
+        };
+        catalogDirty = true;
       }
     }
 
@@ -2523,6 +2538,9 @@ app.post(["/api/orders", "/orders"], (req, res) => {
       return res.status(403).json({ error: "FORBIDDEN", message: "غير مصرح بتعديل هذا الطلب." });
     }
     writeJsonFile(ORDERS_FILE, orders);
+    if (catalogDirty) {
+      writeJsonFile(PRODUCTS_FILE, catalog);
+    }
     res.json({ success: true });
   } catch (error: any) {
     res.status(500).json({ error: error.message || "Failed to persist orders" });

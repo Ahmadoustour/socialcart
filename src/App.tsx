@@ -2290,11 +2290,10 @@ export default function App() {
     });
 
     bumpProductMutationEpoch();
-    const updatedProductsToSync: Product[] = [];
     const nextProducts = (productsRef.current.length > 0 ? productsRef.current : products).map(p => {
       const addQty = boughtQtyMap.get(p.id);
       if (addQty) {
-        const updatedProd: Product = {
+        return {
           ...p,
           salesCount: (p.salesCount || 0) + addQty,
           seller: {
@@ -2302,18 +2301,11 @@ export default function App() {
             totalSales: (p.seller?.totalSales || 0) + addQty
           }
         };
-        updatedProductsToSync.push(updatedProd);
-        return updatedProd;
       }
       return p;
     });
     productsRef.current = nextProducts;
     setProducts(nextProducts);
-
-    // Sync updated product sales to Firebase & backend
-    for (const prod of updatedProductsToSync) {
-      saveRemoteProduct(prod);
-    }
 
     // ACCURATE REVENUE & SELLER SALES UPDATE IF CURRENT USER IS THE SELLER
     let userSalesAdded = 0;
