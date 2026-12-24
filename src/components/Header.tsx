@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { getSafeMediaUrl } from '../utils/urlUtils';
 import { 
   Globe, 
   Store, 
@@ -423,7 +424,7 @@ export const Header: React.FC<HeaderProps> = ({
                   title="إدارة الحساب"
                 >
                   <img
-                    src={currentUser.avatar}
+                    src={getSafeMediaUrl(currentUser.avatar)}
                     alt={currentUser.displayName}
                     className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg object-cover ring-1 ring-slate-200 dark:ring-slate-700 shrink-0"
                   />

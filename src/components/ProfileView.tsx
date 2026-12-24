@@ -1,4 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
+import { getSafeMediaUrl } from '../utils/urlUtils';
 import { 
   User as UserIcon, 
   CreditCard, 
@@ -292,7 +293,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [cardOtpAction, setCardOtpAction] = useState<'save' | 'remove'>('save');
   const [pendingCardData, setPendingCardData] = useState<SavedCard | null>(null);
   const [cardOtpInput, setCardOtpInput] = useState('');
-  const [sentCardOtp, setSentCardOtp] = useState('');
+
   const [cardOtpError, setCardOtpError] = useState<string | null>(null);
   const [cardOtpNotice, setCardOtpNotice] = useState<string | null>(null);
   const [isSendingCardOtp, setIsSendingCardOtp] = useState(false);
@@ -1339,11 +1340,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       return;
     }
 
-    // Require Email OTP verification before saving/updating the card! (CSPRNG)
-    const randArr = new Uint32Array(1);
-    crypto.getRandomValues(randArr);
-    const code = String(100000 + (randArr[0] % 900000));
-    setSentCardOtp(code);
+    // Request server-generated CSPRNG Email OTP before saving/updating the card
     setPendingCardData(newCard);
     setCardOtpAction('save');
     setCardOtpInput('');
@@ -1353,27 +1350,28 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     setCardOtpCooldown(60);
     setIsCardOtpModalOpen(true);
 
-    sendSecurityAlertEmail({
-      email: effectiveEmail,
-      username: displayName.trim() || currentUser.displayName,
-      actionType: 'card_change_requested',
-      cardLast4: last4,
-      cardType: newCard.cardType,
-      otpCode: code
-    }).then(res => {
-      setIsSendingCardOtp(false);
-      if (!res.success) {
-        setCardOtpError(res.message || 'تعذر إرسال رمز الأمان إلى بريدك الإلكتروني. لحماية أموالك، لا يمكن اعتماد البطاقة دون التحقق من البريد.');
+    fetch('/api/auth/card-otp/request', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'save', card: newCard })
+    })
+      .then(async r => {
+        const res = await r.json().catch(() => ({}));
+        setIsSendingCardOtp(false);
+        if (!r.ok || !res.success) {
+          setCardOtpError(res.message || 'تعذر إرسال رمز الأمان إلى بريدك الإلكتروني. لحماية أموالك، لا يمكن اعتماد البطاقة دون التحقق من البريد.');
+          setCardOtpNotice(null);
+        } else {
+          setCardOtpNotice(res.message);
+          setCardOtpError(null);
+        }
+      })
+      .catch(() => {
+        setIsSendingCardOtp(false);
+        setCardOtpError('تعذر الاتصال بخادم إرسال البريد الإلكتروني. يرجى التأكد من اتصالك بالإنترنت والمحاولة لاحقاً.');
         setCardOtpNotice(null);
-      } else {
-        setCardOtpNotice(res.message);
-        setCardOtpError(null);
-      }
-    }).catch(() => {
-      setIsSendingCardOtp(false);
-      setCardOtpError('تعذر الاتصال بخادم إرسال البريد الإلكتروني. يرجى التأكد من اتصالك بالإنترنت والمحاولة لاحقاً.');
-      setCardOtpNotice(null);
-    });
+      });
   };
 
   const handleRemoveCard = () => {
@@ -1385,9 +1383,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       return;
     }
 
-    // Require Email OTP verification before deleting the card!
-    const code = Math.floor(100000 + Math.random() * 900000).toString();
-    setSentCardOtp(code);
+    // Request server-generated CSPRNG Email OTP before deleting the card
     setPendingCardData(null);
     setCardOtpAction('remove');
     setCardOtpInput('');
@@ -1397,86 +1393,103 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     setCardOtpCooldown(60);
     setIsCardOtpModalOpen(true);
 
-    sendSecurityAlertEmail({
-      email: effectiveEmail,
-      username: displayName.trim() || currentUser.displayName,
-      actionType: 'card_removal_requested',
-      cardLast4: currentUser.savedCard.last4 || '****',
-      cardType: currentUser.savedCard.cardType,
-      otpCode: code
-    }).then(res => {
-      setIsSendingCardOtp(false);
-      if (!res.success) {
-        setCardOtpError(res.message || 'تعذر إرسال رمز الأمان إلى بريدك الإلكتروني. لحماية حسابك، لا يمكن حذف البطاقة دون التحقق من البريد.');
+    fetch('/api/auth/card-otp/request', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'remove' })
+    })
+      .then(async r => {
+        const res = await r.json().catch(() => ({}));
+        setIsSendingCardOtp(false);
+        if (!r.ok || !res.success) {
+          setCardOtpError(res.message || 'تعذر إرسال رمز الأمان إلى بريدك الإلكتروني. لحماية حسابك، لا يمكن حذف البطاقة دون التحقق من البريد.');
+          setCardOtpNotice(null);
+        } else {
+          setCardOtpNotice(res.message);
+          setCardOtpError(null);
+        }
+      })
+      .catch(() => {
+        setIsSendingCardOtp(false);
+        setCardOtpError('تعذر الاتصال بخادم إرسال البريد الإلكتروني. يرجى التأكد من اتصالك بالإنترنت والمحاولة لاحقاً.');
         setCardOtpNotice(null);
-      } else {
-        setCardOtpNotice(res.message);
-        setCardOtpError(null);
-      }
-    }).catch(() => {
-      setIsSendingCardOtp(false);
-      setCardOtpError('تعذر الاتصال بخادم إرسال البريد الإلكتروني. يرجى التأكد من اتصالك بالإنترنت والمحاولة لاحقاً.');
-      setCardOtpNotice(null);
-    });
+      });
   };
 
-  const handleConfirmCardOtp = () => {
+  const handleConfirmCardOtp = async () => {
     setCardOtpError(null);
     const trimmed = cardOtpInput.trim();
-    if (!sentCardOtp || trimmed !== sentCardOtp) {
-      setCardOtpError('رمز التحقق غير صحيح أو منتهي الصلاحية. يرجى إدخال الرمز المكون من 6 أرقام المرسل إلى بريدك الإلكتروني.');
+    if (!/^\d{6}$/.test(trimmed)) {
+      setCardOtpError('يرجى إدخال رمز التحقق المكون من 6 أرقام المرسل إلى بريدك الإلكتروني.');
       return;
     }
 
-    if (cardOtpAction === 'save' && pendingCardData) {
-      const isUpdate = Boolean(currentUser.savedCard);
-      const actionType = isUpdate ? 'card_updated' : 'card_added';
-
-      onUpdateProfile({ savedCard: pendingCardData });
-      setCardSuccess(true);
-      setCardSecurityNotice('تم تأكيد واعتماد وسيلة الدفع بنجاح بعد التحقق من ملكيتك عبر البريد الإلكتروني.');
-
-      const effectiveEmail = (currentUser.email || email || '').trim();
-      if (effectiveEmail) {
-        sendSecurityAlertEmail({
-          email: effectiveEmail,
-          username: displayName.trim() || currentUser.displayName,
-          actionType,
-          cardLast4: pendingCardData.last4,
-          cardType: pendingCardData.cardType
-        }).catch(() => {});
+    try {
+      const r = await fetch('/api/auth/card-otp/verify', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ otpCode: trimmed })
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok || !data.success) {
+        setCardOtpError(data.message || 'رمز التحقق غير صحيح أو منتهي الصلاحية.');
+        return;
       }
 
-      setTimeout(() => {
+      if (data.action === 'save' && data.savedCard) {
+        const isUpdate = Boolean(currentUser.savedCard);
+        const actionType = isUpdate ? 'card_updated' : 'card_added';
+
+        onUpdateProfile({ savedCard: data.savedCard });
+        setCardSuccess(true);
+        setCardSecurityNotice('تم تأكيد واعتماد وسيلة الدفع بنجاح بعد التحقق من ملكيتك عبر البريد الإلكتروني.');
+
+        const effectiveEmail = (currentUser.email || email || '').trim();
+        if (effectiveEmail) {
+          sendSecurityAlertEmail({
+            email: effectiveEmail,
+            username: displayName.trim() || currentUser.displayName,
+            actionType,
+            cardLast4: data.savedCard.last4,
+            cardType: data.savedCard.cardType
+          }).catch(() => {});
+        }
+
+        setTimeout(() => {
+          setCardSuccess(false);
+          setCardSecurityNotice(null);
+        }, 7000);
+      } else if (data.action === 'remove') {
+        const last4 = currentUser.savedCard?.last4 || '****';
+        onUpdateProfile({ savedCard: null });
+        setRawCardNumber('');
+        setCardHolder('');
+        setExpiry('');
+        setCvv('');
+        setPendingCardData(null);
         setCardSuccess(false);
-        setCardSecurityNotice(null);
-      }, 7000);
-    } else if (cardOtpAction === 'remove') {
-      const last4 = currentUser.savedCard?.last4 || '****';
-      onUpdateProfile({ savedCard: null });
-      setRawCardNumber('');
-      setCardHolder('');
-      setExpiry('');
-      setCvv('');
-      setPendingCardData(null);
-      setCardSuccess(false);
-      setCardError(null);
-      setCardSecurityNotice('تم تأكيد حذف وسيلة الدفع نهائياً بنجاح بعد التحقق من هويتك عبر البريد الإلكتروني.');
+        setCardError(null);
+        setCardSecurityNotice('تم تأكيد حذف وسيلة الدفع نهائياً بنجاح بعد التحقق من هويتك عبر البريد الإلكتروني.');
 
-      const effectiveEmail = (currentUser.email || email || '').trim();
-      if (effectiveEmail) {
-        sendSecurityAlertEmail({
-          email: effectiveEmail,
-          username: displayName.trim() || currentUser.displayName,
-          actionType: 'card_removed',
-          cardLast4: last4
-        }).catch(() => {});
+        const effectiveEmail = (currentUser.email || email || '').trim();
+        if (effectiveEmail) {
+          sendSecurityAlertEmail({
+            email: effectiveEmail,
+            username: displayName.trim() || currentUser.displayName,
+            actionType: 'card_removed',
+            cardLast4: last4
+          }).catch(() => {});
+        }
+
+        setTimeout(() => setCardSecurityNotice(null), 7000);
       }
 
-      setTimeout(() => setCardSecurityNotice(null), 7000);
+      setIsCardOtpModalOpen(false);
+    } catch {
+      setCardOtpError('تعذر الاتصال بالخادم للتحقق من الرمز. يرجى المحاولة لاحقاً.');
     }
-
-    setIsCardOtpModalOpen(false);
   };
 
   const handleResendCardOtp = () => {
@@ -1484,39 +1497,37 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       setCardOtpNotice(`يرجى الانتظار ${cardOtpCooldown} ثانية قبل إعادة إرسال رمز جديد.`);
       return;
     }
-    const code = Math.floor(100000 + Math.random() * 900000).toString();
-    setSentCardOtp(code);
     setIsSendingCardOtp(true);
     setCardOtpNotice(null);
     setCardOtpError(null);
     setCardOtpCooldown(60);
 
-    const actionType = cardOtpAction === 'save' ? 'card_change_requested' : 'card_removal_requested';
-    const last4 = cardOtpAction === 'save' ? (pendingCardData?.last4 || '****') : (currentUser.savedCard?.last4 || '****');
-    const cardType = cardOtpAction === 'save' ? pendingCardData?.cardType : currentUser.savedCard?.cardType;
-    const effectiveEmail = (currentUser.email || email || '').trim();
+    const payload = cardOtpAction === 'save' && pendingCardData
+      ? { action: 'save', card: pendingCardData }
+      : { action: 'remove' };
 
-    sendSecurityAlertEmail({
-      email: effectiveEmail,
-      username: displayName.trim() || currentUser.displayName,
-      actionType,
-      cardLast4: last4,
-      cardType,
-      otpCode: code
-    }).then(res => {
-      setIsSendingCardOtp(false);
-      if (!res.success) {
-        setCardOtpError(res.message || 'تعذر إعادة إرسال رمز الأمان إلى بريدك الإلكتروني.');
+    fetch('/api/auth/card-otp/request', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    })
+      .then(async r => {
+        const res = await r.json().catch(() => ({}));
+        setIsSendingCardOtp(false);
+        if (!r.ok || !res.success) {
+          setCardOtpError(res.message || 'تعذر إعادة إرسال رمز الأمان إلى بريدك الإلكتروني.');
+          setCardOtpNotice(null);
+        } else {
+          setCardOtpNotice('تمت إعادة إرسال رمز التحقق الأمني إلى بريدك الإلكتروني بنجاح.');
+          setCardOtpError(null);
+        }
+      })
+      .catch(() => {
+        setIsSendingCardOtp(false);
+        setCardOtpError('تعذر الاتصال بخادم إرسال البريد الإلكتروني.');
         setCardOtpNotice(null);
-      } else {
-        setCardOtpNotice('تمت إعادة إرسال رمز التحقق الأمني إلى بريدك الإلكتروني بنجاح.');
-        setCardOtpError(null);
-      }
-    }).catch(() => {
-      setIsSendingCardOtp(false);
-      setCardOtpError('تعذر الاتصال بخادم إرسال البريد الإلكتروني.');
-      setCardOtpNotice(null);
-    });
+      });
   };
 
   return (
@@ -1538,7 +1549,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             <div className="flex items-end gap-4">
               <div className="relative group shrink-0">
                 <img
-                  src={avatar}
+                  src={getSafeMediaUrl(avatar)}
                   alt={currentUser.displayName}
                   className="w-24 h-24 rounded-2xl object-cover ring-4 ring-white dark:ring-slate-900 shadow-md bg-white shrink-0 group-hover:brightness-95 transition"
                 />
@@ -1778,7 +1789,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                         {post.media[0].type === 'video' || isVideoUrl(post.media[0].url) ? (
                           <div className="w-full h-full relative">
                             <video
-                              src={`${post.media[0].url}#t=0.001`}
+                              src={`${getSafeMediaUrl(post.media[0].url)}#t=0.001`}
                               preload="metadata"
                               muted
                               playsInline
@@ -1796,7 +1807,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                           </div>
                         ) : (
                           <img
-                            src={post.media[0].url}
+                            src={getSafeMediaUrl(post.media[0].url)}
                             alt={post.title}
                             className="w-full h-full object-cover group-hover:scale-105 transition duration-300"
                           />
@@ -1980,7 +1991,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                         prod.media[0].type === 'video' || isVideoUrl(prod.media[0].url) ? (
                           <div className="w-full h-full relative">
                             <video
-                              src={`${prod.media[0].url}#t=0.001`}
+                              src={`${getSafeMediaUrl(prod.media[0].url)}#t=0.001`}
                               preload="metadata"
                               muted
                               playsInline
@@ -1998,7 +2009,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                           </div>
                         ) : (
                           <img
-                            src={prod.media[0].url}
+                            src={getSafeMediaUrl(prod.media[0].url)}
                             alt={prod.title}
                             className="w-full h-full object-cover group-hover:scale-105 transition duration-300"
                           />
@@ -2086,7 +2097,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             <div className="flex items-center gap-3.5 w-full sm:w-auto">
               <div className="relative shrink-0">
                 <img
-                  src={avatar}
+                  src={getSafeMediaUrl(avatar)}
                   alt={currentUser.displayName}
                   className="w-16 h-16 rounded-2xl object-cover ring-2 ring-indigo-500/40 shadow-sm"
                 />
@@ -3346,7 +3357,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                             p.media[0].type === 'video' || isVideoUrl(p.media[0].url) ? (
                               <Play className="w-4 h-4 text-slate-600 dark:text-slate-300" />
                             ) : (
-                              <img src={p.media[0].url} alt={p.title} className="w-full h-full object-cover" />
+                              <img src={getSafeMediaUrl(p.media[0].url)} alt={p.title} className="w-full h-full object-cover" />
                             )
                           ) : (
                             <Package className="w-4 h-4 text-slate-400" />
@@ -3545,7 +3556,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                           }`}
                         >
                           <img
-                            src={preset.url}
+                            src={getSafeMediaUrl(preset.url)}
                             alt={preset.label}
                             className="w-full h-full object-cover rounded-xl group-hover:scale-105 transition"
                           />
@@ -3605,7 +3616,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   {/* Square preview */}
                   <div className="text-center">
                     <img
-                      src={tempAvatar}
+                      src={getSafeMediaUrl(tempAvatar)}
                       alt="معاينة"
                       className="w-14 h-14 rounded-2xl object-cover ring-2 ring-indigo-500/40 shadow-sm mx-auto bg-white"
                       onError={() => {
@@ -3618,7 +3629,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   {/* Circular preview */}
                   <div className="text-center">
                     <img
-                      src={tempAvatar}
+                      src={getSafeMediaUrl(tempAvatar)}
                       alt="معاينة دائرية"
                       className="w-14 h-14 rounded-full object-cover ring-2 ring-indigo-500/40 shadow-sm mx-auto bg-white"
                     />

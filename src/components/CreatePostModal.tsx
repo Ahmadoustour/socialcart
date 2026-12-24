@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { getSafeMediaUrl } from '../utils/urlUtils';
 import { 
   X, 
   Image as ImageIcon, 
@@ -12,6 +13,7 @@ import {
 } from 'lucide-react';
 import { MediaItem } from '../types';
 import { scanUrlOrFile, scanUrlLive, scanContentLive } from '../utils/security';
+import { generateEntityId } from '../utils/idUtils';
 
 interface CreatePostModalProps {
   isOpen: boolean;
@@ -79,7 +81,7 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({ isOpen, onClos
     }
 
     const newItem: MediaItem = {
-      id: `med_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      id: generateEntityId('med'),
       type,
       url,
       caption: ''
@@ -261,9 +263,9 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({ isOpen, onClos
                 {mediaList.map((item) => (
                   <div key={item.id} className="relative group rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 aspect-video bg-black">
                     {item.type === 'video' ? (
-                      <video src={item.url} className="w-full h-full object-cover" />
+                      <video src={getSafeMediaUrl(item.url)} className="w-full h-full object-cover" />
                     ) : (
-                      <img src={item.url} alt="" className="w-full h-full object-cover" />
+                      <img src={getSafeMediaUrl(item.url)} alt="" className="w-full h-full object-cover" />
                     )}
                     
                     {/* Badge */}

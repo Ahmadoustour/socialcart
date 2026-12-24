@@ -1,4 +1,5 @@
 import React from 'react';
+import { getSafeMediaUrl } from '../utils/urlUtils';
 import { X, Star, BadgeCheck, ShieldCheck, MessageSquare, Trash2 } from 'lucide-react';
 import { Product, User } from '../types';
 import { formatRelativeTime } from '../utils/dateUtils';
@@ -134,7 +135,7 @@ export const ProductReviewsModal: React.FC<ProductReviewsModalProps> = ({
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-2">
                       <img
-                        src={rev.buyerAvatar}
+                        src={getSafeMediaUrl(rev.buyerAvatar)}
                         alt={rev.buyerUsername}
                         className="w-7 h-7 rounded-lg object-cover ring-1 ring-slate-200 dark:ring-slate-700"
                       />

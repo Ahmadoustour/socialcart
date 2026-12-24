@@ -401,14 +401,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             twoFactorEnabled: false
           };
 
-          // Sync safe profile + establish server session
-          await saveRemoteUser(appUser);
-          cacheSafeUserLocally(appUser);
+          // Sync safe profile + adopt canonical server UUID
+          const syncedUser = await saveRemoteUser(appUser);
+          const finalAppUser: User = syncedUser?.id ? { ...appUser, ...syncedUser, id: syncedUser.id } : appUser;
+          cacheSafeUserLocally(finalAppUser);
 
           setFailedAttempts(0);
-          setSuccessMsg(`أهلاً بك مجدداً يا ${appUser.displayName}! تم تسجيل الدخول بنجاح 🛡️`);
+          setSuccessMsg(`أهلاً بك مجدداً يا ${finalAppUser.displayName}! تم تسجيل الدخول بنجاح 🛡️`);
           setTimeout(() => {
-            onLoginSuccess(appUser);
+            onLoginSuccess(finalAppUser);
             onClose();
             setSuccessMsg(null);
           }, 300);
@@ -483,20 +484,20 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       };
 
       const { password: _ignorePw, ...safeAppUser } = appUser;
-      const matchIdx = savedUsers.findIndex(u => u.id === safeAppUser.id || (u.email && safeAppUser.email && canonicalizeEmail(u.email) === canonicalizeEmail(safeAppUser.email)));
+      const syncedUser = await saveRemoteUser(safeAppUser);
+      const finalGoogleUser: User = syncedUser?.id ? { ...safeAppUser, ...syncedUser, id: syncedUser.id } : safeAppUser;
+      const matchIdx = savedUsers.findIndex(u => u.id === finalGoogleUser.id || (u.email && finalGoogleUser.email && canonicalizeEmail(u.email) === canonicalizeEmail(finalGoogleUser.email)));
       if (matchIdx >= 0) {
         const { password: _oldPw, ...existingSafe } = savedUsers[matchIdx];
-        savedUsers[matchIdx] = { ...existingSafe, ...safeAppUser };
+        savedUsers[matchIdx] = { ...existingSafe, ...finalGoogleUser };
       } else {
-        savedUsers.push(safeAppUser);
+        savedUsers.push(finalGoogleUser);
       }
       localStorage.setItem('socialcart_registered_users', JSON.stringify(savedUsers));
 
-      saveRemoteUser(safeAppUser);
-
-      setSuccessMsg(`أهلاً بك يا ${appUser.displayName}! تم تسجيل الدخول عبر Google بنجاح 🛡️`);
+      setSuccessMsg(`أهلاً بك يا ${finalGoogleUser.displayName}! تم تسجيل الدخول عبر Google بنجاح 🛡️`);
       setTimeout(() => {
-        onLoginSuccess(appUser);
+        onLoginSuccess(finalGoogleUser);
         onClose();
         setSuccessMsg(null);
       }, 700);

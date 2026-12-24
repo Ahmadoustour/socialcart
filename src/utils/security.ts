@@ -366,6 +366,7 @@ export async function sendSecurityAlertEmail(params: {
 
     const res = await fetch('/api/email/security-alert', {
       method: 'POST',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...params, email: cleanEmail })
     });

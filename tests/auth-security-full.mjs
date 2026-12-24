@@ -16,6 +16,10 @@ const DIST_SERVER = path.join(process.cwd(), 'dist', 'server.cjs');
 const DATA_DIR = path.join(process.cwd(), 'data');
 const DATA_FILES = [
   'users.json',
+  'posts.json',
+  'products.json',
+  'orders.json',
+  'conversations.json',
   'carts.json',
   'revoked_users.json',
   'sessions.json',
@@ -152,7 +156,7 @@ function restoreDataDir(snap) {
 
 function writeCleanDataDir() {
   if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-  for (const f of ['users.json', 'revoked_users.json']) {
+  for (const f of ['users.json', 'posts.json', 'products.json', 'orders.json', 'conversations.json', 'revoked_users.json']) {
     fs.writeFileSync(path.join(DATA_DIR, f), '[]', 'utf8');
   }
   for (const f of ['carts.json', 'sessions.json']) {

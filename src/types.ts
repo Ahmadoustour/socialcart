@@ -82,6 +82,7 @@ export interface Product {
   id: string;
   sellerId: string;
   seller: {
+    id?: string;
     username: string;
     displayName: string;
     avatar: string;

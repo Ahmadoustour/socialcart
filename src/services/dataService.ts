@@ -149,6 +149,7 @@ export async function fetchRemotePostsWithStatus(): Promise<{ posts: Post[]; aut
       if (!serverPosts.some(sp => sp.id === p.id) && !deletedPostIds.has(p.id)) {
         fetch('/api/posts', {
           method: 'POST',
+          credentials: 'include',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(p)
         }).catch(() => {});
@@ -195,8 +196,9 @@ export async function addRemoteComment(
   try {
     const res = await fetch(`/api/posts/${encodeURIComponent(postId)}/comments`, {
       method: 'POST',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ comment, postFallback })
+      body: JSON.stringify({ comment })
     });
     bumpPostMutationEpoch();
     if (res.ok) {
@@ -207,14 +209,8 @@ export async function addRemoteComment(
         post: data.post
       };
     }
-    if (postFallback) {
-      await saveRemotePost(postFallback);
-    }
   } catch (err) {
     console.warn('Notice: Server add comment:', err);
-    if (postFallback) {
-      await saveRemotePost(postFallback);
-    }
   } finally {
     bumpPostMutationEpoch();
   }
@@ -236,7 +232,8 @@ export async function deleteRemoteComment(
     if (requester?.userId) params.set('requesterUserId', requester.userId);
     const qs = params.toString() ? `?${params.toString()}` : '';
     const res = await fetch(`/api/posts/${encodeURIComponent(postId)}/comments/${encodeURIComponent(commentId)}${qs}`, {
-      method: 'DELETE'
+      method: 'DELETE',
+      credentials: 'include'
     });
 
     // 2. Also update Firestore cleanly without calling saveRemotePost (which merges & could resurrect comments)
@@ -278,6 +275,7 @@ export async function saveRemotePost(post: Post): Promise<Post | null> {
   try {
     const res = await fetch('/api/posts', {
       method: 'POST',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(post)
     });
@@ -307,8 +305,9 @@ export async function toggleRemotePostLike(
   try {
     const res = await fetch(`/api/posts/${encodeURIComponent(postId)}/like`, {
       method: 'POST',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userId, username, postFallback, desiredLiked })
+      body: JSON.stringify({ desiredLiked })
     });
     if (res.ok) {
       const data = await res.json();
@@ -356,7 +355,7 @@ export async function deleteRemotePost(postId: string, requesterUserId?: string)
 
   try {
     const qs = requesterUserId ? `?requesterUserId=${encodeURIComponent(requesterUserId)}` : '';
-    await fetch(`/api/posts/${encodeURIComponent(postId)}${qs}`, { method: 'DELETE' });
+    await fetch(`/api/posts/${encodeURIComponent(postId)}${qs}`, { method: 'DELETE', credentials: 'include' });
   } catch (err) {
     console.warn('Notice: Server delete post:', err);
   } finally {
@@ -382,9 +381,9 @@ export async function syncRemoteAuthorProfile(params: {
       snap.forEach(d => {
         const data = d.data() as Post;
         const pUser = (data?.author?.username || '').replace(/^@/, '').toLowerCase().trim();
-        const isMatch = params.userId
-          ? (data.userId === params.userId || data.author?.id === params.userId)
-          : Boolean(cleanOld && pUser === cleanOld && !data.userId && !data.author?.id);
+        const isMatch = Boolean(
+          params.userId && (data.userId === params.userId || data.author?.id === params.userId)
+        );
         if (isMatch) {
           updates.push(
             updateDoc(doc(db, 'posts', d.id), {
@@ -407,6 +406,7 @@ export async function syncRemoteAuthorProfile(params: {
   try {
     await fetch('/api/posts/sync-author', {
       method: 'POST',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params)
     });
@@ -578,6 +578,7 @@ export async function fetchRemoteProductsWithStatus(): Promise<{ products: Produ
       if (!serverProducts.some(sp => sp.id === p.id)) {
         fetch('/api/products', {
           method: 'POST',
+          credentials: 'include',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(p)
         }).catch(() => {});
@@ -608,6 +609,7 @@ export async function saveRemoteProduct(product: Product): Promise<void> {
   try {
     await fetch('/api/products', {
       method: 'POST',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(product)
     });
@@ -630,7 +632,7 @@ export async function deleteRemoteProduct(productId: string, requesterUserId?: s
 
   try {
     const qs = requesterUserId ? `?requesterUserId=${encodeURIComponent(requesterUserId)}` : '';
-    await fetch(`/api/products/${encodeURIComponent(productId)}${qs}`, { method: 'DELETE' });
+    await fetch(`/api/products/${encodeURIComponent(productId)}${qs}`, { method: 'DELETE', credentials: 'include' });
   } catch (err) {
     console.warn('Notice: Server delete product:', err);
   }
@@ -642,7 +644,7 @@ export async function deleteRemoteReview(productId: string, reviewId: string, re
 
   try {
     const qs = requesterUserId ? `?requesterUserId=${encodeURIComponent(requesterUserId)}` : '';
-    await fetch(`/api/products/${encodeURIComponent(productId)}/reviews/${encodeURIComponent(reviewId)}${qs}`, { method: 'DELETE' });
+    await fetch(`/api/products/${encodeURIComponent(productId)}/reviews/${encodeURIComponent(reviewId)}${qs}`, { method: 'DELETE', credentials: 'include' });
   } catch (err) {
     console.warn('Notice: Server delete review:', err);
   }
@@ -733,7 +735,7 @@ export async function fetchRemoteConversations(userId: string, username?: string
   // 2. Fetch conversations from Server API
   let serverConvs: Conversation[] = [];
   try {
-    const res = await fetch(`/api/conversations?userId=${encodeURIComponent(userId)}&username=${encodeURIComponent(cleanUser)}`);
+    const res = await fetch(`/api/conversations?userId=${encodeURIComponent(userId)}&username=${encodeURIComponent(cleanUser)}`, { credentials: 'include' });
     if (res.ok) {
       const data = await res.json();
       if (Array.isArray(data)) {
@@ -754,6 +756,7 @@ export async function fetchRemoteConversations(userId: string, username?: string
       if (!serverConvs.some(sc => sc.id === c.id)) {
         fetch('/api/conversations', {
           method: 'POST',
+          credentials: 'include',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(c)
         }).catch(() => {});
@@ -787,6 +790,7 @@ export async function saveRemoteConversation(conv: Conversation): Promise<void> 
   try {
     await fetch('/api/conversations', {
       method: 'POST',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(cleanConv)
     });
@@ -799,7 +803,7 @@ export async function resolveRemoteUserId(username: string): Promise<string | nu
   const clean = (username || '').replace(/^@/, '').trim().toLowerCase();
   if (!clean) return null;
   try {
-    const res = await fetch(`/api/users/${encodeURIComponent(clean)}`);
+    const res = await fetch(`/api/users/${encodeURIComponent(clean)}`, { credentials: 'include' });
     if (!res.ok) return null;
     const data = await res.json();
     return typeof data?.id === 'string' && data.id.trim() ? data.id.trim() : null;
@@ -854,6 +858,7 @@ export async function sendRemoteMessage(
   try {
     const res = await fetch(`/api/conversations/${convId}/messages`, {
       method: 'POST',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ message, unreadCountBy, unreadCountById, conversation })
     });
@@ -924,6 +929,7 @@ export async function markRemoteConversationRead(convId: string, username: strin
   try {
     await fetch(`/api/conversations/${convId}/read`, {
       method: 'PUT',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ userId: cleanId || undefined, username: cleanU })
     });
@@ -964,6 +970,7 @@ export async function markRemoteConversationUnread(
   try {
     await fetch(`/api/conversations/${convId}/unread`, {
       method: 'PUT',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ userId: cleanId || undefined, username: cleanU, unreadCount })
     });
@@ -983,7 +990,7 @@ export async function deleteRemoteConversation(convId: string, userId?: string):
 
   try {
     const qs = cleanId ? `?userId=${encodeURIComponent(cleanId)}` : '';
-    await fetch(`/api/conversations/${convId}${qs}`, { method: 'DELETE' });
+    await fetch(`/api/conversations/${convId}${qs}`, { method: 'DELETE', credentials: 'include' });
   } catch (err) {}
 }
 
@@ -1031,7 +1038,7 @@ export function subscribeToRemoteConversations(
   }
 
   const fetchLatest = () => {
-    fetch(`/api/conversations?userId=${encodeURIComponent(userId)}&username=${encodeURIComponent(cleanUser)}`)
+    fetch(`/api/conversations?userId=${encodeURIComponent(userId)}&username=${encodeURIComponent(cleanUser)}`, { credentials: 'include' })
       .then(res => res.ok ? res.json() : [])
       .then((serverConvs: Conversation[]) => {
         if (Array.isArray(serverConvs)) {
@@ -1081,7 +1088,7 @@ export async function fetchRemoteOrders(userId: string, email?: string): Promise
 
   let serverOrders: Order[] = [];
   try {
-    const res = await fetch(`/api/orders?userId=${encodeURIComponent(userId)}`);
+    const res = await fetch(`/api/orders?userId=${encodeURIComponent(userId)}`, { credentials: 'include' });
     if (res.ok) {
       const data = await res.json();
       if (Array.isArray(data)) serverOrders = data;
@@ -1105,6 +1112,7 @@ export async function saveRemoteOrder(order: Order): Promise<void> {
   try {
     await fetch('/api/orders', {
       method: 'POST',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(order)
     });
@@ -1142,28 +1150,40 @@ export async function fetchRemoteUser(identifier: string): Promise<User | null> 
   return null;
 }
 
-export async function saveRemoteUser(user: User, signal?: AbortSignal): Promise<void> {
-  if (!user || (!user.id && !user.email) || signal?.aborted) return;
+export async function saveRemoteUser(user: User, signal?: AbortSignal): Promise<User | null> {
+  if (!user || (!user.id && !user.email) || signal?.aborted) return null;
 
   // Never persist plaintext passwords in Firestore or raw profile sync payloads
   const safeUser: Partial<User> = { ...user };
   delete safeUser.password;
 
-  if (isFirebaseReady()) {
-    try {
-      await setDoc(doc(db, 'users', user.id), safeUser, { merge: true });
-    } catch (err) {}
-  }
-
+  let resolvedUser: User | null = null;
   try {
-    await fetch('/api/users', {
+    const res = await fetch('/api/users', {
       method: 'POST',
       credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(safeUser),
       signal
     });
+    if (res.ok) {
+      const data = await res.json().catch(() => null);
+      if (data && typeof data === 'object' && data.id) {
+        resolvedUser = data as User;
+      }
+    }
   } catch (err) {}
+
+  const firestoreId = resolvedUser?.id;
+  if (isFirebaseReady() && firestoreId) {
+    try {
+      const firestorePayload: Partial<User> = { ...safeUser, ...resolvedUser, id: firestoreId };
+      delete firestorePayload.password;
+      await setDoc(doc(db, 'users', firestoreId), firestorePayload, { merge: true });
+    } catch (err) {}
+  }
+
+  return resolvedUser;
 }
 
 export async function deleteRemoteUser(userId: string): Promise<void> {
@@ -1187,7 +1207,7 @@ export async function fetchRemoteCart(userId: string, signal?: AbortSignal): Pro
   }
 
   try {
-    const res = await fetch(`/api/cart?userId=${encodeURIComponent(userId)}`, { signal });
+    const res = await fetch(`/api/cart?userId=${encodeURIComponent(userId)}`, { signal, credentials: 'include' });
     if (res.ok) {
       const data = await res.json();
       if (Array.isArray(data)) {
@@ -1212,6 +1232,7 @@ export async function saveRemoteCart(userId: string, items: CartItem[], signal?:
   try {
     await fetch('/api/cart', {
       method: 'POST',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ userId, items }),
       signal

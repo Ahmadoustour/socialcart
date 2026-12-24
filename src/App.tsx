@@ -19,6 +19,8 @@ import { AccountMenuModal } from './components/AccountMenuModal';
 import { LogoutConfirmModal } from './components/LogoutConfirmModal';
 import { fetchWith502Retry } from './utils/authSecurity';
 import { isPostLikedByUser } from './utils/likeUtils';
+import { generateEntityId } from './utils/idUtils';
+import { getSafeHttpUrl } from './utils/urlUtils';
 
 import { auth } from './lib/firebase';
 import { onAuthStateChanged, signOut, updatePassword, updateProfile, updateEmail, deleteUser } from 'firebase/auth';
@@ -1061,7 +1063,7 @@ export default function App() {
         const resolvedDisplayName = fbUser.displayName || matchedReg?.displayName || serverUser.displayName || existingUser.displayName || (resolvedEmail ? resolvedEmail.split('@')[0] : 'مستخدم مسجل');
 
         const mergedUser: User = {
-          id: fbUser.uid,
+          id: serverUser.id || existingUser.id || matchedReg?.id || fbUser.uid,
           username: resolvedUsername,
           displayName: resolvedDisplayName,
           email: resolvedEmail,
@@ -1909,7 +1911,7 @@ export default function App() {
     if (!currentPost) return;
 
     const newComment = {
-      id: `c_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`,
+      id: generateEntityId('c'),
       userId: user.id,
       username: user.username,
       userAvatar: user.avatar,
@@ -1992,9 +1994,8 @@ export default function App() {
     const commentObj = postObj?.comments?.find(c => c.id === commentId);
     if (!commentObj) return;
 
-    const isCommentAuthor = user && user.id !== 'guest' && (
-      (commentObj.username && user.username && commentObj.username.toLowerCase() === user.username.toLowerCase()) ||
-      (commentObj.userId && user.id && commentObj.userId === user.id)
+    const isCommentAuthor = Boolean(
+      user && user.id && user.id !== 'guest' && commentObj.userId && commentObj.userId === user.id
     );
 
     if (!isCommentAuthor) {
@@ -2047,7 +2048,7 @@ export default function App() {
 
     const user = currentUserRef.current;
     const newPost: Post = {
-      id: `post_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`,
+      id: generateEntityId('post'),
       userId: user.id,
       author: {
         id: user.id,
@@ -2118,10 +2119,12 @@ export default function App() {
       return [...prev, { product, quantity: 1 }];
     });
 
-    // Add brief alert
+    // Add brief alert safely using textContent (no HTML injection)
     const toast = document.createElement('div');
     toast.className = 'fixed bottom-5 left-5 z-50 bg-emerald-600 text-white px-4 py-2.5 rounded-2xl shadow-xl text-xs font-bold flex items-center gap-2 animate-fadeIn';
-    toast.innerHTML = `<span>✓ تمت إضافة "${product.title.substring(0, 24)}..." إلى سلة المشتريات بنجاح!</span>`;
+    const toastSpan = document.createElement('span');
+    toastSpan.textContent = `✓ تمت إضافة "${product.title.substring(0, 24)}..." إلى سلة المشتريات بنجاح!`;
+    toast.appendChild(toastSpan);
     document.body.appendChild(toast);
     setTimeout(() => toast.remove(), 2500);
   };
@@ -2173,9 +2176,10 @@ export default function App() {
     const initialReviewsCount = hasExistingSellerReviews ? currentUser.sellerReviewsCount! : 0;
 
     const newProduct: Product = {
-      id: `prod_${Date.now()}`,
+      id: generateEntityId('prod'),
       sellerId: currentUser.id,
       seller: {
+        id: currentUser.id,
         username: currentUser.username,
         displayName: currentUser.displayName,
         avatar: currentUser.avatar,
@@ -2244,9 +2248,11 @@ export default function App() {
     items: CartItem[];
     totalPaid: number;
     paymentMethod: string;
+    transactionId?: string;
   }) => {
     const newOrders: Order[] = ordersData.items.map(item => ({
-      id: `ord_${Math.floor(1000 + Math.random() * 9000)}`,
+      ...(ordersData.transactionId ? { paymentTransactionId: ordersData.transactionId } : {}),
+      id: generateEntityId('ord'),
       productId: item.product.id,
       productTitle: item.product.title,
       productImage: item.product.media?.[0]?.url || 'https://images.unsplash.com/photo-1551288049-bebda4e38f71?w=800&auto=format&fit=crop&q=80',
@@ -2334,7 +2340,7 @@ export default function App() {
       });
 
       const sellerNotif: NotificationItem = {
-        id: `notif_sale_${Date.now()}`,
+        id: generateEntityId('notif_sale'),
         title: '💰 مبيعات جديدة أضيفت لمحفظتك!',
         message: `تم شراء (${userSalesAdded}) نسخة من منتجاتك (${soldTitles.join(', ')}). زاد إجمالي مبيعاتك وأرباحك بحماية الضمان Escrow.`,
         type: 'market',
@@ -2352,7 +2358,7 @@ export default function App() {
 
     // Add security notification for the buyer
     const newNotif: NotificationItem = {
-      id: `notif_${Date.now()}`,
+      id: generateEntityId('notif'),
       title: '🎉 اكتملت عملية الشراء بنجاح بحماية الضمان',
       message: `تم تأكيد دفع $${ordersData.totalPaid} عبر ${ordersData.paymentMethod}. ملفاتك متاحة الآن في صفحة مشترياتي.`,
       type: 'market',
@@ -2365,10 +2371,14 @@ export default function App() {
     setActiveTab('purchases');
   };
 
-  // 4. Download file handler
+  // 4. Download file handler (validate URL scheme strictly before opening)
   const handleDownloadFile = (order: Order) => {
-    // Open the download link safely
-    window.open(order.downloadUrl, '_blank', 'noopener,noreferrer');
+    const safeUrl = getSafeHttpUrl(order.downloadUrl);
+    if (!safeUrl) {
+      alert('⚠️ رابط التحميل غير صالح أو غير آمن.');
+      return;
+    }
+    window.open(safeUrl, '_blank', 'noopener,noreferrer');
     alert(`📥 بدأ تنزيل ملف "${order.productTitle}" بنجاح!\nالرابط مشفر ومحمي برقم الطلب #${order.id}`);
   };
 
@@ -2383,7 +2393,7 @@ export default function App() {
     await saveRemoteOrder(updatedOrder);
 
     const newReview: SellerReview = {
-      id: `rev_${Date.now()}`,
+      id: generateEntityId('rev'),
       buyerId: currentUser.id,
       buyerUsername: currentUser.username,
       buyerAvatar: currentUser.avatar,
@@ -2395,12 +2405,10 @@ export default function App() {
 
     bumpProductMutationEpoch();
 
-    // Update product reviews strictly by immutable sellerId (or exact productId for legacy orders)
+    // Attach review strictly to the purchased product so each rev_<uuid> is unique across all products
     const updatedProductsToSync: Product[] = [];
     const nextProducts = (productsRef.current.length > 0 ? productsRef.current : products).map(p => {
-      const isMatch = targetOrder.sellerId
-        ? p.sellerId === targetOrder.sellerId
-        : p.id === targetOrder.productId;
+      const isMatch = p.id === targetOrder.productId;
       if (isMatch) {
         const updatedReviews = [newReview, ...(p.reviews || [])];
         const avg = Number((updatedReviews.reduce((s, r) => s + Number(r.rating || 0), 0) / updatedReviews.length).toFixed(1));
@@ -2498,7 +2506,7 @@ export default function App() {
     }
 
     const notif: NotificationItem = {
-      id: `notif_${Date.now()}`,
+      id: generateEntityId('notif'),
       title: '🛡️ تم استلام بلاغك وطلب استرجاع الأموال',
       message: `تم فتح تذكرة نزاع أمنية بخصوص "${data.reason}". تم تجميد أموال البائع في محفظة الضمان لحمايتك.`,
       type: 'security',
@@ -2521,7 +2529,7 @@ export default function App() {
     const myU = normalizeUsername(currentUser.username);
     const myId = currentUser.id && currentUser.id !== 'guest' ? currentUser.id : '';
     const newMsg: Message = {
-      id: `msg_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+      id: generateEntityId('msg'),
       senderId: currentUser.id,
       senderUsername: currentUser.username,
       senderAvatar: currentUser.avatar,
@@ -2687,9 +2695,19 @@ export default function App() {
 
     const startWithResolvedId = async () => {
       let resolvedTargetId = (targetUserId || '').trim();
-      if (!resolvedTargetId || resolvedTargetId === `usr_${targetU}`) {
+      if (!resolvedTargetId) {
         const fetchedId = await resolveRemoteUserId(cleanUsername);
         if (fetchedId) resolvedTargetId = fetchedId;
+      }
+      if (!resolvedTargetId || resolvedTargetId === myId) {
+        const toast = document.createElement('div');
+        toast.className = 'fixed bottom-5 left-5 z-50 bg-rose-600 text-white px-4 py-2.5 rounded-2xl shadow-xl text-xs font-bold flex items-center gap-2 animate-fadeIn';
+        const span = document.createElement('span');
+        span.textContent = 'تعذر بدء المحادثة: المستخدم المستهدف غير متاح.';
+        toast.appendChild(span);
+        document.body.appendChild(toast);
+        setTimeout(() => toast.remove(), 3000);
+        return;
       }
 
       // Strict matching ONLY by active (non-deleted) immutable userId pair — NEVER reuse deleted conversations!
@@ -2726,7 +2744,7 @@ export default function App() {
       }
 
       const nowIso = new Date().toISOString();
-      const newConvId = `conv_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const newConvId = generateEntityId('conv');
       const trimmedMessage = initialMessage?.trim();
       const newConv: Conversation = {
         id: newConvId,
@@ -2764,7 +2782,7 @@ export default function App() {
         messages: trimmedMessage
           ? [
               {
-                id: `msg_init_${Date.now()}`,
+                id: generateEntityId('msg_init'),
                 senderId: myId,
                 senderUsername: currentUser.username,
                 senderAvatar: currentUser.avatar,

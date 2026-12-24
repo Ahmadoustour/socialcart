@@ -1,6 +1,7 @@
 import { chromium } from 'playwright';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
@@ -8,13 +9,15 @@ const PORT = Number(process.env.PORT) || 3000;
 const BASE_URL = process.env.BASE_URL || `http://localhost:${PORT}`;
 const START_SERVER = process.env.START_SERVER === '1';
 const TEST_SECRET = process.env.LIVE_TEST_BOT_SECRET || `e2e_social_${crypto.randomBytes(12).toString('hex')}`;
-const DATA_DIR = path.join(process.cwd(), 'data');
+const TEMP_DATA_DIR = START_SERVER ? fs.mkdtempSync(path.join(os.tmpdir(), 'socialcart-social-e2e-')) : null;
+const DATA_DIR = TEMP_DATA_DIR || path.join(process.cwd(), 'data');
 const POSTS_FILE = path.join(DATA_DIR, 'posts.json');
 const PRODUCTS_FILE = path.join(DATA_DIR, 'products.json');
 const ORDERS_FILE = path.join(DATA_DIR, 'orders.json');
 const CONVERSATIONS_FILE = path.join(DATA_DIR, 'conversations.json');
 const CARTS_FILE = path.join(DATA_DIR, 'carts.json');
 const USERS_FILE = path.join(DATA_DIR, 'users.json');
+const REVOKED_USERS_FILE = path.join(DATA_DIR, 'revoked_users.json');
 
 const FALLBACK_CHROMIUM_PATHS = [
   '/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell',
@@ -1564,7 +1567,24 @@ async function runGlobalInspectorSuite(browser, trackers, errors, runId) {
   }
 }
 
+const initialRevokedUserIds = new Set();
+
+function snapshotInitialRevokedUsers() {
+  try {
+    if (!fs.existsSync(REVOKED_USERS_FILE)) return;
+    const arr = JSON.parse(fs.readFileSync(REVOKED_USERS_FILE, 'utf8'));
+    if (Array.isArray(arr)) {
+      for (const id of arr) initialRevokedUserIds.add(String(id));
+    }
+  } catch {}
+}
+
 async function cleanupTestData(trackers) {
+  if (TEMP_DATA_DIR) {
+    try { fs.rmSync(TEMP_DATA_DIR, { recursive: true, force: true }); } catch {}
+    console.log('[Cleanup] Removed isolated temp E2E data directory.');
+    return;
+  }
   console.log(`[Cleanup] Removing ${trackers.createdPostIds.size} posts, ${trackers.createdProductIds.size} products, ${trackers.createdOrderIds.size} orders, ${trackers.createdConvIds.size} conversations, ${trackers.createdUserIds.size} accounts/carts...`);
 
   const isE2ETestUsername = (uname) => /^e2e_/.test(String(uname || '').toLowerCase().trim());
@@ -1766,6 +1786,20 @@ async function cleanupTestData(trackers) {
     } catch (err) {
       console.warn(`[Cleanup] ${secFile} cleanup warning:`, err.message);
     }
+  }
+
+  try {
+    if (fs.existsSync(REVOKED_USERS_FILE)) {
+      const revoked = JSON.parse(fs.readFileSync(REVOKED_USERS_FILE, 'utf8'));
+      if (Array.isArray(revoked)) {
+        const cleaned = revoked.filter(id => initialRevokedUserIds.has(String(id)));
+        if (cleaned.length !== revoked.length) {
+          fs.writeFileSync(REVOKED_USERS_FILE, JSON.stringify(cleaned, null, 2));
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[Cleanup] revoked_users.json cleanup warning:', err.message);
   }
 
   console.log('[Cleanup] Surgical test cleanup across all data/*.json files completed.');
@@ -2040,6 +2074,7 @@ async function main() {
     activeProducts: new Map()
   };
 
+  snapshotInitialRevokedUsers();
   let serverProc = null;
   if (START_SERVER) {
     const distServer = path.join(process.cwd(), 'dist', 'server.cjs');
@@ -2052,6 +2087,7 @@ async function main() {
         PORT: String(PORT),
         NODE_ENV: 'development',
         LIVE_TEST_BOT_SECRET: TEST_SECRET,
+        SOCIALCART_DATA_DIR: DATA_DIR,
         GLOBAL_RATE_LIMIT_MAX_REQUESTS: process.env.GLOBAL_RATE_LIMIT_MAX_REQUESTS || '5000'
       },
       stdio: 'ignore'
@@ -2081,8 +2117,11 @@ async function main() {
     console.log(ANSI.boldGreen('✅ ALL_E2E_SUITES_PASSED'));
   } finally {
     await browser.close();
+    if (serverProc && TEMP_DATA_DIR) {
+      serverProc.kill('SIGTERM');
+    }
     await cleanupTestData(trackers);
-    if (serverProc) {
+    if (serverProc && !TEMP_DATA_DIR) {
       serverProc.kill('SIGTERM');
     }
   }

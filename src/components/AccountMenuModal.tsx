@@ -1,4 +1,5 @@
 import React from 'react';
+import { getSafeMediaUrl } from '../utils/urlUtils';
 import { 
   X, 
   User as UserIcon, 
@@ -59,7 +60,7 @@ export const AccountMenuModal: React.FC<AccountMenuModalProps> = ({
         >
           <div className="relative shrink-0">
             <img
-              src={currentUser.avatar}
+              src={getSafeMediaUrl(currentUser.avatar)}
               alt={currentUser.displayName}
               className="w-14 h-14 rounded-2xl object-cover ring-2 ring-indigo-500/30 shadow-md shrink-0 group-hover:scale-105 transition"
             />

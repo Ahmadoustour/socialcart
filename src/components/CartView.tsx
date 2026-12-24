@@ -1,4 +1,5 @@
 import React from 'react';
+import { getSafeMediaUrl } from '../utils/urlUtils';
 import { 
   ShoppingCart, 
   Trash2, 
@@ -91,7 +92,7 @@ export const CartView: React.FC<CartViewProps> = ({
                       {isVideo ? (
                         <div className="w-20 h-20 rounded-xl overflow-hidden ring-1 ring-slate-200 dark:ring-slate-700 shrink-0 bg-slate-950 relative">
                           <video
-                            src={`${coverImg}#t=0.001`}
+                            src={`${getSafeMediaUrl(coverImg)}#t=0.001`}
                             preload="metadata"
                             muted
                             playsInline
@@ -103,7 +104,7 @@ export const CartView: React.FC<CartViewProps> = ({
                         </div>
                       ) : (
                         <img
-                          src={coverImg}
+                          src={getSafeMediaUrl(coverImg)}
                           alt={item.product.title}
                           className="w-20 h-20 rounded-xl object-cover ring-1 ring-slate-200 dark:ring-slate-700 shrink-0"
                         />

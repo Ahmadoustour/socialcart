@@ -33,27 +33,13 @@ export function isPostLikedByUser(
   const userIds = Array.isArray(entity.likedUserIds)
     ? entity.likedUserIds.filter(uid => uid && uid !== 'guest')
     : [];
-  const lowerUserId = rawUserId.toLowerCase();
-  const cleanUsername = normalizeLikeId(user?.username);
 
   // If likedUserIds array is present, it is the authoritative source of truth
   if (Array.isArray(entity.likedUserIds)) {
     if (userIds.length === 0) return false;
     return userIds.some(uid => {
       if (!uid || uid === 'guest') return false;
-      const rawUid = String(uid).trim();
-      const lowerUid = rawUid.toLowerCase();
-      const normUid = normalizeLikeId(rawUid);
-
-      // Match raw user ID (case-sensitive or case-insensitive)
-      if (rawUserId && (rawUid === rawUserId || lowerUid === lowerUserId)) {
-        return true;
-      }
-      // Match clean username
-      if (cleanUsername && (normUid === cleanUsername || lowerUid === cleanUsername)) {
-        return true;
-      }
-      return false;
+      return String(uid).trim() === rawUserId;
     });
   }
 

@@ -1153,7 +1153,7 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
   function issueSession(req: express.Request, res: express.Response, userId: string, users: any[]): { rawToken: string; tokenHash: string; sessionId: string } {
     const rawToken = crypto.randomBytes(32).toString("base64url");
     const tokenHash = hashTokenSha256(rawToken);
-    const sessionId = `sid_${crypto.randomBytes(12).toString("hex")}`;
+    const sessionId = `sid_${crypto.randomUUID()}`;
     const now = Date.now();
     const { deviceId, userAgent, ip } = getDeviceFingerprint(req);
 
@@ -1290,6 +1290,24 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       biometricsEnabled: Boolean(user.biometricsEnabled && user.webauthnCredentialId && webauthnPublicKey),
       isEmailVerified: Boolean(user.isEmailVerified)
     };
+  }
+
+  // Public profile view: never exposes email, savedCard, or any private account settings
+  function stripPublicUserFields(user: any) {
+    if (!user || typeof user !== "object") return user;
+    const base = stripSensitiveUserFields(user);
+    const {
+      email: _email,
+      savedCard: _savedCard,
+      retiredEmails: _retiredEmails,
+      pendingEmail: _pendingEmail,
+      phone: _phone,
+      lastLoginIp: _lastLoginIp,
+      lastLoginAt: _lastLoginAt,
+      trustedDevices: _trustedDevices,
+      ...publicFields
+    } = base;
+    return publicFields;
   }
 
   function isUserSecurityLocked(user: any): boolean {
@@ -1762,7 +1780,7 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       answer = a * b;
     }
 
-    const challengeId = `sc_ch_${crypto.randomBytes(16).toString("base64url")}`;
+    const challengeId = `sc_ch_${crypto.randomUUID()}`;
     const now = Date.now();
     botChallengeStore.set(challengeId, {
       id: challengeId,
@@ -2131,105 +2149,13 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     });
   });
 
-  // Direct register route: disabled by default in production (forces OTP-verified register-init/register-verify)
-  // and always requires honeypot + valid single-use server-issued botToken when enabled outside production.
-  app.post("/api/auth/register", (req, res) => {
-    const legacyExplicitlyEnabled = process.env.DISABLE_LEGACY_REGISTER === "false";
-    if (process.env.DISABLE_LEGACY_REGISTER === "true" || (process.env.NODE_ENV === "production" && !legacyExplicitlyEnabled)) {
-      return res.status(403).json({
-        success: false,
-        error: "LEGACY_REGISTER_DISABLED",
-        message: "تم إيقاف مسار التسجيل المباشر. يرجى استخدام مسار التسجيل الموثق برمز التحقق."
-      });
-    }
-    if (isHoneypotTriggered(req.body)) {
-      return res.status(403).json({ success: false, isBot: true, message: "تم حظر الطلب لاشتباه نشاط آلي." });
-    }
-    const botCheck = validateAndConsumeBotToken(req, true);
-    if (!botCheck.ok) return res.status(botCheck.status || 403).json(botCheck.body);
-
-    const displayName = String(req.body?.displayName || req.body?.name || "").trim();
-    const rawUsernameInput = String(req.body?.username || "").trim();
-    const rawEmailInput = String(req.body?.email || "").trim();
-    const password = typeof req.body?.password === "string" ? req.body.password : "";
-
-    if (displayName.length < 2 || displayName.length > 50) {
-      return res.status(400).json({ success: false, message: "الاسم الظاهر يجب أن يكون بين حرفين و50 حرفاً." });
-    }
-    const uCheck = validateUsernameFormat(rawUsernameInput);
-    if (!uCheck.valid) return res.status(400).json({ success: false, message: uCheck.reason });
-    const eCheck = validateEmailFormat(rawEmailInput);
-    if (!eCheck.valid) return res.status(400).json({ success: false, message: eCheck.reason });
-    const cleanUsername = rawUsernameInput.toLowerCase();
-    const cleanEmail = rawEmailInput.toLowerCase();
-    const pCheck = validatePasswordStrength(password, { username: cleanUsername, email: cleanEmail });
-    if (!pCheck.valid) return res.status(400).json({ success: false, message: pCheck.reason });
-
-    const canonEmail = canonicalizeEmail(cleanEmail);
-    const lockU = `user:${cleanUsername}`;
-    const lockE = `email:${cleanEmail}`;
-    const lockC = `email:${canonEmail}`;
-    if (activeRegisterLocks.has(lockU) || activeRegisterLocks.has(lockE) || activeRegisterLocks.has(lockC)) {
-      return res.status(409).json({ success: false, message: "عملية التسجيل لهذا الحساب قيد التنفيذ بالفعل." });
-    }
-    activeRegisterLocks.add(lockU);
-    activeRegisterLocks.add(lockE);
-    activeRegisterLocks.add(lockC);
-    try {
-      const users = readJsonFile<any[]>(USERS_FILE, []);
-      const taken = isUsernameOrEmailTaken(users, cleanUsername, cleanEmail);
-      if (taken.emailTaken) {
-        return res.status(409).json({
-          success: false,
-          error: "EMAIL_EXISTS",
-          message: "هذا البريد الإلكتروني مسجل مسبقاً بحساب آخر. يرجى تسجيل الدخول بدلاً من إنشاء حساب جديد."
-        });
-      }
-      if (taken.usernameTaken) {
-        return res.status(409).json({
-          success: false,
-          error: "USERNAME_EXISTS",
-          message: "اسم المستخدم هذا محجوز بالفعل لمستخدم آخر. يرجى اختيار اسم مستخدم متاح."
-        });
-      }
-
-      // Server always ignores client-supplied user IDs and generates CSPRNG UUIDv4
-      const newUserId = `usr_${crypto.randomUUID()}`;
-      retiredEmailsStore.delete(canonEmail);
-      const { fpKey } = getDeviceFingerprint(req);
-      const pwdHash = hashPasswordScrypt(password);
-      const newUser = {
-        id: newUserId,
-        username: cleanUsername,
-        displayName,
-        email: cleanEmail,
-        avatar: "https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80",
-        bio: "عضو جديد في منصة سوشيال كارت.",
-        joinedDate: "سبتمبر 2026",
-        isVerifiedSeller: false,
-        sellerRating: 0,
-        sellerReviewsCount: 0,
-        totalSales: 0,
-        trustScore: 100,
-        password: pwdHash,
-        passwordHistory: [],
-        passwordChangeEvents: [],
-        originDevice: fpKey,
-        knownDevices: { [fpKey]: Date.now() },
-        isEmailVerified: false,
-        twoFactorEnabled: false,
-        createdAt: new Date().toISOString()
-      };
-      users.push(newUser);
-      writeJsonFile(USERS_FILE, users);
-      persistSecurityState(true);
-      issueSession(req, res, newUser.id, users);
-      return res.status(201).json({ success: true, user: stripSensitiveUserFields(newUser) });
-    } finally {
-      activeRegisterLocks.delete(lockU);
-      activeRegisterLocks.delete(lockE);
-      activeRegisterLocks.delete(lockC);
-    }
+  // Direct legacy register route: unconditionally disabled to enforce OTP-verified register-init/register-verify in all environments.
+  app.post("/api/auth/register", (_req, res) => {
+    return res.status(403).json({
+      success: false,
+      error: "LEGACY_REGISTER_DISABLED",
+      message: "تم إيقاف مسار التسجيل المباشر. يرجى استخدام مسار التسجيل الموثق برمز التحقق."
+    });
   });
 
   // Strict OTP-Verified Registration Flow (register-init / register-verify / register-resend-otp)
@@ -2764,8 +2690,17 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     const isEmailQ = rawQ.includes("@");
     const canonEmailQ = isEmailQ ? canonicalizeEmail(rawQ) : "";
     const usernameQ = !isEmailQ && STRICT_ASCII_USERNAME_RX.test(rawQNoAt) ? rawQNoAt.toLowerCase() : "";
-    if (isEmailQ && retiredEmailsStore.has(canonEmailQ)) {
-      return res.status(404).json({ success: false, message: "لم يتم العثور على الحساب." });
+    // Block unauthenticated email enumeration completely
+    if (isEmailQ) {
+      if (!session.user) {
+        return res.status(404).json({ success: false, message: "لم يتم العثور على الحساب." });
+      }
+      if (retiredEmailsStore.has(canonEmailQ)) {
+        return res.status(404).json({ success: false, message: "لم يتم العثور على الحساب." });
+      }
+      if (!session.user.email || canonicalizeEmail(session.user.email) !== canonEmailQ) {
+        return res.status(404).json({ success: false, message: "لم يتم العثور على الحساب." });
+      }
     }
     const target = users.find(u =>
       u && !revokedDeletedUserIds.has(u.id) &&
@@ -4347,13 +4282,208 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
   });
 
   // =======================================================
-  // Users Persistence APIs (sanitized, strict validation, protected fields)
   // =======================================================
-  app.get("/api/users", (_req, res) => {
+  // Server-Side Card Verification OTP (CSPRNG, hashed, expiry, attempt limit)
+  // =======================================================
+  interface CardOtpEntry {
+    otpHash: string;
+    action: "save" | "remove";
+    pendingCard: any | null;
+    expiresAt: number;
+    attempts: number;
+    lastSentAt: number;
+  }
+  const cardOtpStore = new Map<string, CardOtpEntry>();
+  const CARD_OTP_TTL_MS = 10 * 60 * 1000;
+  const CARD_OTP_COOLDOWN_MS = 60 * 1000;
+  const CARD_OTP_MAX_ATTEMPTS = 5;
+
+  const escCardHtml = (raw: unknown): string =>
+    String(raw ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+
+  app.post("/api/auth/card-otp/request", async (req, res) => {
+    try {
+      const users = readJsonFile<any[]>(USERS_FILE, []);
+      const session = getAuthenticatedSession(req, users);
+      if (!session.user) {
+        return res.status(401).json({ success: false, error: "UNAUTHORIZED", message: "يرجى تسجيل الدخول لإتمام هذه العملية." });
+      }
+      const user = session.user;
+      const effectiveEmail = String(user.email || "").trim().toLowerCase();
+      if (!effectiveEmail) {
+        return res.status(400).json({ success: false, error: "EMAIL_MISSING", message: "يرجى تسجيل بريد إلكتروني في حسابك أولاً لاستلام رمز التحقق." });
+      }
+
+      const action: "save" | "remove" = req.body?.action === "remove" ? "remove" : "save";
+      let pendingCard: any | null = null;
+      if (action === "save") {
+        const rawCard = req.body?.card;
+        if (!rawCard || typeof rawCard !== "object") {
+          return res.status(400).json({ success: false, error: "INVALID_CARD", message: "بيانات البطاقة غير صالحة." });
+        }
+        const last4 = String(rawCard.last4 || "").replace(/\D/g, "").slice(-4);
+        const cardHolder = String(rawCard.cardHolder || "").trim().slice(0, 60).toUpperCase();
+        const expiry = String(rawCard.expiry || "").trim().slice(0, 7);
+        const cardType = rawCard.cardType === "mastercard" ? "mastercard" : "visa";
+        if (last4.length !== 4 || !cardHolder || !/^(0[1-9]|1[0-2])\/\d{2}$/.test(expiry)) {
+          return res.status(400).json({ success: false, error: "INVALID_CARD", message: "يرجى التأكد من صحة بيانات البطاقة المدخلة." });
+        }
+        pendingCard = {
+          cardNumber: `•••• •••• •••• ${last4}`,
+          cardHolder,
+          expiry,
+          cardType,
+          last4
+        };
+      } else if (!user.savedCard) {
+        return res.status(400).json({ success: false, error: "NO_SAVED_CARD", message: "لا توجد بطاقة محفوظة لحذفها." });
+      }
+
+      const now = Date.now();
+      const prev = cardOtpStore.get(user.id);
+      if (prev && now - prev.lastSentAt < CARD_OTP_COOLDOWN_MS) {
+        const remainingSeconds = Math.ceil((CARD_OTP_COOLDOWN_MS - (now - prev.lastSentAt)) / 1000);
+        return res.status(429).json({
+          success: false,
+          cooldown: true,
+          remainingSeconds,
+          message: `يرجى الانتظار ${remainingSeconds} ثانية قبل إعادة إرسال رمز تحقق جديد.`
+        });
+      }
+
+      const otpCode = String(crypto.randomInt(100000, 1000000));
+      const otpHash = crypto.createHash("sha256").update(`${user.id}:${action}:${otpCode}`).digest("hex");
+      cardOtpStore.set(user.id, {
+        otpHash,
+        action,
+        pendingCard,
+        expiresAt: now + CARD_OTP_TTL_MS,
+        attempts: 0,
+        lastSentAt: now
+      });
+
+      const last4 = action === "save" ? pendingCard.last4 : String(user.savedCard?.last4 || "****");
+      const cardType = action === "save" ? pendingCard.cardType : String(user.savedCard?.cardType || "بطاقة");
+      const safeUser = escCardHtml(user.displayName || user.username || "عزيزنا العضو");
+      const safeLast4 = escCardHtml(last4);
+      const safeType = escCardHtml(String(cardType).toUpperCase());
+      const subject = action === "save"
+        ? `🔐 رمز الموافقة على حفظ البطاقة البنكية: ${otpCode}`
+        : `⚠️ رمز الموافقة على حذف البطاقة البنكية: ${otpCode}`;
+      const desc = action === "save"
+        ? `تلقينا طلباً لإضافة أو تعديل بطاقة دفع (${safeType} تنتهي بـ ${safeLast4}). يرجى إدخال رمز الأمان التالي لإتمام العملية:`
+        : `تلقينا طلباً لإزالة البطاقة البنكية المنتهية بـ (${safeLast4}) من حسابك. لتأكيد الحذف، يرجى إدخال رمز الأمان التالي:`;
+
+      const mailRes = await sendSystemEmail({
+        to: effectiveEmail,
+        subject,
+        html: `
+          <div dir="rtl" style="font-family: Arial, Tahoma, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 16px; background: #fff; color: #1e293b;">
+            <h2 style="color: #4338ca; margin: 0 0 12px 0;">سوشيال كارت - رمز التحقق للبطاقة</h2>
+            <p style="font-size: 14px;">مرحباً <strong>${safeUser}</strong>،</p>
+            <p style="font-size: 14px; color: #475569;">${desc}</p>
+            <div style="background: #f8fafc; border: 2px dashed #6366f1; padding: 16px; text-align: center; border-radius: 12px; margin: 20px 0;">
+              <span style="font-size: 32px; font-weight: bold; letter-spacing: 6px; color: #4338ca; font-family: monospace;">${escCardHtml(otpCode)}</span>
+            </div>
+            <p style="font-size: 12px; color: #64748b;">صالح لمدة 10 دقائق. لا تشارك هذا الرمز مع أي شخص.</p>
+          </div>
+        `
+      });
+
+      if (!mailRes.success) {
+        return res.status(502).json({
+          success: false,
+          deliveryStatus: mailRes.deliveryStatus || "error",
+          message: mailRes.message || "تعذر إرسال رمز الأمان إلى بريدك الإلكتروني."
+        });
+      }
+
+      return res.json({
+        success: true,
+        deliveryStatus: mailRes.deliveryStatus,
+        message: "تم إرسال رمز التحقق الأمني إلى بريدك الإلكتروني بنجاح."
+      });
+    } catch {
+      return res.status(500).json({ success: false, message: "تعذر إرسال رمز التحقق حالياً." });
+    }
+  });
+
+  app.post("/api/auth/card-otp/verify", (req, res) => {
+    try {
+      const users = readJsonFile<any[]>(USERS_FILE, []);
+      const session = getAuthenticatedSession(req, users);
+      if (!session.user) {
+        return res.status(401).json({ success: false, error: "UNAUTHORIZED", message: "يرجى تسجيل الدخول أولاً." });
+      }
+      const userId = session.user.id;
+      const entry = cardOtpStore.get(userId);
+      const otpInput = String(req.body?.otpCode || "").trim();
+      if (!entry || Date.now() > entry.expiresAt) {
+        cardOtpStore.delete(userId);
+        return res.status(400).json({ success: false, error: "OTP_EXPIRED", message: "رمز التحقق منتهي الصلاحية أو غير موجود. يرجى طلب رمز جديد." });
+      }
+      if (entry.attempts >= CARD_OTP_MAX_ATTEMPTS) {
+        cardOtpStore.delete(userId);
+        return res.status(429).json({ success: false, error: "TOO_MANY_ATTEMPTS", message: "تم تجاوز الحد الأقصى للمحاولات. يرجى طلب رمز جديد." });
+      }
+      if (!/^\d{6}$/.test(otpInput)) {
+        entry.attempts += 1;
+        return res.status(400).json({ success: false, error: "INVALID_OTP", message: "رمز التحقق غير صحيح." });
+      }
+
+      const expectedBuf = Buffer.from(entry.otpHash, "hex");
+      const actualBuf = Buffer.from(
+        crypto.createHash("sha256").update(`${userId}:${entry.action}:${otpInput}`).digest("hex"),
+        "hex"
+      );
+      if (expectedBuf.length !== actualBuf.length || !crypto.timingSafeEqual(expectedBuf, actualBuf)) {
+        entry.attempts += 1;
+        return res.status(400).json({ success: false, error: "INVALID_OTP", message: "رمز التحقق غير صحيح." });
+      }
+
+      const idx = users.findIndex(u => u && u.id === userId);
+      if (idx < 0) {
+        cardOtpStore.delete(userId);
+        return res.status(404).json({ success: false, error: "USER_NOT_FOUND", message: "الحساب غير موجود." });
+      }
+
+      const nextCard = entry.action === "save" ? entry.pendingCard : null;
+      users[idx] = {
+        ...users[idx],
+        savedCard: nextCard,
+        updatedAt: new Date().toISOString()
+      };
+      writeJsonFile(USERS_FILE, users);
+      cardOtpStore.delete(userId);
+
+      return res.json({
+        success: true,
+        action: entry.action,
+        savedCard: nextCard,
+        user: stripSensitiveUserFields(users[idx])
+      });
+    } catch {
+      return res.status(500).json({ success: false, message: "تعذر التحقق من رمز البطاقة حالياً." });
+    }
+  });
+
+  // =======================================================
+  // Users Persistence APIs (sanitized, strict auth & ownership checks)
+  // =======================================================
+  app.get("/api/users", (req, res) => {
     const users = readJsonFile<any[]>(USERS_FILE, []);
+    const session = getAuthenticatedSession(req, users);
+    if (!session.user) {
+      return res.status(401).json({ error: "UNAUTHORIZED", message: "يرجى تسجيل الدخول لعرض المستخدمين." });
+    }
     const cleanUsers = users
       .filter(u => u && !SERVER_FAKE_USERNAMES.has(u.username?.toLowerCase()) && !u.id?.startsWith("demo_") && !revokedDeletedUserIds.has(u.id))
-      .map(stripSensitiveUserFields);
+      .map(stripPublicUserFields);
     res.json(cleanUsers);
   });
 
@@ -4375,8 +4505,17 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       });
     }
     const users = readJsonFile<any[]>(USERS_FILE, []);
+    const session = getAuthenticatedSession(req, users);
     const cleanUsernameId = !decoded.includes("@") && STRICT_ASCII_USERNAME_RX.test(decoded) ? decoded.toLowerCase() : "";
     const canonEmailId = decoded.includes("@") ? canonicalizeEmail(decoded) : "";
+
+    // Never allow unauthenticated or cross-user lookup by email address
+    if (canonEmailId) {
+      if (!session.user || !session.user.email || canonicalizeEmail(session.user.email) !== canonEmailId) {
+        return res.status(404).json({ error: "User not found" });
+      }
+    }
+
     const user = users.find(u =>
       u && !revokedDeletedUserIds.has(u.id) && (
         u.id === identifier ||
@@ -4386,7 +4525,8 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       )
     );
     if (!user) return res.status(404).json({ error: "User not found" });
-    res.json(stripSensitiveUserFields(user));
+    const isSelf = Boolean(session.user && session.user.id === user.id);
+    return res.json(isSelf ? stripSensitiveUserFields(user) : stripPublicUserFields(user));
   });
 
   app.post("/api/users", (req, res) => {
@@ -4411,7 +4551,11 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       if (existingIndex >= 0) {
         const existing = users[existingIndex];
         const session = getAuthenticatedSession(req, users);
-        if (session.user && session.user.id !== existing.id) {
+        // Always require an authenticated session matching the target account (even for passwordless users)
+        if (!session.user) {
+          return res.status(401).json({ error: "UNAUTHORIZED", message: "يرجى تسجيل الدخول لتحديث بيانات هذا الحساب." });
+        }
+        if (session.user.id !== existing.id) {
           return res.status(403).json({ error: "FORBIDDEN", message: "غير مصرح بتعديل بيانات حساب آخر." });
         }
         const incomingEmail = user.email ? String(user.email).trim() : "";
@@ -4428,8 +4572,8 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
         if (user.pinCode !== undefined || user.patternPath !== undefined || user.twoFactorEnabled !== undefined || user.biometricsEnabled !== undefined) {
           return res.status(403).json({ error: "USE_DEDICATED_AUTH_ROUTE", message: "يرجى تعديل إعدادات الأمان عبر المسار المخصص." });
         }
-        if (existing.password && !session.user) {
-          return res.status(401).json({ error: "UNAUTHORIZED", message: "يرجى تسجيل الدخول لتحديث بيانات هذا الحساب." });
+        if ("savedCard" in user) {
+          return res.status(403).json({ error: "USE_DEDICATED_CARD_OTP_ROUTE", message: "يرجى تعديل أو حذف البطاقة البنكية عبر التحقق برمز الأمان (OTP)." });
         }
         if (user.avatar !== undefined) {
           const avCheck = isSafeAvatarUrl(user.avatar);
@@ -4453,7 +4597,6 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
           displayName: user.displayName !== undefined ? user.displayName : existing.displayName,
           username: user.username ? String(user.username).trim().toLowerCase() : existing.username,
           avatar: user.avatar !== undefined ? String(user.avatar).trim() : existing.avatar,
-          savedCard: "savedCard" in user ? user.savedCard : existing.savedCard,
           bio: user.bio !== undefined ? String(user.bio).slice(0, 400) : existing.bio,
           updatedAt: new Date().toISOString()
         };
@@ -4461,7 +4604,7 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
         return res.json(stripSensitiveUserFields(users[existingIndex]));
       }
 
-      // New user creation with strict validation (compatible with Firebase Google login & Suite G)
+      // New user creation with strict validation (never accepts pre-hashed scrypt$ passwords)
       const rawU = String(user.username || "").trim();
       const rawE = String(user.email || "").trim();
       if (user.displayName !== undefined) {
@@ -4480,7 +4623,10 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       }
       const cleanU = rawU.toLowerCase();
       const cleanE = rawE.toLowerCase();
-      if (typeof user.password === "string" && user.password.length > 0 && !user.password.startsWith("scrypt$")) {
+      if (typeof user.password === "string" && user.password.startsWith("scrypt$")) {
+        return res.status(400).json({ error: "INVALID_PASSWORD_FORMAT", message: "يجب إرسال كلمة المرور بصيغة نصية خام فقط ليتم تشفيرها على الخادم." });
+      }
+      if (typeof user.password === "string" && user.password.length > 0) {
         const pCheck = validatePasswordStrength(user.password, { username: cleanU, email: cleanE });
         if (!pCheck.valid) return res.status(400).json({ error: "WEAK_PASSWORD", message: pCheck.reason });
       }
@@ -4512,10 +4658,10 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
         sellerReviewsCount: 0,
         totalSales: 0,
         trustScore: 100,
-        password: rawPassword ? (rawPassword.startsWith("scrypt$") ? rawPassword : hashPasswordScrypt(rawPassword)) : undefined,
+        password: rawPassword ? hashPasswordScrypt(rawPassword) : undefined,
         passwordHistory: [],
         passwordChangeEvents: [],
-        isEmailVerified: rawPassword ? false : Boolean(user.isEmailVerified),
+        isEmailVerified: false,
         twoFactorEnabled: false,
         createdAt: new Date().toISOString()
       };
@@ -4526,4 +4672,10 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       return res.status(500).json({ error: "INTERNAL_SERVER_ERROR", message: "تعذر حفظ بيانات المستخدم." });
     }
   });
+
+  return {
+    getAuthenticatedSession,
+    stripSensitiveUserFields,
+    stripPublicUserFields
+  };
 }

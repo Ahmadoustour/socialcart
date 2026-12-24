@@ -29,9 +29,10 @@ function parseDateInput(dateInput?: string | number | Date | null, fallbackId?: 
     }
   }
 
-  // Fallback: extract timestamp from ID like "post_1712345678901", "c_1712345678901", "notif_1712345678901"
+  // Fallback: extract timestamp from legacy ID like "post_1712345678901" (skip UUIDs)
   const candidateId = fallbackId || (typeof dateInput === 'string' ? dateInput : '');
-  if (candidateId) {
+  const isUuidId = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(candidateId);
+  if (candidateId && !isUuidId) {
     const match = candidateId.match(/(\d{10,13})/);
     if (match) {
       const ts = parseInt(match[1], 10);

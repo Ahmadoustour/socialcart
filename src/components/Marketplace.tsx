@@ -1,4 +1,6 @@
 import React, { useState, useMemo, useEffect } from 'react';
+import { getSafeMediaUrl } from '../utils/urlUtils';
+import { generateEntityId } from '../utils/idUtils';
 import { 
   Search, 
   Filter, 
@@ -237,7 +239,7 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
                   onClick={() => {
                     const mediaItems: MediaItem[] = product.media && product.media.length > 0 
                       ? product.media 
-                      : [{ id: `prod_med_${product.id}`, type: 'image', url: mainMedia?.url || 'https://images.unsplash.com/photo-1551288049-bebda4e38f71?w=800&auto=format&fit=crop&q=80', caption: product.title }];
+                      : [{ id: generateEntityId('prod_med'), type: 'image', url: mainMedia?.url || 'https://images.unsplash.com/photo-1551288049-bebda4e38f71?w=800&auto=format&fit=crop&q=80', caption: product.title }];
                     setLightboxState({
                       isOpen: true,
                       mediaList: mediaItems,
@@ -256,7 +258,7 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
                   {mainMedia?.type === 'video' || isVideoUrl(mainMedia?.url || '') ? (
                     <div className="w-full h-full relative bg-slate-950">
                       <video
-                        src={`${mainMedia?.url}#t=0.001`}
+                        src={`${getSafeMediaUrl(mainMedia?.url)}#t=0.001`}
                         preload="metadata"
                         muted
                         playsInline
@@ -270,7 +272,7 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
                     </div>
                   ) : (
                     <img
-                      src={mainMedia?.url || 'https://images.unsplash.com/photo-1551288049-bebda4e38f71?w=800&auto=format&fit=crop&q=80'}
+                      src={getSafeMediaUrl(mainMedia?.url, 'https://images.unsplash.com/photo-1551288049-bebda4e38f71?w=800&auto=format&fit=crop&q=80')}
                       alt={product.title}
                       className="w-full h-full object-cover group-hover/cover:scale-105 transition duration-300"
                     />
@@ -328,7 +330,7 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
                       title="مراسلة البائع والاستفسار"
                     >
                       <img
-                        src={product.seller?.avatar || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80'}
+                        src={getSafeMediaUrl(product.seller?.avatar, 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80')}
                         alt={product.seller?.displayName || 'بائع'}
                         className="w-7 h-7 rounded-lg object-cover ring-1 ring-slate-200 dark:ring-slate-700"
                       />

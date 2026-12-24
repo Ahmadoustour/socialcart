@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { getSafeMediaUrl } from '../utils/urlUtils';
 import { 
   Search, 
   Send, 
@@ -23,6 +24,7 @@ import { scanUrlOrFile } from '../utils/security';
 import { formatMessageTime, formatConversationTime } from '../utils/dateUtils';
 import { MediaLightboxModal } from './MediaLightboxModal';
 import { getConversationPartner, getConversationUnreadCount, isConversationDeleted, normalizeUsername } from '../utils/conversationUtils';
+import { generateEntityId } from '../utils/idUtils';
 
 export { getConversationPartner };
 
@@ -302,7 +304,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
       const result = event.target?.result as string;
       if (result) {
         const item: MediaItem = {
-          id: `chat_med_${Date.now()}`,
+          id: generateEntityId('chat_med'),
           type: isVid ? 'video' : 'image',
           url: result,
           caption: ''
@@ -560,7 +562,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                     {/* Avatar */}
                     <div className="relative shrink-0">
                       <img
-                        src={partner.avatar}
+                        src={getSafeMediaUrl(partner.avatar)}
                         alt={partner.displayName}
                         className="w-11 h-11 rounded-xl object-cover ring-1 ring-slate-200 dark:ring-slate-700"
                       />
@@ -716,7 +718,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                   </button>
 
                   <img
-                    src={activePartner.avatar}
+                    src={getSafeMediaUrl(activePartner.avatar)}
                     alt={activePartner.displayName}
                     className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl object-cover ring-1 ring-slate-200 dark:ring-slate-700 shrink-0"
                   />
@@ -880,7 +882,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                         }`}
                       >
                         <img
-                          src={bubbleAvatar}
+                          src={getSafeMediaUrl(bubbleAvatar)}
                           alt={bubbleUsername}
                           className="w-7 h-7 rounded-lg object-cover ring-1 ring-slate-200 dark:ring-slate-700 mt-0.5 shrink-0"
                         />
@@ -921,7 +923,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                                     {m.type === 'video' ? (
                                       <div className="relative bg-black group/vid">
                                         <video 
-                                          src={m.url} 
+                                          src={getSafeMediaUrl(m.url)} 
                                           className="w-full max-h-56 rounded-lg bg-black object-contain pointer-events-none" 
                                           preload="metadata"
                                         />
@@ -938,7 +940,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                                     ) : (
                                       <div className="relative group/img overflow-hidden">
                                         <img 
-                                          src={m.url} 
+                                          src={getSafeMediaUrl(m.url)} 
                                           alt="" 
                                           className="w-full max-h-56 object-cover rounded-lg transition-transform duration-200 group-hover:scale-105" 
                                           loading="lazy"
@@ -987,9 +989,9 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                   {attachedMedia.map((m) => (
                     <div key={m.id} className="relative w-12 h-12 rounded-lg overflow-hidden border border-slate-300 dark:border-slate-600 bg-black">
                       {m.type === 'video' ? (
-                        <video src={m.url} className="w-full h-full object-cover" />
+                        <video src={getSafeMediaUrl(m.url)} className="w-full h-full object-cover" />
                       ) : (
-                        <img src={m.url} alt="" className="w-full h-full object-cover" />
+                        <img src={getSafeMediaUrl(m.url)} alt="" className="w-full h-full object-cover" />
                       )}
                       <button
                         onClick={() => setAttachedMedia(prev => prev.filter(i => i.id !== m.id))}

@@ -23,6 +23,7 @@ interface CheckoutModalProps {
     items: CartItem[];
     totalPaid: number;
     paymentMethod: string;
+    transactionId?: string;
   }) => void;
   onUpdateProfile?: (updated: Partial<User>) => void;
 }
@@ -43,7 +44,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const [newCardHolder, setNewCardHolder] = useState(currentUser.displayName.toUpperCase());
   const [newExpiry, setNewExpiry] = useState('');
   const [newCvv, setNewCvv] = useState('');
-  const [saveCardToProfile, setSaveCardToProfile] = useState(true);
+
   const [cardError, setCardError] = useState<string | null>(null);
 
   // 3D-Secure SMS/OTP confirmation code
@@ -95,9 +96,11 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     try {
       const response = await fetch('/api/payment/verify-and-charge', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           amount: totalAmount,
+          items: items.map(it => ({ productId: it.product.id, quantity: it.quantity })),
           cardNumber: paymentChoice === 'saved' ? '4242424242424242' : newCardNumber,
           expiry: paymentChoice === 'saved' ? '12/28' : newExpiry,
           cvv: paymentChoice === 'saved' ? '123' : newCvv,
@@ -117,24 +120,11 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       setIsProcessing(false);
       setStep(4);
 
-      if (paymentChoice === 'new' && saveCardToProfile && onUpdateProfile) {
-        const sanitized = newCardNumber.replace(/\D/g, '');
-        const last4 = sanitized.slice(-4) || '4242';
-        onUpdateProfile({
-          savedCard: {
-            cardNumber: `•••• •••• •••• ${last4}`,
-            cardHolder: (newCardHolder || currentUser.displayName).trim().toUpperCase(),
-            expiry: newExpiry.trim(),
-            cardType: sanitized.startsWith('5') ? 'mastercard' : 'visa',
-            last4
-          }
-        });
-      }
-
       onCheckoutComplete({
         items,
-        totalPaid: totalAmount,
-        paymentMethod: paymentChoice === 'saved' ? `Visa (${currentUser.savedCard?.last4 || '4242'}) - Stripe` : 'Stripe Card Gateway'
+        totalPaid: Number(data.amount ?? totalAmount),
+        paymentMethod: paymentChoice === 'saved' ? `Visa (${currentUser.savedCard?.last4 || '4242'}) - Stripe` : 'Stripe Card Gateway',
+        transactionId: data.transactionId
       });
     } catch (err: any) {
       setIsProcessing(false);
@@ -328,15 +318,9 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                     </div>
                   </div>
 
-                  <label className="flex items-center gap-2 cursor-pointer select-none text-[11px] text-slate-600 dark:text-slate-300 font-bold pt-1">
-                    <input
-                      type="checkbox"
-                      checked={saveCardToProfile}
-                      onChange={(e) => setSaveCardToProfile(e.target.checked)}
-                      className="rounded text-indigo-600 focus:ring-indigo-500 w-4 h-4"
-                    />
-                    <span>حفظ بيانات هذه البطاقة في ملفي الشخصي للاستخدام السريع مستقبلاً 💳</span>
-                  </label>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 pt-1">
+                    لحفظ بطاقة جديدة في حسابك، يمكنك إضافتها من صفحة الملف الشخصي بعد التحقق عبر البريد الإلكتروني.
+                  </p>
                 </div>
               )}
             </div>

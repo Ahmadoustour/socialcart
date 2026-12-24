@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { getSafeMediaUrl } from '../utils/urlUtils';
 import { 
   PackageCheck, 
   Download, 
@@ -98,7 +99,7 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
                   {/\.(mp4|webm|ogg|mov)(\?.*)?$/i.test(order.productImage) || order.productImage.includes('assets.mixkit.co') ? (
                     <div className="w-14 h-14 rounded-xl overflow-hidden ring-1 ring-slate-200 dark:ring-slate-700 shrink-0 bg-slate-950 relative">
                       <video
-                        src={`${order.productImage}#t=0.001`}
+                        src={`${getSafeMediaUrl(order.productImage)}#t=0.001`}
                         preload="metadata"
                         muted
                         playsInline
@@ -110,7 +111,7 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
                     </div>
                   ) : (
                     <img
-                      src={order.productImage}
+                      src={getSafeMediaUrl(order.productImage)}
                       alt={order.productTitle}
                       className="w-14 h-14 rounded-xl object-cover ring-1 ring-slate-200 dark:ring-slate-700 shrink-0"
                     />

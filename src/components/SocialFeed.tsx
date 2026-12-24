@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { getSafeMediaUrl } from '../utils/urlUtils';
 import { 
   Heart, 
   MessageCircle, 
@@ -100,7 +101,7 @@ const PostCard: React.FC<PostCardProps> = React.memo(({
       <div className="p-3 sm:p-4 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
           <img
-            src={post.author?.avatar || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80'}
+            src={getSafeMediaUrl(post.author?.avatar, 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80')}
             alt={post.author?.displayName || 'مستخدم'}
             className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl object-cover ring-1 ring-slate-200 dark:ring-slate-700 shrink-0"
           />
@@ -206,7 +207,7 @@ const PostCard: React.FC<PostCardProps> = React.memo(({
           {currentMedia?.type === 'video' ? (
             <div className="relative w-full flex items-center justify-center min-h-[260px] max-h-[520px] bg-black/90">
               <video
-                src={currentMedia.url}
+                src={getSafeMediaUrl(currentMedia.url)}
                 controls
                 playsInline
                 className="w-full max-h-[520px] object-contain mx-auto"
@@ -227,7 +228,7 @@ const PostCard: React.FC<PostCardProps> = React.memo(({
               title="انقر لرؤية الصورة لوحدها بالحجم الكامل"
             >
               <img
-                src={currentMedia?.url}
+                src={getSafeMediaUrl(currentMedia?.url)}
                 alt={post.title || 'صورة المنشور'}
                 className="relative z-10 w-auto h-auto max-w-full max-h-[520px] object-contain mx-auto transition-transform duration-300 group-hover/media:scale-[1.015]"
               />
@@ -273,7 +274,7 @@ const PostCard: React.FC<PostCardProps> = React.memo(({
                       <Play className="w-4 h-4 fill-white" />
                     </div>
                   ) : (
-                    <img src={med.url} alt="" className="w-full h-full object-cover" />
+                    <img src={getSafeMediaUrl(med.url)} alt="" className="w-full h-full object-cover" />
                   )}
                 </button>
               ))}
@@ -343,7 +344,7 @@ const PostCard: React.FC<PostCardProps> = React.memo(({
       <div className="bg-slate-50 dark:bg-slate-800/40 p-4 border-t border-slate-100 dark:border-slate-800 space-y-3">
         <div className="flex items-center gap-2">
           <img
-            src={currentUser.avatar}
+            src={getSafeMediaUrl(currentUser.avatar)}
             alt={currentUser.displayName}
             className="w-8 h-8 rounded-lg object-cover ring-1 ring-slate-200 dark:ring-slate-700"
           />
@@ -384,7 +385,7 @@ const PostCard: React.FC<PostCardProps> = React.memo(({
                   className="bg-white dark:bg-slate-900 p-2.5 rounded-xl border border-slate-200/80 dark:border-slate-800 flex items-start gap-2.5 group"
                 >
                   <img
-                    src={comment.userAvatar}
+                    src={getSafeMediaUrl(comment.userAvatar)}
                     alt={comment.username}
                     onClick={() => onOpenDirectChat(comment.username, comment.username, comment.userAvatar, undefined, comment.userId)}
                     className="w-7 h-7 rounded-lg object-cover ring-1 ring-slate-200 dark:ring-slate-700 mt-0.5 cursor-pointer hover:opacity-80 transition shrink-0"
@@ -575,7 +576,7 @@ export const SocialFeed: React.FC<SocialFeedProps> = ({
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-3 sm:p-4 shadow-sm">
         <div className="flex items-center gap-2.5 sm:gap-3">
           <img
-            src={currentUser.avatar}
+            src={getSafeMediaUrl(currentUser.avatar)}
             alt={currentUser.displayName}
             className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl object-cover ring-1 ring-slate-200 dark:ring-slate-700 shrink-0"
           />
@@ -753,7 +754,7 @@ export const SocialFeed: React.FC<SocialFeedProps> = ({
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs">
             <div className="flex items-center gap-3.5 mb-4">
               <img
-                src={currentUser.avatar}
+                src={getSafeMediaUrl(currentUser.avatar)}
                 alt={currentUser.displayName}
                 className="w-14 h-14 rounded-2xl object-cover ring-2 ring-indigo-500/20 shadow-xs shrink-0"
               />

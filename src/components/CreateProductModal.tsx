@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { getSafeMediaUrl } from '../utils/urlUtils';
 import { 
   X, 
   Tag, 
@@ -14,6 +15,7 @@ import {
 } from 'lucide-react';
 import { MediaItem } from '../types';
 import { scanUrlOrFile, scanUrlLive, scanContentLive } from '../utils/security';
+import { generateEntityId } from '../utils/idUtils';
 
 interface CreateProductModalProps {
   isOpen: boolean;
@@ -67,7 +69,7 @@ export const CreateProductModal: React.FC<CreateProductModalProps> = ({ isOpen, 
 
     setSecurityError(null);
     const newItem: MediaItem = {
-      id: `prod_med_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      id: generateEntityId('prod_med'),
       type,
       url,
       caption: ''
@@ -134,7 +136,7 @@ export const CreateProductModal: React.FC<CreateProductModalProps> = ({ isOpen, 
 
       const defaultMedia: MediaItem[] = mediaList.length > 0 ? mediaList : [
         {
-          id: 'default_img',
+          id: generateEntityId('prod_med'),
           type: 'image',
           url: 'https://images.unsplash.com/photo-1551288049-bebda4e38f71?w=800&auto=format&fit=crop&q=80',
           caption: 'غلاف المنتج الافتراضي'
@@ -310,9 +312,9 @@ export const CreateProductModal: React.FC<CreateProductModalProps> = ({ isOpen, 
                 {mediaList.map((item) => (
                   <div key={item.id} className="relative group rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 aspect-video bg-black">
                     {item.type === 'video' ? (
-                      <video src={item.url} className="w-full h-full object-cover" />
+                      <video src={getSafeMediaUrl(item.url)} className="w-full h-full object-cover" />
                     ) : (
-                      <img src={item.url} alt="" className="w-full h-full object-cover" />
+                      <img src={getSafeMediaUrl(item.url)} alt="" className="w-full h-full object-cover" />
                     )}
                     <span className="absolute bottom-1 right-1 text-[9px] bg-slate-900/80 text-white px-1.5 py-0.5 rounded font-bold">
                       {item.type === 'video' ? 'فيديو' : 'صورة'}

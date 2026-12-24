@@ -1,6 +1,7 @@
 import { chromium } from 'playwright';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
@@ -9,7 +10,8 @@ const BASE = process.env.BASE_URL || `http://127.0.0.1:${PORT}`;
 const START_SERVER = process.env.START_SERVER === '1';
 const TEST_SECRET = process.env.LIVE_TEST_BOT_SECRET || `e2e_secret_${crypto.randomBytes(12).toString('hex')}`;
 const runId = Date.now().toString().slice(-6);
-const DATA_DIR = path.join(process.cwd(), 'data');
+const TEMP_DATA_DIR = START_SERVER ? fs.mkdtempSync(path.join(os.tmpdir(), 'socialcart-audit-e2e-')) : null;
+const DATA_DIR = TEMP_DATA_DIR || path.join(process.cwd(), 'data');
 const USERS_FILE = path.join(DATA_DIR, 'users.json');
 const POSTS_FILE = path.join(DATA_DIR, 'posts.json');
 const PRODUCTS_FILE = path.join(DATA_DIR, 'products.json');
@@ -194,15 +196,48 @@ async function passRobotWidget(page) {
   await page.getByText('تم التحقق البشري من الخادم').waitFor({ timeout: 5000 });
 }
 
+const initialRevokedUserIds = new Set();
+
+function snapshotInitialRevokedUsers() {
+  try {
+    if (!fs.existsSync(REVOKED_USERS_FILE)) return;
+    const arr = JSON.parse(fs.readFileSync(REVOKED_USERS_FILE, 'utf8'));
+    if (Array.isArray(arr)) {
+      for (const id of arr) initialRevokedUserIds.add(String(id));
+    }
+  } catch {}
+}
+
 async function cleanupTestData() {
+  if (TEMP_DATA_DIR) {
+    try { fs.rmSync(TEMP_DATA_DIR, { recursive: true, force: true }); } catch {}
+    return;
+  }
   const tag = `audit_${runId}`;
+  const removedUserIds = new Set();
+  try {
+    if (fs.existsSync(USERS_FILE)) {
+      const arr = JSON.parse(fs.readFileSync(USERS_FILE, 'utf8'));
+      if (Array.isArray(arr)) {
+        for (const item of arr) {
+          const s = JSON.stringify(item);
+          if (item?.id && (s.includes(runId) || s.includes(tag))) {
+            removedUserIds.add(String(item.id));
+          }
+        }
+      }
+    }
+  } catch {}
   const files = [USERS_FILE, POSTS_FILE, PRODUCTS_FILE, ORDERS_FILE, CONVERSATIONS_FILE];
   for (const file of files) {
     try {
       if (!fs.existsSync(file)) continue;
       const arr = JSON.parse(fs.readFileSync(file, 'utf8'));
       if (Array.isArray(arr)) {
-        const cleaned = arr.filter(item => !JSON.stringify(item).includes(runId) && !JSON.stringify(item).includes(tag));
+        const cleaned = arr.filter(item => {
+          const s = JSON.stringify(item);
+          return !s.includes(runId) && !s.includes(tag) && !removedUserIds.has(String(item?.userId || '')) && !removedUserIds.has(String(item?.sellerId || '')) && !removedUserIds.has(String(item?.buyerId || '')) && !removedUserIds.has(String(item?.creatorId || '')) && !removedUserIds.has(String(item?.participantId || ''));
+        });
         fs.writeFileSync(file, JSON.stringify(cleaned, null, 2));
       }
     } catch {}
@@ -212,7 +247,7 @@ async function cleanupTestData() {
       const obj = JSON.parse(fs.readFileSync(CARTS_FILE, 'utf8'));
       if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
         for (const k of Object.keys(obj)) {
-          if (k.includes(runId) || k.includes('audit_')) delete obj[k];
+          if (k.includes(runId) || k.includes('audit_') || removedUserIds.has(k)) delete obj[k];
         }
         fs.writeFileSync(CARTS_FILE, JSON.stringify(obj, null, 2));
       }
@@ -222,7 +257,7 @@ async function cleanupTestData() {
     if (fs.existsSync(REVOKED_USERS_FILE)) {
       const arr = JSON.parse(fs.readFileSync(REVOKED_USERS_FILE, 'utf8'));
       if (Array.isArray(arr)) {
-        const cleaned = arr.filter(id => !String(id).includes(runId) && !String(id).includes(tag));
+        const cleaned = arr.filter(id => initialRevokedUserIds.has(String(id)) && !String(id).includes(runId) && !String(id).includes(tag));
         fs.writeFileSync(REVOKED_USERS_FILE, JSON.stringify(cleaned, null, 2));
       }
     }
@@ -232,7 +267,8 @@ async function cleanupTestData() {
       const obj = JSON.parse(fs.readFileSync(SESSIONS_FILE, 'utf8'));
       if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
         for (const [k, v] of Object.entries(obj)) {
-          if (JSON.stringify(v).includes(runId) || JSON.stringify(v).includes(tag)) delete obj[k];
+          const s = JSON.stringify(v);
+          if (s.includes(runId) || s.includes(tag) || removedUserIds.has(String(v?.userId || ''))) delete obj[k];
         }
         fs.writeFileSync(SESSIONS_FILE, JSON.stringify(obj, null, 2));
       }
@@ -244,6 +280,7 @@ async function cleanupTestData() {
 }
 
 async function main() {
+  snapshotInitialRevokedUsers();
   let serverProc = null;
   if (START_SERVER) {
     const distServer = path.join(process.cwd(), 'dist', 'server.cjs');
@@ -251,7 +288,7 @@ async function main() {
     const args = fs.existsSync(distServer) ? [distServer] : ['tsx', 'server.ts'];
     console.log(`[Server] Starting isolated server via ${cmd} ${args.join(' ')} on port ${PORT}...`);
     serverProc = spawn(cmd, args, {
-      env: { ...process.env, PORT: String(PORT), NODE_ENV: 'development', LIVE_TEST_BOT_SECRET: TEST_SECRET },
+      env: { ...process.env, PORT: String(PORT), NODE_ENV: 'development', LIVE_TEST_BOT_SECRET: TEST_SECRET, SOCIALCART_DATA_DIR: DATA_DIR },
       stdio: 'ignore'
     });
     await waitForServer(BASE, 30000);
@@ -1829,10 +1866,10 @@ async function main() {
     await ctx.close();
   } finally {
     await browser.close();
-    await cleanupTestData();
     if (serverProc) {
       serverProc.kill('SIGTERM');
     }
+    await cleanupTestData();
   }
 
   const summary = {
