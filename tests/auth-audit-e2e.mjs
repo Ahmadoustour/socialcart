@@ -1035,7 +1035,8 @@ async function main() {
       await cancelBtn.click();
       otpModalClosed = await otpHeading.waitFor({ state: 'hidden', timeout: 4000 }).then(() => true).catch(() => false);
     }
-    const serverEmailAfterCancel = await probeEndpoint('GET', `/api/users/${encodeURIComponent(u1.username)}`);
+    const serverEmailAfterCancelRes = await page.request.get(`${BASE}/api/users/${encodeURIComponent(u1.username)}`);
+    const serverEmailAfterCancel = { status: serverEmailAfterCancelRes.status(), json: await serverEmailAfterCancelRes.json().catch(() => null) };
     record('4.11-ui', 4, (otpModalVisible && otpModalClosed && serverEmailAfterCancel.json?.email === u1.email) ? 'PASS' : 'FAIL',
       'فتح نافذة OTP وإغلاقها بزر الإلغاء مع إبقاء البريد الأصلي على الخادم',
       `otpModal=${otpModalVisible}, closed=${otpModalClosed}, serverEmail=${serverEmailAfterCancel.json?.email}`);
@@ -1125,7 +1126,8 @@ async function main() {
         ]);
         chgConfirmHttpOk = chgConfirmRes.status() === 200;
         chgModalClosed = await sEm.page.getByText('تأكيد تغيير البريد الإلكتروني').waitFor({ state: 'hidden', timeout: 5000 }).then(() => true).catch(() => false);
-        const afterChgSrv = await probeEndpoint('GET', `/api/users/${encodeURIComponent(uEm.username)}`);
+        const afterChgSrvRes = await sEm.page.request.get(`${BASE}/api/users/${encodeURIComponent(uEm.username)}`);
+        const afterChgSrv = { status: afterChgSrvRes.status(), json: await afterChgSrvRes.json().catch(() => null) };
         chgUiConfirmed = afterChgSrv.status === 200 && afterChgSrv.json?.email === uiNewEmail;
         chgNewEmailUnverified = afterChgSrv.json?.isEmailVerified === false;
       }
