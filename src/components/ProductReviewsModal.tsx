@@ -3,6 +3,8 @@ import { getSafeMediaUrl } from '../utils/urlUtils';
 import { X, Star, BadgeCheck, ShieldCheck, MessageSquare, Trash2 } from 'lucide-react';
 import { Product, User } from '../types';
 import { formatRelativeTime } from '../utils/dateUtils';
+import { ReviewRowSkeleton, Skeleton } from './Skeleton';
+import { ImageWithSkeleton } from './MediaWithSkeleton';
 
 interface ProductReviewsModalProps {
   isOpen: boolean;
@@ -11,6 +13,7 @@ interface ProductReviewsModalProps {
   onOpenDirectChat?: (username: string, displayName: string, avatar: string, productTitle?: string, targetUserId?: string) => void;
   currentUser?: User;
   onDeleteReview?: (productId: string, reviewId: string) => void;
+  isLoading?: boolean;
 }
 
 export const ProductReviewsModal: React.FC<ProductReviewsModalProps> = ({
@@ -19,7 +22,8 @@ export const ProductReviewsModal: React.FC<ProductReviewsModalProps> = ({
   product,
   onOpenDirectChat,
   currentUser,
-  onDeleteReview
+  onDeleteReview,
+  isLoading = false
 }) => {
   if (!isOpen || !product) return null;
 
@@ -61,7 +65,18 @@ export const ProductReviewsModal: React.FC<ProductReviewsModalProps> = ({
         </div>
 
         {/* Rating Summary */}
-        {reviewsCount === 0 ? (
+        {reviewsCount === 0 && isLoading ? (
+          <div aria-busy="true" className="p-4 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 rounded-2xl flex items-center justify-between mb-4 gap-3">
+            <div className="flex items-center gap-3 flex-1">
+              <Skeleton className="w-11 h-11 rounded-xl shrink-0" />
+              <div className="space-y-2 flex-1">
+                <Skeleton className="h-3.5 w-40 rounded-full" />
+                <Skeleton className="h-2.5 w-56 max-w-full rounded-full" />
+              </div>
+            </div>
+            <Skeleton className="h-7 w-20 rounded-xl shrink-0" />
+          </div>
+        ) : reviewsCount === 0 ? (
           <div data-testid="reviews-empty" className="p-4 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 rounded-2xl flex items-center justify-between mb-4">
             <div className="flex items-center gap-3">
               <div className="w-11 h-11 rounded-xl bg-slate-100 dark:bg-slate-700 text-slate-400 dark:text-slate-300 flex items-center justify-center shrink-0">
@@ -134,10 +149,10 @@ export const ProductReviewsModal: React.FC<ProductReviewsModalProps> = ({
                 >
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-2">
-                      <img
+                      <ImageWithSkeleton
                         src={getSafeMediaUrl(rev.buyerAvatar)}
                         alt={rev.buyerUsername}
-                        className="w-7 h-7 rounded-lg object-cover ring-1 ring-slate-200 dark:ring-slate-700"
+                        className="w-7 h-7 rounded-lg ring-1 ring-slate-200 dark:ring-slate-700 shrink-0"
                       />
                       <div>
                         <span className="font-bold text-slate-800 dark:text-slate-200 block">
@@ -179,6 +194,12 @@ export const ProductReviewsModal: React.FC<ProductReviewsModalProps> = ({
                 </div>
               );
             })
+          ) : isLoading ? (
+            <div aria-busy="true" className="space-y-3">
+              <ReviewRowSkeleton />
+              <ReviewRowSkeleton />
+              <ReviewRowSkeleton />
+            </div>
           ) : (
             <p className="text-center text-slate-400 py-6">لا توجد مراجعات مكتوبة بعد لهذا المنتج.</p>
           )}

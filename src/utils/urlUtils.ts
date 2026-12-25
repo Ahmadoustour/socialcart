@@ -44,3 +44,15 @@ export function getSafeMediaUrl(rawUrl: unknown, fallback = ''): string {
   }
   return fallback;
 }
+
+/**
+ * Returns a sanitized video URL with `#t=0.001` appended for first-frame
+ * thumbnail rendering, skipping empty URLs, data: URIs, and URLs with fragments.
+ */
+export function getSafeVideoPreviewUrl(rawUrl: unknown, fallback = ''): string {
+  const safeUrl = getSafeMediaUrl(rawUrl, fallback);
+  if (!safeUrl || safeUrl.startsWith('data:') || safeUrl.includes('#')) {
+    return safeUrl;
+  }
+  return `${safeUrl}#t=0.001`;
+}

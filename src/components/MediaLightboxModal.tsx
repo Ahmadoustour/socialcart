@@ -12,6 +12,8 @@ import {
   Maximize2
 } from 'lucide-react';
 import { MediaItem } from '../types';
+import { getSafeMediaUrl } from '../utils/urlUtils';
+import { ImageWithSkeleton, VideoWithSkeleton } from './MediaWithSkeleton';
 
 interface MediaLightboxModalProps {
   isOpen: boolean;
@@ -127,10 +129,11 @@ export const MediaLightboxModal: React.FC<MediaLightboxModalProps> = ({
         {/* Left / Author & Title info */}
         <div className="flex items-center gap-3 min-w-0">
           {author && (
-            <img
-              src={author.avatar}
+            <ImageWithSkeleton
+              src={getSafeMediaUrl(author.avatar)}
               alt={author.displayName}
-              className="w-9 h-9 rounded-xl object-cover ring-1 ring-white/20 shrink-0"
+              className="w-9 h-9 rounded-xl ring-1 ring-white/20 shrink-0"
+              skeletonClassName="bg-slate-700 dark:bg-slate-700"
             />
           )}
           <div className="min-w-0">
@@ -246,21 +249,28 @@ export const MediaLightboxModal: React.FC<MediaLightboxModalProps> = ({
         {/* Media Element Display */}
         <div className="relative max-h-[82vh] max-w-[94vw] flex items-center justify-center transition-all duration-200">
           {currentMedia.type === 'video' ? (
-            <video
+            <VideoWithSkeleton
               key={currentMedia.url}
-              src={currentMedia.url}
+              src={getSafeMediaUrl(currentMedia.url)}
               controls
               autoPlay
               playsInline
-              className="max-h-[80vh] max-w-[92vw] rounded-2xl shadow-2xl object-contain border border-white/10 bg-black"
+              className="max-h-[80vh] max-w-[92vw] rounded-2xl shadow-2xl border border-white/10 bg-black"
+              loadingClassName="min-w-[240px] min-h-[180px]"
+              mediaClassName="max-h-[80vh] max-w-[92vw] object-contain"
+              skeletonClassName="bg-slate-800/80"
             />
           ) : (
-            <img
+            <ImageWithSkeleton
               key={currentMedia.url}
-              src={currentMedia.url}
+              src={getSafeMediaUrl(currentMedia.url)}
               alt={currentMedia.caption || title || 'صورة المنشور'}
               style={{ transform: `scale(${zoomLevel})` }}
-              className="max-h-[80vh] max-w-[92vw] rounded-2xl shadow-2xl object-contain transition-transform duration-200 cursor-grab active:cursor-grabbing border border-white/10"
+              allowOverflowWhenLoaded
+              className="max-h-[80vh] max-w-[92vw] rounded-2xl"
+              loadingClassName="min-w-[220px] min-h-[180px]"
+              mediaClassName="max-h-[80vh] max-w-[92vw] rounded-2xl shadow-2xl border border-white/10 object-contain transition-transform duration-200 cursor-grab active:cursor-grabbing"
+              skeletonClassName="bg-slate-800/80 rounded-2xl"
               draggable={false}
             />
           )}
@@ -311,10 +321,11 @@ export const MediaLightboxModal: React.FC<MediaLightboxModalProps> = ({
                     <Play className="w-4 h-4 fill-white" />
                   </div>
                 ) : (
-                  <img
-                    src={item.url}
+                  <ImageWithSkeleton
+                    src={getSafeMediaUrl(item.url)}
                     alt=""
-                    className="w-full h-full object-cover"
+                    className="w-full h-full"
+                    skeletonClassName="bg-slate-800/80 dark:bg-slate-800/80"
                   />
                 )}
               </button>

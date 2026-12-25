@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { getSafeMediaUrl } from '../utils/urlUtils';
+import { getSafeMediaUrl, getSafeVideoPreviewUrl } from '../utils/urlUtils';
 import { 
   PackageCheck, 
   Download, 
@@ -15,6 +15,8 @@ import {
 } from 'lucide-react';
 import { Order } from '../types';
 import { formatRelativeTime } from '../utils/dateUtils';
+import { OrderCardSkeleton } from './Skeleton';
+import { ImageWithSkeleton, VideoWithSkeleton } from './MediaWithSkeleton';
 
 interface PurchasesViewProps {
   orders: Order[];
@@ -23,6 +25,7 @@ interface PurchasesViewProps {
   onRequestRefund: (order: Order) => void;
   onExploreMarket: () => void;
   onOpenDirectChat?: (username: string, displayName: string, avatar: string, productTitle?: string, targetUserId?: string) => void;
+  isLoading?: boolean;
 }
 
 export const PurchasesView: React.FC<PurchasesViewProps> = ({
@@ -31,7 +34,8 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
   onRateSeller,
   onRequestRefund,
   onExploreMarket,
-  onOpenDirectChat
+  onOpenDirectChat,
+  isLoading = false
 }) => {
   // Auto-refresh relative timestamps periodically
   const [, setTimeTick] = useState(0);
@@ -66,7 +70,13 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
         </button>
       </div>
 
-      {orders.length === 0 ? (
+      {isLoading && orders.length === 0 ? (
+        <div aria-busy="true" className="space-y-4">
+          <OrderCardSkeleton />
+          <OrderCardSkeleton />
+          <OrderCardSkeleton />
+        </div>
+      ) : orders.length === 0 ? (
         <div data-testid="purchases-empty" className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-12 text-center space-y-4 shadow-sm">
           <div className="w-16 h-16 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-400 flex items-center justify-center mx-auto">
             <PackageCheck className="w-8 h-8" />
@@ -96,26 +106,31 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
               {/* Top Row: Product + Seller + Status */}
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 dark:border-slate-800 pb-3">
                 <div className="flex items-center gap-3">
-                  {/\.(mp4|webm|ogg|mov)(\?.*)?$/i.test(order.productImage) || order.productImage.includes('assets.mixkit.co') ? (
-                    <div className="w-14 h-14 rounded-xl overflow-hidden ring-1 ring-slate-200 dark:ring-slate-700 shrink-0 bg-slate-950 relative">
-                      <video
-                        src={`${getSafeMediaUrl(order.productImage)}#t=0.001`}
-                        preload="metadata"
-                        muted
-                        playsInline
-                        className="w-full h-full object-cover"
-                      />
-                      <div className="absolute inset-0 bg-black/25 flex items-center justify-center">
-                        <Play className="w-3.5 h-3.5 fill-white text-white" />
+                  {(() => {
+                    const productImg = order.productImage || '';
+                    const isOrderVideo = /\.(mp4|webm|ogg|mov)(\?.*)?$/i.test(productImg) || productImg.includes('assets.mixkit.co');
+                    return isOrderVideo ? (
+                      <div className="w-14 h-14 rounded-xl overflow-hidden ring-1 ring-slate-200 dark:ring-slate-700 shrink-0 bg-slate-950 relative">
+                        <VideoWithSkeleton
+                          src={getSafeVideoPreviewUrl(productImg)}
+                          preload="metadata"
+                          muted
+                          playsInline
+                          className="w-full h-full"
+                          skeletonClassName="bg-slate-800/80"
+                        />
+                        <div className="absolute inset-0 bg-black/25 flex items-center justify-center pointer-events-none">
+                          <Play className="w-3.5 h-3.5 fill-white text-white" />
+                        </div>
                       </div>
-                    </div>
-                  ) : (
-                    <img
-                      src={getSafeMediaUrl(order.productImage)}
-                      alt={order.productTitle}
-                      className="w-14 h-14 rounded-xl object-cover ring-1 ring-slate-200 dark:ring-slate-700 shrink-0"
-                    />
-                  )}
+                    ) : (
+                      <ImageWithSkeleton
+                        src={getSafeMediaUrl(productImg)}
+                        alt={order.productTitle}
+                        className="w-14 h-14 rounded-xl ring-1 ring-slate-200 dark:ring-slate-700 shrink-0"
+                      />
+                    );
+                  })()}
                   <div>
                     <span className="text-[10px] text-slate-400 font-bold block">
                       رقم الطلب: #{order.id} • {formatRelativeTime(order.purchasedAt, order.id)}

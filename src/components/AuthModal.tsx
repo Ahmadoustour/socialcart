@@ -18,6 +18,7 @@ import { User } from '../types';
 import { auth, googleProvider } from '../lib/firebase';
 import { saveRemoteUser, isFirebaseReady } from '../services/dataService';
 import { RobotVerification } from './RobotVerification';
+import { Skeleton } from './Skeleton';
 import { CooldownStorage, canonicalizeEmail, fetchWith502Retry, normalizeOtpDigits, validateEmailFormat, validatePasswordStrength, validateUsernameFormat } from '../utils/authSecurity';
 import { 
   signInWithPopup, 
@@ -1454,7 +1455,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               {usernameCheckStatus !== 'idle' && (
                 <p
                   data-testid="register-availability-status"
-                  className={`text-[10px] font-bold mt-1 ${
+                  className={`text-[10px] font-bold mt-1 flex items-center gap-1.5 ${
                     usernameCheckStatus === 'available'
                       ? 'text-emerald-600 dark:text-emerald-400'
                       : usernameCheckStatus === 'taken'
@@ -1462,11 +1463,16 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       : 'text-slate-400'
                   }`}
                 >
-                  {usernameCheckStatus === 'checking'
-                    ? 'جاري فحص التوفر...'
-                    : usernameCheckStatus === 'available'
-                    ? 'اسم المستخدم متاح.'
-                    : 'اسم المستخدم محجوز بالفعل.'}
+                  {usernameCheckStatus === 'checking' ? (
+                    <>
+                      <Skeleton className="inline-block w-14 h-2.5 rounded-full" />
+                      <span>جاري فحص التوفر...</span>
+                    </>
+                  ) : usernameCheckStatus === 'available' ? (
+                    'اسم المستخدم متاح.'
+                  ) : (
+                    'اسم المستخدم محجوز بالفعل.'
+                  )}
                 </p>
               )}
               {antiSpamRemaining > 0 && (

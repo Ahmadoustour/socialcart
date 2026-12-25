@@ -12,19 +12,68 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Tajawal:wght@400;500;700;800;900&display=swap" rel="stylesheet">
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('socialcart_theme');
+          if (t === 'dark') document.documentElement.classList.add('dark');
+          else document.documentElement.classList.remove('dark');
+        } catch (e) {}
+      })();
+    </script>
+    <style>
+      .sc-boot { min-height: 100vh; background: #f8fafc; }
+      .sc-boot-header { height: 60px; background: #ffffff; border-bottom: 1px solid #e2e8f0; display: flex; align-items: center; }
+      .sc-boot-header-inner { width: 100%; max-width: 1280px; margin: 0 auto; padding: 0 16px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+      .sc-boot-main { max-width: 720px; margin: 24px auto; padding: 0 16px; display: flex; flex-direction: column; gap: 16px; }
+      .sc-boot-card { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 18px; padding: 18px; display: flex; flex-direction: column; gap: 12px; }
+      .sc-sk { background: #e2e8f0; animation: sc-pulse 1.5s ease-in-out infinite; }
+      @keyframes sc-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+      @media (prefers-reduced-motion: reduce) { .sc-sk { animation: none; } }
+      html.dark .sc-boot { background: #020617; }
+      html.dark .sc-boot-header, html.dark .sc-boot-card { background: #0f172a; border-color: #1e293b; }
+      html.dark .sc-sk { background: #1e293b; }
+    </style>
   </head>
   <body class="bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 min-h-screen antialiased transition-colors duration-200" style="font-family: 'Tajawal', sans-serif;">
     <div id="root">
-      <div style="min-height: 100vh; display: flex; align-items: center; justify-content: center; background-color: #f8fafc; color: #475569; text-align: center; direction: rtl; padding: 20px;">
-        <div style="display: flex; flex-direction: column; align-items: center; gap: 16px; max-width: 320px;">
-          <div style="width: 48px; height: 48px; border: 4px solid #e2e8f0; border-top-color: #4f46e5; border-radius: 50%; animation: spin 0.8s linear infinite;"></div>
-          <div style="font-size: 16px; font-weight: 700; color: #1e293b;">سوشيال كارت - SocialCart</div>
-          <div style="font-size: 13px; color: #64748b;">جاري تجهيز المنصة وتحميل المحتوى...</div>
+      <div class="sc-boot" dir="rtl" aria-busy="true" aria-label="جاري تحميل المنصة">
+        <div class="sc-boot-header">
+          <div class="sc-boot-header-inner">
+            <div class="sc-sk" style="width: 112px; height: 32px; border-radius: 10px;"></div>
+            <div style="display: flex; gap: 8px;">
+              <div class="sc-sk" style="width: 68px; height: 30px; border-radius: 10px;"></div>
+              <div class="sc-sk" style="width: 68px; height: 30px; border-radius: 10px;"></div>
+            </div>
+            <div class="sc-sk" style="width: 34px; height: 34px; border-radius: 10px;"></div>
+          </div>
+        </div>
+        <div class="sc-boot-main">
+          <div class="sc-boot-card">
+            <div style="display: flex; align-items: center; gap: 10px;">
+              <div class="sc-sk" style="width: 40px; height: 40px; border-radius: 12px;"></div>
+              <div style="flex: 1; display: flex; flex-direction: column; gap: 8px;">
+                <div class="sc-sk" style="width: 120px; height: 12px; border-radius: 999px;"></div>
+                <div class="sc-sk" style="width: 80px; height: 10px; border-radius: 999px;"></div>
+              </div>
+            </div>
+            <div class="sc-sk" style="width: 100%; height: 12px; border-radius: 999px;"></div>
+            <div class="sc-sk" style="width: 78%; height: 12px; border-radius: 999px;"></div>
+            <div class="sc-sk" style="width: 100%; height: 180px; border-radius: 14px;"></div>
+          </div>
+          <div class="sc-boot-card">
+            <div style="display: flex; align-items: center; gap: 10px;">
+              <div class="sc-sk" style="width: 40px; height: 40px; border-radius: 12px;"></div>
+              <div style="flex: 1; display: flex; flex-direction: column; gap: 8px;">
+                <div class="sc-sk" style="width: 140px; height: 12px; border-radius: 999px;"></div>
+                <div class="sc-sk" style="width: 90px; height: 10px; border-radius: 999px;"></div>
+              </div>
+            </div>
+            <div class="sc-sk" style="width: 92%; height: 12px; border-radius: 999px;"></div>
+            <div class="sc-sk" style="width: 65%; height: 12px; border-radius: 999px;"></div>
+          </div>
         </div>
       </div>
-      <style>
-        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
-      </style>
     </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

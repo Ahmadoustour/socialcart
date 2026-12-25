@@ -19,6 +19,8 @@ import {
 } from 'lucide-react';
 import { User, NotificationItem } from '../types';
 import { formatRelativeTime } from '../utils/dateUtils';
+import { Skeleton } from './Skeleton';
+import { ImageWithSkeleton } from './MediaWithSkeleton';
 
 interface HeaderProps {
   activeSection: 'social' | 'market';
@@ -41,6 +43,7 @@ interface HeaderProps {
   unreadMessagesCount?: number;
   onOpenCreatePost?: () => void;
   onOpenSellModal?: () => void;
+  isAuthLoading?: boolean;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -63,7 +66,8 @@ export const Header: React.FC<HeaderProps> = ({
   cartBadgeCount = 0,
   unreadMessagesCount = 0,
   onOpenCreatePost,
-  onOpenSellModal
+  onOpenSellModal,
+  isAuthLoading = false
 }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [showNotifDropdown, setShowNotifDropdown] = useState(false);
@@ -411,7 +415,15 @@ export const Header: React.FC<HeaderProps> = ({
             </div>
 
             {/* AUTH SECTION: LOGIN BUTTON OR ACCOUNT MENU */}
-            {isLoggedIn ? (
+            {isAuthLoading ? (
+              <div aria-busy="true" className="flex items-center gap-2 px-2 py-1 rounded-xl border border-slate-200 dark:border-slate-800">
+                <Skeleton className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg shrink-0" />
+                <div className="hidden md:block space-y-1.5">
+                  <Skeleton className="h-3 w-16 rounded-full" />
+                  <Skeleton className="h-2.5 w-12 rounded-full" />
+                </div>
+              </div>
+            ) : isLoggedIn ? (
               <div className="flex items-center gap-1 sm:gap-1.5">
                 {/* Account Button */}
                 <button
@@ -423,10 +435,10 @@ export const Header: React.FC<HeaderProps> = ({
                   }`}
                   title="إدارة الحساب"
                 >
-                  <img
+                  <ImageWithSkeleton
                     src={getSafeMediaUrl(currentUser.avatar)}
                     alt={currentUser.displayName}
-                    className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg object-cover ring-1 ring-slate-200 dark:ring-slate-700 shrink-0"
+                    className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg ring-1 ring-slate-200 dark:ring-slate-700 shrink-0"
                   />
                   <div className="hidden md:block text-right">
                     <span className="text-xs font-bold text-slate-700 dark:text-slate-300 block leading-tight truncate max-w-[90px]">

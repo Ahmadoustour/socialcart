@@ -1,5 +1,5 @@
 import React from 'react';
-import { getSafeMediaUrl } from '../utils/urlUtils';
+import { getSafeMediaUrl, getSafeVideoPreviewUrl } from '../utils/urlUtils';
 import { 
   ShoppingCart, 
   Trash2, 
@@ -13,6 +13,8 @@ import {
   Play
 } from 'lucide-react';
 import { CartItem } from '../types';
+import { CartItemSkeleton, CartSummarySkeleton } from './Skeleton';
+import { ImageWithSkeleton, VideoWithSkeleton } from './MediaWithSkeleton';
 
 interface CartViewProps {
   cartItems: CartItem[];
@@ -20,6 +22,7 @@ interface CartViewProps {
   onRemoveItem: (productId: string) => void;
   onProceedToCheckout: () => void;
   onContinueShopping: () => void;
+  isLoading?: boolean;
 }
 
 export const CartView: React.FC<CartViewProps> = ({
@@ -27,7 +30,8 @@ export const CartView: React.FC<CartViewProps> = ({
   onUpdateQuantity,
   onRemoveItem,
   onProceedToCheckout,
-  onContinueShopping
+  onContinueShopping,
+  isLoading = false
 }) => {
   const subtotal = cartItems.reduce((sum, item) => sum + item.product.price * item.quantity, 0);
   const totalItemsCount = cartItems.reduce((sum, item) => sum + item.quantity, 0);
@@ -56,7 +60,18 @@ export const CartView: React.FC<CartViewProps> = ({
         </button>
       </div>
 
-      {cartItems.length === 0 ? (
+      {isLoading && cartItems.length === 0 ? (
+        <div aria-busy="true" className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div className="lg:col-span-8 space-y-3">
+            <CartItemSkeleton />
+            <CartItemSkeleton />
+            <CartItemSkeleton />
+          </div>
+          <div className="lg:col-span-4">
+            <CartSummarySkeleton />
+          </div>
+        </div>
+      ) : cartItems.length === 0 ? (
         <div data-testid="cart-empty" className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-12 text-center space-y-4 shadow-sm">
           <div className="w-16 h-16 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-400 flex items-center justify-center mx-auto">
             <ShoppingCart className="w-8 h-8" />
@@ -91,22 +106,22 @@ export const CartView: React.FC<CartViewProps> = ({
                       {/* Product Thumbnail */}
                       {isVideo ? (
                         <div className="w-20 h-20 rounded-xl overflow-hidden ring-1 ring-slate-200 dark:ring-slate-700 shrink-0 bg-slate-950 relative">
-                          <video
-                            src={`${getSafeMediaUrl(coverImg)}#t=0.001`}
+                          <VideoWithSkeleton
+                            src={getSafeVideoPreviewUrl(coverImg)}
                             preload="metadata"
                             muted
                             playsInline
-                            className="w-full h-full object-cover"
+                            className="w-full h-full"
                           />
-                          <div className="absolute inset-0 bg-black/25 flex items-center justify-center">
+                          <div className="absolute inset-0 bg-black/25 flex items-center justify-center pointer-events-none">
                             <Play className="w-4 h-4 fill-white text-white" />
                           </div>
                         </div>
                       ) : (
-                        <img
+                        <ImageWithSkeleton
                           src={getSafeMediaUrl(coverImg)}
                           alt={item.product.title}
-                          className="w-20 h-20 rounded-xl object-cover ring-1 ring-slate-200 dark:ring-slate-700 shrink-0"
+                          className="w-20 h-20 rounded-xl ring-1 ring-slate-200 dark:ring-slate-700 shrink-0"
                         />
                       )}
 

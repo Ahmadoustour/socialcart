@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { ShieldCheck, CheckCircle2, RefreshCw } from 'lucide-react';
 import { normalizeOtpDigits } from '../utils/authSecurity';
+import { Skeleton } from './Skeleton';
 
 interface RobotVerificationProps {
   isVerified: boolean;
@@ -24,8 +25,10 @@ export const RobotVerification: React.FC<RobotVerificationProps> = ({
   const [verifyError, setVerifyError] = useState<string | null>(null);
   const [interacted, setInteracted] = useState(false);
   const loadedAtRef = useRef<number>(0);
+  const loadReqIdRef = useRef<number>(0);
 
   const loadChallenge = useCallback(async (preserveError = false) => {
+    const reqId = ++loadReqIdRef.current;
     setIsLoading(true);
     if (!preserveError) setVerifyError(null);
     setAnswer('');
@@ -37,6 +40,7 @@ export const RobotVerification: React.FC<RobotVerificationProps> = ({
         cache: 'no-store'
       });
       const data = await res.json().catch(() => ({}));
+      if (loadReqIdRef.current !== reqId) return;
       if (!res.ok || !data?.challengeId || !data?.svg) {
         setChallengeId(null);
         setSvgMarkup(null);
@@ -47,11 +51,14 @@ export const RobotVerification: React.FC<RobotVerificationProps> = ({
       setSvgMarkup(String(data.svg));
       loadedAtRef.current = Date.now();
     } catch {
+      if (loadReqIdRef.current !== reqId) return;
       setChallengeId(null);
       setSvgMarkup(null);
       setVerifyError('تعذر الاتصال بالخادم لتحميل التحقق البشري.');
     } finally {
-      setIsLoading(false);
+      if (loadReqIdRef.current === reqId) {
+        setIsLoading(false);
+      }
     }
   }, []);
 
@@ -201,9 +208,11 @@ export const RobotVerification: React.FC<RobotVerificationProps> = ({
                 draggable={false}
                 className="h-[42px] w-auto block"
               />
+            ) : isLoading ? (
+              <Skeleton className="h-[34px] w-[124px] rounded-lg bg-slate-200 dark:bg-slate-300" />
             ) : (
               <span className="text-[10px] text-slate-400 font-semibold px-2">
-                {isLoading ? 'جاري التحميل...' : 'غير متاح'}
+                غير متاح
               </span>
             )}
           </div>

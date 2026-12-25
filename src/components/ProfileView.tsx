@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { getSafeMediaUrl } from '../utils/urlUtils';
+import { getSafeMediaUrl, getSafeVideoPreviewUrl } from '../utils/urlUtils';
 import { 
   User as UserIcon, 
   CreditCard, 
@@ -43,6 +43,14 @@ import {
 } from 'lucide-react';
 import { User, SavedCard, Post, Product, MediaItem, Order } from '../types';
 import { MediaLightboxModal } from './MediaLightboxModal';
+import {
+  Skeleton,
+  PostCardSkeleton,
+  ProductCardSkeleton,
+  SessionCardSkeleton,
+  ProfileStatsSkeleton
+} from './Skeleton';
+import { ImageWithSkeleton, VideoWithSkeleton } from './MediaWithSkeleton';
 import { formatRelativeTime } from '../utils/dateUtils';
 import { 
   validateCreditCardNumber, 
@@ -88,6 +96,8 @@ interface ProfileViewProps {
   initialTab?: 'info' | 'my-posts' | 'my-products' | 'security' | 'payment' | 'stats';
   onNavigateToFeed?: () => void;
   onNavigateToMarket?: () => void;
+  isPostsLoading?: boolean;
+  isProductsLoading?: boolean;
 }
 
 export const ProfileView: React.FC<ProfileViewProps> = ({
@@ -108,7 +118,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   onOpenCreateProduct,
   initialTab = 'info',
   onNavigateToFeed,
-  onNavigateToMarket
+  onNavigateToMarket,
+  isPostsLoading = false,
+  isProductsLoading = false
 }) => {
   const [activeTab, setActiveTab] = useState<'info' | 'my-posts' | 'my-products' | 'security' | 'payment' | 'stats'>(
     initialTab
@@ -257,6 +269,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   }>>([]);
   const [isSessionsLoading, setIsSessionsLoading] = useState(false);
   const [sessionsMsg, setSessionsMsg] = useState<string | null>(null);
+  const sessionsReqIdRef = useRef<number>(0);
 
   // Email Verification State
   const [showEmailVerifyModal, setShowEmailVerifyModal] = useState(false);
@@ -329,6 +342,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
   // Account Deletion Modal State (Password + Email OTP + Safe Backup)
   const [isDeleteAccountModalOpen, setIsDeleteAccountModalOpen] = useState(false);
+  const isDeleteModalOpenRef = useRef<boolean>(false);
+  const deletePreflightReqIdRef = useRef<number>(0);
+  useEffect(() => {
+    isDeleteModalOpenRef.current = isDeleteAccountModalOpen;
+  }, [isDeleteAccountModalOpen]);
   const [deleteStep, setDeleteStep] = useState<'verify' | 'otp'>('verify');
   const [deletePreflightLoading, setDeletePreflightLoading] = useState(false);
   const [deletePreflight, setDeletePreflight] = useState<{
@@ -390,6 +408,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     setDeleteRequires2FA(false);
     setBackupDownloaded(false);
     setDeletePreflight(null);
+    isDeleteModalOpenRef.current = true;
     setIsDeleteAccountModalOpen(true);
 
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -397,6 +416,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       return;
     }
 
+    const reqId = ++deletePreflightReqIdRef.current;
     setDeletePreflightLoading(true);
     try {
       const res = await fetch('/api/auth/delete-account/preflight', {
@@ -411,6 +431,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         })
       });
       const data = await res.json().catch(() => ({}));
+      if (deletePreflightReqIdRef.current !== reqId || !isDeleteModalOpenRef.current) return;
       if (!res.ok || data.success === false) {
         setDeleteError(data.message || 'تعذر التحقق من بيانات الحساب حالياً.');
       } else {
@@ -425,9 +446,12 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         });
       }
     } catch {
+      if (deletePreflightReqIdRef.current !== reqId || !isDeleteModalOpenRef.current) return;
       setDeleteError('تعذر الاتصال بالخادم. يرجى التأكد من الشبكة والمحاولة مرة أخرى.');
     } finally {
-      setDeletePreflightLoading(false);
+      if (deletePreflightReqIdRef.current === reqId) {
+        setDeletePreflightLoading(false);
+      }
     }
   };
 
@@ -1047,18 +1071,23 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   };
 
   const handleLoadSessions = async () => {
+    const reqId = ++sessionsReqIdRef.current;
     setIsSessionsLoading(true);
     setSessionsMsg(null);
     try {
       const res = await fetch('/api/auth/sessions', { credentials: 'include' });
       const data = await res.json().catch(() => ({}));
+      if (sessionsReqIdRef.current !== reqId) return;
       if (res.ok && Array.isArray(data?.sessions)) {
         setActiveSessions(data.sessions);
       }
     } catch {
+      if (sessionsReqIdRef.current !== reqId) return;
       setSessionsMsg('تعذر تحميل الجلسات النشطة.');
     } finally {
-      setIsSessionsLoading(false);
+      if (sessionsReqIdRef.current === reqId) {
+        setIsSessionsLoading(false);
+      }
     }
   };
 
@@ -1548,10 +1577,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 -mt-14 mb-4">
             <div className="flex items-end gap-4">
               <div className="relative group shrink-0">
-                <img
+                <ImageWithSkeleton
                   src={getSafeMediaUrl(avatar)}
                   alt={currentUser.displayName}
-                  className="w-24 h-24 rounded-2xl object-cover ring-4 ring-white dark:ring-slate-900 shadow-md bg-white shrink-0 group-hover:brightness-95 transition"
+                  className="w-24 h-24 rounded-2xl ring-4 ring-white dark:ring-slate-900 shadow-md bg-white dark:bg-slate-900 shrink-0"
+                  mediaClassName="object-cover group-hover:brightness-95 transition"
                 />
                 <button
                   type="button"
@@ -1718,22 +1748,39 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             {/* Quick Metrics Bar */}
             <div className="grid grid-cols-3 gap-3 mt-6 pt-4 border-t border-white/20 text-center">
               <div className="bg-white/10 backdrop-blur-sm rounded-xl p-3 border border-white/15">
-                <span className="text-xl font-black block">{myPosts.length}</span>
+                {isPostsLoading && myPosts.length === 0 ? (
+                  <Skeleton className="h-6 w-10 mx-auto mb-1 rounded-full bg-white/30 dark:bg-white/25" />
+                ) : (
+                  <span className="text-xl font-black block">{myPosts.length}</span>
+                )}
                 <span className="text-[11px] text-indigo-100">إجمالي منشوراتي</span>
               </div>
               <div className="bg-white/10 backdrop-blur-sm rounded-xl p-3 border border-white/15">
-                <span className="text-xl font-black block">{totalLikesReceived}</span>
+                {isPostsLoading && myPosts.length === 0 ? (
+                  <Skeleton className="h-6 w-10 mx-auto mb-1 rounded-full bg-white/30 dark:bg-white/25" />
+                ) : (
+                  <span className="text-xl font-black block">{totalLikesReceived}</span>
+                )}
                 <span className="text-[11px] text-indigo-100">إعجاب تم حصده ❤️</span>
               </div>
               <div className="bg-white/10 backdrop-blur-sm rounded-xl p-3 border border-white/15">
-                <span className="text-xl font-black block">{totalCommentsReceived}</span>
+                {isPostsLoading && myPosts.length === 0 ? (
+                  <Skeleton className="h-6 w-10 mx-auto mb-1 rounded-full bg-white/30 dark:bg-white/25" />
+                ) : (
+                  <span className="text-xl font-black block">{totalCommentsReceived}</span>
+                )}
                 <span className="text-[11px] text-indigo-100">تعليق ومناقشة 💬</span>
               </div>
             </div>
           </div>
 
           {/* Posts Grid or Empty State */}
-          {myPosts.length === 0 ? (
+          {isPostsLoading && myPosts.length === 0 ? (
+            <div aria-busy="true" className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <PostCardSkeleton />
+              <PostCardSkeleton />
+            </div>
+          ) : myPosts.length === 0 ? (
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-10 text-center shadow-xs">
               <div className="w-16 h-16 mx-auto mb-4 rounded-2xl bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-100 dark:border-indigo-900 flex items-center justify-center text-indigo-600 dark:text-indigo-400">
                 <FileText className="w-8 h-8" />
@@ -1788,14 +1835,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                       >
                         {post.media[0].type === 'video' || isVideoUrl(post.media[0].url) ? (
                           <div className="w-full h-full relative">
-                            <video
-                              src={`${getSafeMediaUrl(post.media[0].url)}#t=0.001`}
+                            <VideoWithSkeleton
+                              src={getSafeVideoPreviewUrl(post.media[0].url)}
                               preload="metadata"
                               muted
                               playsInline
-                              className="w-full h-full object-cover"
+                              className="w-full h-full"
+                              skeletonClassName="bg-slate-800/80"
                             />
-                            <div className="absolute inset-0 bg-black/25 group-hover:bg-black/40 flex items-center justify-center transition">
+                            <div className="absolute inset-0 bg-black/25 group-hover:bg-black/40 flex items-center justify-center transition pointer-events-none">
                               <div className="w-11 h-11 rounded-full bg-slate-900/80 backdrop-blur-md text-white flex items-center justify-center shadow-xl border border-white/20 group-hover:scale-110 transition">
                                 <Play className="w-5 h-5 fill-white translate-x-0.5" />
                               </div>
@@ -1806,10 +1854,12 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                             </span>
                           </div>
                         ) : (
-                          <img
+                          <ImageWithSkeleton
                             src={getSafeMediaUrl(post.media[0].url)}
                             alt={post.title}
-                            className="w-full h-full object-cover group-hover:scale-105 transition duration-300"
+                            className="w-full h-full"
+                            mediaClassName="object-cover group-hover:scale-105 transition duration-300"
+                            skeletonClassName="bg-slate-800/80 dark:bg-slate-800/80"
                           />
                         )}
                         {post.media.length > 1 && (
@@ -1915,22 +1965,39 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             {/* Quick Metrics Bar */}
             <div className="grid grid-cols-3 gap-3 mt-6 pt-4 border-t border-white/20 text-center">
               <div className="bg-white/10 backdrop-blur-sm rounded-xl p-3 border border-white/15">
-                <span className="text-xl font-black block">{myProducts.length}</span>
+                {isProductsLoading && myProducts.length === 0 ? (
+                  <Skeleton className="h-6 w-10 mx-auto mb-1 rounded-full bg-white/30 dark:bg-white/25" />
+                ) : (
+                  <span className="text-xl font-black block">{myProducts.length}</span>
+                )}
                 <span className="text-[11px] text-emerald-100">منتجات معروضة</span>
               </div>
               <div className="bg-white/10 backdrop-blur-sm rounded-xl p-3 border border-white/15">
-                <span className="text-xl font-black block">{totalProductSales}</span>
+                {isProductsLoading && myProducts.length === 0 ? (
+                  <Skeleton className="h-6 w-10 mx-auto mb-1 rounded-full bg-white/30 dark:bg-white/25" />
+                ) : (
+                  <span className="text-xl font-black block">{totalProductSales}</span>
+                )}
                 <span className="text-[11px] text-emerald-100">إجمالي المبيعات 📦</span>
               </div>
               <div className="bg-white/10 backdrop-blur-sm rounded-xl p-3 border border-white/15">
-                <span className="text-xl font-black block">${totalRevenue.toFixed(2)}</span>
+                {isProductsLoading && myProducts.length === 0 ? (
+                  <Skeleton className="h-6 w-14 mx-auto mb-1 rounded-full bg-white/30 dark:bg-white/25" />
+                ) : (
+                  <span className="text-xl font-black block">${totalRevenue.toFixed(2)}</span>
+                )}
                 <span className="text-[11px] text-emerald-100">الأرباح المحققة 💵</span>
               </div>
             </div>
           </div>
 
           {/* Products Grid or Empty State */}
-          {myProducts.length === 0 ? (
+          {isProductsLoading && myProducts.length === 0 ? (
+            <div aria-busy="true" className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <ProductCardSkeleton />
+              <ProductCardSkeleton />
+            </div>
+          ) : myProducts.length === 0 ? (
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-10 text-center shadow-xs">
               <div className="w-16 h-16 mx-auto mb-4 rounded-2xl bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-100 dark:border-emerald-900 flex items-center justify-center text-emerald-600 dark:text-emerald-400">
                 <Store className="w-8 h-8" />
@@ -1990,14 +2057,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                       {prod.media && prod.media.length > 0 ? (
                         prod.media[0].type === 'video' || isVideoUrl(prod.media[0].url) ? (
                           <div className="w-full h-full relative">
-                            <video
-                              src={`${getSafeMediaUrl(prod.media[0].url)}#t=0.001`}
+                            <VideoWithSkeleton
+                              src={getSafeVideoPreviewUrl(prod.media[0].url)}
                               preload="metadata"
                               muted
                               playsInline
-                              className="w-full h-full object-cover"
+                              className="w-full h-full"
+                              skeletonClassName="bg-slate-800/80"
                             />
-                            <div className="absolute inset-0 bg-black/25 group-hover:bg-black/40 flex items-center justify-center transition">
+                            <div className="absolute inset-0 bg-black/25 group-hover:bg-black/40 flex items-center justify-center transition pointer-events-none">
                               <div className="w-11 h-11 rounded-full bg-slate-900/80 backdrop-blur-md text-white flex items-center justify-center shadow-xl border border-white/20 group-hover:scale-110 transition">
                                 <Play className="w-5 h-5 fill-white translate-x-0.5" />
                               </div>
@@ -2008,10 +2076,12 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                             </span>
                           </div>
                         ) : (
-                          <img
+                          <ImageWithSkeleton
                             src={getSafeMediaUrl(prod.media[0].url)}
                             alt={prod.title}
-                            className="w-full h-full object-cover group-hover:scale-105 transition duration-300"
+                            className="w-full h-full"
+                            mediaClassName="object-cover group-hover:scale-105 transition duration-300"
+                            skeletonClassName="bg-slate-800/80 dark:bg-slate-800/80"
                           />
                         )
                       ) : (
@@ -2096,10 +2166,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           <div className="p-4 bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/80 rounded-2xl flex flex-col sm:flex-row items-center justify-between gap-4">
             <div className="flex items-center gap-3.5 w-full sm:w-auto">
               <div className="relative shrink-0">
-                <img
+                <ImageWithSkeleton
                   src={getSafeMediaUrl(avatar)}
                   alt={currentUser.displayName}
-                  className="w-16 h-16 rounded-2xl object-cover ring-2 ring-indigo-500/40 shadow-sm"
+                  className="w-16 h-16 rounded-2xl ring-2 ring-indigo-500/40 shadow-sm"
                 />
                 <button
                   type="button"
@@ -2600,7 +2670,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               </button>
             </div>
             {isSessionsLoading ? (
-              <p className="text-[11px] text-slate-400">جاري تحميل الجلسات...</p>
+              <div aria-busy="true" className="space-y-2 max-w-lg">
+                <SessionCardSkeleton />
+                <SessionCardSkeleton />
+                <SessionCardSkeleton />
+              </div>
             ) : activeSessions.length > 0 ? (
               <div className="space-y-2 max-w-lg">
                 {activeSessions.map((s) => (
@@ -2781,9 +2855,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 </div>
 
                 {deletePreflightLoading ? (
-                  <div className="py-6 text-center text-xs text-slate-500 dark:text-slate-400 flex items-center justify-center gap-2">
-                    <RefreshCw className="w-4 h-4 animate-spin text-rose-500" />
-                    <span>جاري التحقق من إعدادات الحماية...</span>
+                  <div aria-busy="true" className="py-4 space-y-3">
+                    <Skeleton className="h-14 w-full rounded-xl" />
+                    <Skeleton className="h-10 w-full rounded-xl" />
+                    <Skeleton className="h-10 w-2/3 rounded-xl" />
                   </div>
                 ) : (
                   <form
@@ -3307,6 +3382,12 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             </p>
           </div>
 
+          {(isProductsLoading && myProducts.length === 0) || (isPostsLoading && myPosts.length === 0 && myProducts.length === 0) ? (
+            <div aria-busy="true">
+              <ProfileStatsSkeleton />
+            </div>
+          ) : (
+            <>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div className="bg-slate-50 dark:bg-slate-800 p-4 rounded-2xl border border-slate-200 dark:border-slate-700 text-center space-y-1">
               <span className="text-xs text-slate-400 font-bold block">إجمالي عدد المبيعات المكتملة</span>
@@ -3357,7 +3438,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                             p.media[0].type === 'video' || isVideoUrl(p.media[0].url) ? (
                               <Play className="w-4 h-4 text-slate-600 dark:text-slate-300" />
                             ) : (
-                              <img src={getSafeMediaUrl(p.media[0].url)} alt={p.title} className="w-full h-full object-cover" />
+                              <ImageWithSkeleton src={getSafeMediaUrl(p.media[0].url)} alt={p.title} className="w-full h-full" />
                             )
                           ) : (
                             <Package className="w-4 h-4 text-slate-400" />
@@ -3383,6 +3464,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 })}
               </div>
             </div>
+          )}
+            </>
           )}
 
           <div className="p-4 bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-900 rounded-2xl text-xs text-indigo-900 dark:text-indigo-200 space-y-2">
@@ -3555,10 +3638,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                               : 'border-slate-200 dark:border-slate-700 hover:border-slate-400'
                           }`}
                         >
-                          <img
+                          <ImageWithSkeleton
                             src={getSafeMediaUrl(preset.url)}
                             alt={preset.label}
-                            className="w-full h-full object-cover rounded-xl group-hover:scale-105 transition"
+                            className="w-full h-full rounded-xl"
+                            mediaClassName="object-cover rounded-xl group-hover:scale-105 transition"
                           />
                           {isSelected && (
                             <div className="absolute inset-0 bg-indigo-600/30 flex items-center justify-center">
@@ -3615,10 +3699,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 <div className="flex items-center gap-3">
                   {/* Square preview */}
                   <div className="text-center">
-                    <img
+                    <ImageWithSkeleton
                       src={getSafeMediaUrl(tempAvatar)}
                       alt="معاينة"
-                      className="w-14 h-14 rounded-2xl object-cover ring-2 ring-indigo-500/40 shadow-sm mx-auto bg-white"
+                      className="w-14 h-14 rounded-2xl ring-2 ring-indigo-500/40 shadow-sm mx-auto bg-white dark:bg-slate-900"
                       onError={() => {
                         setAvatarUploadError('تعذر تحميل الصورة من هذا الرابط، تأكد من صحة الرابط.');
                       }}
@@ -3628,10 +3712,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
                   {/* Circular preview */}
                   <div className="text-center">
-                    <img
+                    <ImageWithSkeleton
                       src={getSafeMediaUrl(tempAvatar)}
                       alt="معاينة دائرية"
-                      className="w-14 h-14 rounded-full object-cover ring-2 ring-indigo-500/40 shadow-sm mx-auto bg-white"
+                      className="w-14 h-14 rounded-full ring-2 ring-indigo-500/40 shadow-sm mx-auto bg-white dark:bg-slate-900"
+                      onError={() => {
+                        setAvatarUploadError('تعذر تحميل الصورة من هذا الرابط، تأكد من صحة الرابط.');
+                      }}
                     />
                     <span className="text-[9px] text-slate-400 font-bold block mt-1">دائري</span>
                   </div>

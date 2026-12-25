@@ -25,6 +25,8 @@ import { Post, User, MediaItem } from '../types';
 import { MediaLightboxModal } from './MediaLightboxModal';
 import { formatRelativeTime } from '../utils/dateUtils';
 import { isPostLikedByUser } from '../utils/likeUtils';
+import { PostCardSkeleton } from './Skeleton';
+import { ImageWithSkeleton, VideoWithSkeleton } from './MediaWithSkeleton';
 
 interface SocialFeedProps {
   posts: Post[];
@@ -35,6 +37,7 @@ interface SocialFeedProps {
   onOpenCreatePost: () => void;
   onOpenReportModal: (targetType: 'post' | 'product', targetId: string, targetName: string) => void;
   onOpenDirectChat: (username: string, displayName: string, avatar: string, productTitle?: string, targetUserId?: string) => void;
+  isLoading?: boolean;
 }
 
 interface PostCardProps {
@@ -100,10 +103,10 @@ const PostCard: React.FC<PostCardProps> = React.memo(({
       {/* Header: Author Info */}
       <div className="p-3 sm:p-4 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
-          <img
+          <ImageWithSkeleton
             src={getSafeMediaUrl(post.author?.avatar, 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80')}
             alt={post.author?.displayName || 'مستخدم'}
-            className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl object-cover ring-1 ring-slate-200 dark:ring-slate-700 shrink-0"
+            className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl ring-1 ring-slate-200 dark:ring-slate-700 shrink-0"
           />
           <div className="min-w-0">
             <div className="flex items-center gap-1.5 min-w-0">
@@ -200,17 +203,21 @@ const PostCard: React.FC<PostCardProps> = React.memo(({
           {currentMedia?.type !== 'video' && currentMedia?.url && (
             <div
               className="absolute inset-0 bg-cover bg-center filter blur-2xl opacity-25 scale-110 pointer-events-none"
-              style={{ backgroundImage: `url(${currentMedia.url})` }}
+              style={{ backgroundImage: `url(${getSafeMediaUrl(currentMedia.url)})` }}
             />
           )}
 
           {currentMedia?.type === 'video' ? (
             <div className="relative w-full flex items-center justify-center min-h-[260px] max-h-[520px] bg-black/90">
-              <video
+              <VideoWithSkeleton
                 src={getSafeMediaUrl(currentMedia.url)}
                 controls
                 playsInline
-                className="w-full max-h-[520px] object-contain mx-auto"
+                preload="metadata"
+                className="w-full max-h-[520px]"
+                loadingClassName="min-h-[260px]"
+                mediaClassName="h-auto max-h-[520px] object-contain mx-auto"
+                skeletonClassName="bg-slate-800/80"
                 poster="https://images.unsplash.com/photo-1555066931-4365d14bab8c?w=800&auto=format&fit=crop&q=80"
               />
               <button
@@ -227,10 +234,13 @@ const PostCard: React.FC<PostCardProps> = React.memo(({
               className="relative w-full flex items-center justify-center min-h-[260px] max-h-[520px] cursor-pointer group/media overflow-hidden"
               title="انقر لرؤية الصورة لوحدها بالحجم الكامل"
             >
-              <img
+              <ImageWithSkeleton
                 src={getSafeMediaUrl(currentMedia?.url)}
                 alt={post.title || 'صورة المنشور'}
-                className="relative z-10 w-auto h-auto max-w-full max-h-[520px] object-contain mx-auto transition-transform duration-300 group-hover/media:scale-[1.015]"
+                className="relative z-10 w-full max-h-[520px]"
+                loadingClassName="min-h-[260px]"
+                mediaClassName="h-auto max-h-[520px] object-contain mx-auto transition-transform duration-300 group-hover/media:scale-[1.015]"
+                skeletonClassName="bg-slate-800/80"
               />
 
               <div className="absolute inset-0 z-20 bg-black/30 opacity-0 group-hover/media:opacity-100 transition-opacity duration-200 flex items-center justify-center pointer-events-none">
@@ -274,7 +284,7 @@ const PostCard: React.FC<PostCardProps> = React.memo(({
                       <Play className="w-4 h-4 fill-white" />
                     </div>
                   ) : (
-                    <img src={getSafeMediaUrl(med.url)} alt="" className="w-full h-full object-cover" />
+                    <ImageWithSkeleton src={getSafeMediaUrl(med.url)} alt="" className="w-full h-full" />
                   )}
                 </button>
               ))}
@@ -343,10 +353,10 @@ const PostCard: React.FC<PostCardProps> = React.memo(({
       {/* Comments Section */}
       <div className="bg-slate-50 dark:bg-slate-800/40 p-4 border-t border-slate-100 dark:border-slate-800 space-y-3">
         <div className="flex items-center gap-2">
-          <img
+          <ImageWithSkeleton
             src={getSafeMediaUrl(currentUser.avatar)}
             alt={currentUser.displayName}
-            className="w-8 h-8 rounded-lg object-cover ring-1 ring-slate-200 dark:ring-slate-700"
+            className="w-8 h-8 rounded-lg ring-1 ring-slate-200 dark:ring-slate-700 shrink-0"
           />
           <input
             id={`comment-input-${post.id}`}
@@ -384,11 +394,11 @@ const PostCard: React.FC<PostCardProps> = React.memo(({
                   key={comment.id}
                   className="bg-white dark:bg-slate-900 p-2.5 rounded-xl border border-slate-200/80 dark:border-slate-800 flex items-start gap-2.5 group"
                 >
-                  <img
+                  <ImageWithSkeleton
                     src={getSafeMediaUrl(comment.userAvatar)}
                     alt={comment.username}
                     onClick={() => onOpenDirectChat(comment.username, comment.username, comment.userAvatar, undefined, comment.userId)}
-                    className="w-7 h-7 rounded-lg object-cover ring-1 ring-slate-200 dark:ring-slate-700 mt-0.5 cursor-pointer hover:opacity-80 transition shrink-0"
+                    className="w-7 h-7 rounded-lg ring-1 ring-slate-200 dark:ring-slate-700 mt-0.5 cursor-pointer hover:opacity-80 transition shrink-0"
                     title={`مراسلة @${comment.username}`}
                   />
                   <div className="flex-1 min-w-0">
@@ -439,7 +449,8 @@ export const SocialFeed: React.FC<SocialFeedProps> = ({
   onDeleteComment,
   onOpenCreatePost,
   onOpenReportModal,
-  onOpenDirectChat
+  onOpenDirectChat,
+  isLoading = false
 }) => {
   const [copiedPostId, setCopiedPostId] = useState<string | null>(null);
   const [activeMediaIndex, setActiveMediaIndex] = useState<Record<string, number>>({});
@@ -575,10 +586,10 @@ export const SocialFeed: React.FC<SocialFeedProps> = ({
           {/* Quick Share Box */}
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-3 sm:p-4 shadow-sm">
         <div className="flex items-center gap-2.5 sm:gap-3">
-          <img
+          <ImageWithSkeleton
             src={getSafeMediaUrl(currentUser.avatar)}
             alt={currentUser.displayName}
-            className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl object-cover ring-1 ring-slate-200 dark:ring-slate-700 shrink-0"
+            className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl ring-1 ring-slate-200 dark:ring-slate-700 shrink-0"
           />
           <button
             onClick={onOpenCreatePost}
@@ -688,7 +699,13 @@ export const SocialFeed: React.FC<SocialFeedProps> = ({
 
       {/* Posts List */}
       <div className="space-y-6">
-        {filteredPosts.length === 0 ? (
+        {isLoading && posts.length === 0 ? (
+          <div aria-busy="true" className="space-y-6">
+            <PostCardSkeleton />
+            <PostCardSkeleton />
+            <PostCardSkeleton />
+          </div>
+        ) : filteredPosts.length === 0 ? (
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-10 text-center space-y-4 shadow-sm">
             <div className="w-16 h-16 mx-auto rounded-2xl bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 flex items-center justify-center">
               {searchQuery || selectedTag ? <Search className="w-8 h-8" /> : <Sparkles className="w-8 h-8" />}
@@ -753,10 +770,10 @@ export const SocialFeed: React.FC<SocialFeedProps> = ({
           {/* User Mini Profile Card */}
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs">
             <div className="flex items-center gap-3.5 mb-4">
-              <img
+              <ImageWithSkeleton
                 src={getSafeMediaUrl(currentUser.avatar)}
                 alt={currentUser.displayName}
-                className="w-14 h-14 rounded-2xl object-cover ring-2 ring-indigo-500/20 shadow-xs shrink-0"
+                className="w-14 h-14 rounded-2xl ring-2 ring-indigo-500/20 shadow-xs shrink-0"
               />
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-1.5">

@@ -13,6 +13,7 @@ import {
   ChevronLeft
 } from 'lucide-react';
 import { User } from '../types';
+import { ImageWithSkeleton } from './MediaWithSkeleton';
 
 interface AccountMenuModalProps {
   isOpen: boolean;
@@ -59,10 +60,11 @@ export const AccountMenuModal: React.FC<AccountMenuModalProps> = ({
           title="انقر لفتح الملف الشخصي وتعديل الحساب"
         >
           <div className="relative shrink-0">
-            <img
+            <ImageWithSkeleton
               src={getSafeMediaUrl(currentUser.avatar)}
               alt={currentUser.displayName}
-              className="w-14 h-14 rounded-2xl object-cover ring-2 ring-indigo-500/30 shadow-md shrink-0 group-hover:scale-105 transition"
+              className="w-14 h-14 rounded-2xl ring-2 ring-indigo-500/30 shadow-md shrink-0"
+              mediaClassName="object-cover group-hover:scale-105 transition"
             />
             <div className="absolute -bottom-1 -left-1 p-1 bg-indigo-600 text-white rounded-lg opacity-0 group-hover:opacity-100 transition shadow-xs text-[10px]">
               ✏️

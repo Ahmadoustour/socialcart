@@ -9,6 +9,9 @@ import {
   LogIn
 } from 'lucide-react';
 import { User } from '../types';
+import { getSafeMediaUrl } from '../utils/urlUtils';
+import { Skeleton } from './Skeleton';
+import { ImageWithSkeleton } from './MediaWithSkeleton';
 
 interface BottomNavBarProps {
   activeSection: 'social' | 'market';
@@ -23,6 +26,7 @@ interface BottomNavBarProps {
   currentUser: User;
   onOpenAccountMenu: () => void;
   onOpenAuthModal: () => void;
+  isAuthLoading?: boolean;
 }
 
 export const BottomNavBar: React.FC<BottomNavBarProps> = ({
@@ -37,7 +41,8 @@ export const BottomNavBar: React.FC<BottomNavBarProps> = ({
   isLoggedIn,
   currentUser,
   onOpenAccountMenu,
-  onOpenAuthModal
+  onOpenAuthModal,
+  isAuthLoading = false
 }) => {
   const marketUnread = unreadMarketMessagesCount !== undefined ? unreadMarketMessagesCount : unreadMessagesCount;
   return (
@@ -115,7 +120,12 @@ export const BottomNavBar: React.FC<BottomNavBarProps> = ({
             </button>
 
             {/* 4. Account / Profile */}
-            {isLoggedIn ? (
+            {isAuthLoading ? (
+              <div aria-busy="true" className="flex flex-col items-center justify-center flex-1 py-1.5 gap-1">
+                <Skeleton className="w-6 h-6 rounded-full" />
+                <Skeleton className="h-2.5 w-8 rounded-full" />
+              </div>
+            ) : isLoggedIn ? (
               <button
                 onClick={() => onSelectTab('profile')}
                 className={`flex flex-col items-center justify-center flex-1 py-1.5 transition select-none ${
@@ -124,10 +134,10 @@ export const BottomNavBar: React.FC<BottomNavBarProps> = ({
                     : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
                 }`}
               >
-                <img
-                  src={currentUser.avatar}
+                <ImageWithSkeleton
+                  src={getSafeMediaUrl(currentUser.avatar)}
                   alt={currentUser.displayName}
-                  className={`w-6 h-6 rounded-full object-cover ring-2 transition-transform ${
+                  className={`w-6 h-6 rounded-full ring-2 transition-transform shrink-0 ${
                     activeTab === 'profile'
                       ? 'ring-indigo-600 scale-110'
                       : 'ring-transparent hover:ring-slate-300'
@@ -262,7 +272,12 @@ export const BottomNavBar: React.FC<BottomNavBarProps> = ({
             </button>
 
             {/* 6. Profile / الملف (Requires Login) */}
-            {isLoggedIn ? (
+            {isAuthLoading ? (
+              <div aria-busy="true" className="flex flex-col items-center justify-center flex-1 py-1.5 gap-1">
+                <Skeleton className="w-6 h-6 rounded-full" />
+                <Skeleton className="h-2.5 w-8 rounded-full" />
+              </div>
+            ) : isLoggedIn ? (
               <button
                 onClick={() => onSelectTab('profile')}
                 className={`flex flex-col items-center justify-center flex-1 py-1.5 transition select-none ${
@@ -271,10 +286,10 @@ export const BottomNavBar: React.FC<BottomNavBarProps> = ({
                     : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
                 }`}
               >
-                <img
-                  src={currentUser.avatar}
+                <ImageWithSkeleton
+                  src={getSafeMediaUrl(currentUser.avatar)}
                   alt={currentUser.displayName}
-                  className={`w-6 h-6 rounded-full object-cover ring-2 transition-transform ${
+                  className={`w-6 h-6 rounded-full ring-2 transition-transform shrink-0 ${
                     activeTab === 'profile'
                       ? 'ring-emerald-600 scale-110'
                       : 'ring-transparent hover:ring-slate-300'

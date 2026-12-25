@@ -352,6 +352,23 @@ export default function App() {
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [isAccountMenuOpen, setIsAccountMenuOpen] = useState(false);
 
+  // Explicit initial remote loading flags (never stuck true on error/abort)
+  const [isAuthLoading, setIsAuthLoading] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('socialcart_user');
+      if (!saved) return false;
+      const u = JSON.parse(saved);
+      return Boolean(u && u.id && u.id !== 'guest' && localStorage.getItem('socialcart_logged_in') === 'true');
+    } catch {
+      return false;
+    }
+  });
+  const [isPostsLoading, setIsPostsLoading] = useState<boolean>(true);
+  const [isProductsLoading, setIsProductsLoading] = useState<boolean>(true);
+  const [isConversationsLoading, setIsConversationsLoading] = useState<boolean>(false);
+  const [isOrdersLoading, setIsOrdersLoading] = useState<boolean>(false);
+  const [isCartLoading, setIsCartLoading] = useState<boolean>(false);
+
   // Collect all known usernames and emails for strict registration uniqueness validation
   const allRegisteredUsernames = useMemo(() => {
     const list: string[] = [];
@@ -553,43 +570,55 @@ export default function App() {
         const epochAtStart = cartMutationEpochRef.current;
         const syncEpochAtStart = sessionEpochRef.current;
 
-        fetchRemoteCart(currentId, getActiveSyncSignal()).then(({ items: remoteCart, authoritative }) => {
-          if (cancelled || cartMutationEpochRef.current !== epochAtStart || sessionEpochRef.current !== syncEpochAtStart) return;
-          const baseCart = authoritative ? remoteCart : localUserCart;
-          const mergedCart = [...baseCart];
-          guestCart.forEach(gItem => {
-            const existingIdx = mergedCart.findIndex(i => i.product.id === gItem.product.id);
-            if (existingIdx >= 0) {
-              mergedCart[existingIdx] = {
-                ...mergedCart[existingIdx],
-                quantity: mergedCart[existingIdx].quantity + gItem.quantity
-              };
-            } else {
-              mergedCart.push(gItem);
+        setIsCartLoading(true);
+        fetchRemoteCart(currentId, getActiveSyncSignal())
+          .then(({ items: remoteCart, authoritative }) => {
+            if (cancelled || cartMutationEpochRef.current !== epochAtStart || sessionEpochRef.current !== syncEpochAtStart) return;
+            const baseCart = authoritative ? remoteCart : localUserCart;
+            const mergedCart = [...baseCart];
+            guestCart.forEach(gItem => {
+              const existingIdx = mergedCart.findIndex(i => i.product.id === gItem.product.id);
+              if (existingIdx >= 0) {
+                mergedCart[existingIdx] = {
+                  ...mergedCart[existingIdx],
+                  quantity: mergedCart[existingIdx].quantity + gItem.quantity
+                };
+              } else {
+                mergedCart.push(gItem);
+              }
+            });
+            setCartItems(mergedCart);
+            localStorage.setItem(getUserStorageKey('socialcart_cart', currentId), JSON.stringify(mergedCart));
+            localStorage.removeItem(getUserStorageKey('socialcart_cart', 'guest'));
+            cartSyncedUserIdRef.current = currentId;
+            if (guestCart.length > 0 || !authoritative) {
+              saveRemoteCart(currentId, mergedCart, getActiveSyncSignal());
             }
+          })
+          .finally(() => {
+            if (!cancelled) setIsCartLoading(false);
           });
-          setCartItems(mergedCart);
-          localStorage.setItem(getUserStorageKey('socialcart_cart', currentId), JSON.stringify(mergedCart));
-          localStorage.removeItem(getUserStorageKey('socialcart_cart', 'guest'));
-          cartSyncedUserIdRef.current = currentId;
-          if (guestCart.length > 0 || !authoritative) {
-            saveRemoteCart(currentId, mergedCart, getActiveSyncSignal());
-          }
-        });
       } else {
         cartSyncedUserIdRef.current = null;
         setCartItems(loadUserCart(currentId));
         if (currentId !== 'guest') {
           const epochAtStart = cartMutationEpochRef.current;
           const syncEpochAtStart = sessionEpochRef.current;
-          fetchRemoteCart(currentId, getActiveSyncSignal()).then(({ items: remoteCart, authoritative }) => {
-            if (cancelled || cartMutationEpochRef.current !== epochAtStart || sessionEpochRef.current !== syncEpochAtStart) return;
-            if (authoritative) {
-              setCartItems(remoteCart);
-              localStorage.setItem(getUserStorageKey('socialcart_cart', currentId), JSON.stringify(remoteCart));
-            }
-            cartSyncedUserIdRef.current = currentId;
-          });
+          setIsCartLoading(true);
+          fetchRemoteCart(currentId, getActiveSyncSignal())
+            .then(({ items: remoteCart, authoritative }) => {
+              if (cancelled || cartMutationEpochRef.current !== epochAtStart || sessionEpochRef.current !== syncEpochAtStart) return;
+              if (authoritative) {
+                setCartItems(remoteCart);
+                localStorage.setItem(getUserStorageKey('socialcart_cart', currentId), JSON.stringify(remoteCart));
+              }
+              cartSyncedUserIdRef.current = currentId;
+            })
+            .finally(() => {
+              if (!cancelled) setIsCartLoading(false);
+            });
+        } else {
+          setIsCartLoading(false);
         }
       }
 
@@ -614,20 +643,26 @@ export default function App() {
       // Initial mount while already logged in: sync cart from server
       const epochAtStart = cartMutationEpochRef.current;
       const syncEpochAtStart = sessionEpochRef.current;
-      fetchRemoteCart(currentId, getActiveSyncSignal()).then(({ items: remoteCart, authoritative }) => {
-        if (cancelled || cartMutationEpochRef.current !== epochAtStart || sessionEpochRef.current !== syncEpochAtStart) return;
-        if (authoritative) {
-          setCartItems(remoteCart);
-          localStorage.setItem(getUserStorageKey('socialcart_cart', currentId), JSON.stringify(remoteCart));
-        }
-        cartSyncedUserIdRef.current = currentId;
-      });
+      setIsCartLoading(true);
+      fetchRemoteCart(currentId, getActiveSyncSignal())
+        .then(({ items: remoteCart, authoritative }) => {
+          if (cancelled || cartMutationEpochRef.current !== epochAtStart || sessionEpochRef.current !== syncEpochAtStart) return;
+          if (authoritative) {
+            setCartItems(remoteCart);
+            localStorage.setItem(getUserStorageKey('socialcart_cart', currentId), JSON.stringify(remoteCart));
+          }
+          cartSyncedUserIdRef.current = currentId;
+        })
+        .finally(() => {
+          if (!cancelled) setIsCartLoading(false);
+        });
     }
 
     return () => {
       cancelled = true;
+      setIsCartLoading(false);
     };
-  }, [currentUser.id, currentUser.username, currentUser.email]);
+  }, [currentUser.id]);
 
   // Save per-user changes to storage (strictly scoped to current user ID)
   useEffect(() => {
@@ -794,17 +829,24 @@ export default function App() {
 
   // 1. Real-time Subscription and Remote Synchronization for Posts
   useEffect(() => {
-    fetchRemotePostsWithStatus().then(({ posts: remotePosts, authoritative }) => {
-      if (authoritative || remotePosts.length > 0) {
-        setPosts(prev => mergePostLists(prev, remotePosts, currentUserRef.current, {
-          ...getMergePostOptions(),
-          isAuthoritativeSnapshot: authoritative
-        }));
-      }
-    });
+    let active = true;
+    fetchRemotePostsWithStatus()
+      .then(({ posts: remotePosts, authoritative }) => {
+        if (!active) return;
+        if (authoritative || remotePosts.length > 0) {
+          setPosts(prev => mergePostLists(prev, remotePosts, currentUserRef.current, {
+            ...getMergePostOptions(),
+            isAuthoritativeSnapshot: authoritative
+          }));
+        }
+      })
+      .finally(() => {
+        if (active) setIsPostsLoading(false);
+      });
 
     const unsubPosts = subscribeToRemotePosts((updatedPosts, isAuthoritative) => {
       if (Array.isArray(updatedPosts) && (isAuthoritative || updatedPosts.length > 0)) {
+        if (active) setIsPostsLoading(false);
         setPosts(prev => mergePostLists(prev, updatedPosts, currentUserRef.current, {
           ...getMergePostOptions(),
           isAuthoritativeSnapshot: Boolean(isAuthoritative)
@@ -812,7 +854,10 @@ export default function App() {
       }
     });
 
-    return () => unsubPosts();
+    return () => {
+      active = false;
+      unsubPosts();
+    };
   }, [getMergePostOptions]);
 
   // 2. Real-time Subscription and Remote Synchronization for Products
@@ -871,27 +916,45 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    fetchRemoteProductsWithStatus().then(({ products: remoteProducts, authoritative }) => {
-      if (authoritative || remoteProducts.length > 0) {
-        setProducts(prev => mergeProductLists(prev, remoteProducts, authoritative));
-      }
-    });
+    let active = true;
+    fetchRemoteProductsWithStatus()
+      .then(({ products: remoteProducts, authoritative }) => {
+        if (!active) return;
+        if (authoritative || remoteProducts.length > 0) {
+          setProducts(prev => mergeProductLists(prev, remoteProducts, authoritative));
+        }
+      })
+      .finally(() => {
+        if (active) setIsProductsLoading(false);
+      });
 
     const unsubProducts = subscribeToRemoteProducts((updatedProducts, isAuthoritative) => {
       if (Array.isArray(updatedProducts) && (isAuthoritative || updatedProducts.length > 0)) {
+        if (active) setIsProductsLoading(false);
         setProducts(prev => mergeProductLists(prev, updatedProducts, Boolean(isAuthoritative)));
       }
     });
 
-    return () => unsubProducts();
+    return () => {
+      active = false;
+      unsubProducts();
+    };
   }, [mergeProductLists]);
 
   // 3. Real-time Subscription and Cross-Browser Sync for Conversations & Inquiries
   useEffect(() => {
-    if (!currentUser.id || currentUser.id === 'guest') return;
+    if (!currentUser.id || currentUser.id === 'guest') {
+      setIsConversationsLoading(false);
+      return;
+    }
 
-    fetchRemoteConversations(currentUser.id, currentUser.username).then(remoteConvs => {
-      if (Array.isArray(remoteConvs) && remoteConvs.length > 0) {
+    let active = true;
+    const syncUsername = currentUserRef.current.username;
+    setIsConversationsLoading(true);
+    fetchRemoteConversations(currentUser.id, syncUsername)
+      .then(remoteConvs => {
+        if (!active) return;
+        if (Array.isArray(remoteConvs) && remoteConvs.length > 0) {
         setConversations(prev => {
           const map = new Map<string, Conversation>();
           prev.forEach(c => { if (c && c.id) map.set(c.id, c); });
@@ -932,9 +995,12 @@ export default function App() {
           return result;
         });
       }
-    });
+      })
+      .finally(() => {
+        if (active) setIsConversationsLoading(false);
+      });
 
-    const unsubConvs = subscribeToRemoteConversations(currentUser.id, currentUser.username, updatedConvs => {
+    const unsubConvs = subscribeToRemoteConversations(currentUser.id, syncUsername, updatedConvs => {
       if (Array.isArray(updatedConvs)) {
         setConversations(prev => {
           const map = new Map<string, Conversation>();
@@ -978,25 +1044,42 @@ export default function App() {
       }
     });
 
-    return () => unsubConvs();
-  }, [currentUser.id, currentUser.username]);
+    return () => {
+      active = false;
+      setIsConversationsLoading(false);
+      unsubConvs();
+    };
+  }, [currentUser.id]);
 
   // 4. Remote Persistence for User Orders (strict buyerId isolation)
   useEffect(() => {
     if (currentUser.id && currentUser.id !== 'guest') {
-      fetchRemoteOrders(currentUser.id).then(remoteOrders => {
-        if (Array.isArray(remoteOrders) && remoteOrders.length > 0) {
-          setOrders(prev => {
-            const map = new Map<string, Order>();
-            remoteOrders.forEach(o => { if (o && o.id) map.set(o.id, o); });
-            prev.forEach(o => { if (o && o.id && !map.has(o.id)) map.set(o.id, o); });
-            const combined = Array.from(map.values());
-            const key = getUserStorageKey('socialcart_orders', currentUser.id);
-            localStorage.setItem(key, JSON.stringify(combined));
-            return combined;
-          });
-        }
-      });
+      let active = true;
+      setIsOrdersLoading(true);
+      fetchRemoteOrders(currentUser.id)
+        .then(remoteOrders => {
+          if (!active) return;
+          if (Array.isArray(remoteOrders) && remoteOrders.length > 0) {
+            setOrders(prev => {
+              const map = new Map<string, Order>();
+              remoteOrders.forEach(o => { if (o && o.id) map.set(o.id, o); });
+              prev.forEach(o => { if (o && o.id && !map.has(o.id)) map.set(o.id, o); });
+              const combined = Array.from(map.values());
+              const key = getUserStorageKey('socialcart_orders', currentUser.id);
+              localStorage.setItem(key, JSON.stringify(combined));
+              return combined;
+            });
+          }
+        })
+        .finally(() => {
+          if (active) setIsOrdersLoading(false);
+        });
+      return () => {
+        active = false;
+        setIsOrdersLoading(false);
+      };
+    } else {
+      setIsOrdersLoading(false);
     }
   }, [currentUser.id]);
 
@@ -1107,7 +1190,10 @@ export default function App() {
   useEffect(() => {
     const checkServerSessionStatus = () => {
       const savedUserStr = localStorage.getItem('socialcart_user');
-      if (!savedUserStr) return;
+      if (!savedUserStr) {
+        setIsAuthLoading(false);
+        return;
+      }
       try {
         const u = JSON.parse(savedUserStr);
         if (u && u.id && u.id !== 'guest') {
@@ -1178,9 +1264,14 @@ export default function App() {
             })
             .finally(() => {
               sessionCheckInFlightRef.current = false;
+              setIsAuthLoading(false);
             });
+        } else {
+          setIsAuthLoading(false);
         }
-      } catch {}
+      } catch {
+        setIsAuthLoading(false);
+      }
     };
 
     checkServerSessionStatus();
@@ -3033,6 +3124,7 @@ export default function App() {
         onSelectTab={handleSelectTab}
         currentUser={currentUser}
         isLoggedIn={isLoggedIn}
+        isAuthLoading={isAuthLoading}
         onOpenAuthModal={() => setIsAuthModalOpen(true)}
         onOpenAccountMenu={() => setIsAccountMenuOpen(true)}
         onLogout={handleLogout}
@@ -3073,6 +3165,7 @@ export default function App() {
           <SocialFeed
             posts={posts}
             currentUser={currentUser}
+            isLoading={isPostsLoading}
             onLikePost={(id) => {
               if (!isLoggedIn) {
                 setIsAuthModalOpen(true);
@@ -3107,6 +3200,7 @@ export default function App() {
           <Marketplace
             products={products}
             currentUser={currentUser}
+            isLoading={isProductsLoading}
             onAddToCart={(prod) => {
               if (!isLoggedIn) {
                 setIsAuthModalOpen(true);
@@ -3143,6 +3237,7 @@ export default function App() {
               conversations={conversations}
               currentUser={currentUser}
               mode={activeSection}
+              isLoading={isConversationsLoading}
               onSendMessage={handleSendMessage}
               onStartNewConversation={handleStartNewConversation}
               initialActiveConvId={(activeSection === 'market' ? selectedMarketConvId : selectedSocialConvId) || undefined}
@@ -3208,6 +3303,7 @@ export default function App() {
           isLoggedIn ? (
             <CartView
               cartItems={cartItems}
+              isLoading={isCartLoading}
               onUpdateQuantity={handleUpdateCartQuantity}
               onRemoveItem={handleRemoveFromCart}
               onProceedToCheckout={handleProceedFromCart}
@@ -3253,6 +3349,7 @@ export default function App() {
           isLoggedIn ? (
             <PurchasesView
               orders={orders.filter(o => o && o.buyerId === currentUser.id && !o.buyerDeleted)}
+              isLoading={isOrdersLoading}
               onDownloadFile={handleDownloadFile}
               onRateSeller={(order) => setReviewOrderTarget(order)}
               onRequestRefund={(order) => {
@@ -3309,6 +3406,8 @@ export default function App() {
               posts={posts}
               products={products}
               orders={orders}
+              isPostsLoading={isPostsLoading}
+              isProductsLoading={isProductsLoading}
               onDeletePost={handleDeletePost}
               onDeleteProduct={handleDeleteProduct}
               onOpenCreatePost={() => setIsCreatePostOpen(true)}
@@ -3372,6 +3471,7 @@ export default function App() {
           else setIsCreateProductOpen(true);
         }}
         isLoggedIn={isLoggedIn}
+        isAuthLoading={isAuthLoading}
         currentUser={currentUser}
         onOpenAccountMenu={() => setIsAccountMenuOpen(true)}
         onOpenAuthModal={() => setIsAuthModalOpen(true)}
@@ -3428,6 +3528,7 @@ export default function App() {
         currentUser={currentUser}
         onDeleteReview={handleDeleteReview}
         onOpenDirectChat={handleOpenDirectChat}
+        isLoading={isProductsLoading}
       />
 
       {/* 7. Authentication Modal (Firebase Login / Register / Google Auth) */}

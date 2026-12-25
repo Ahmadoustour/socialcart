@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { getSafeMediaUrl } from '../utils/urlUtils';
+import { getSafeMediaUrl, getSafeVideoPreviewUrl } from '../utils/urlUtils';
 import { 
   X, 
   Tag, 
@@ -16,6 +16,7 @@ import {
 import { MediaItem } from '../types';
 import { scanUrlOrFile, scanUrlLive, scanContentLive } from '../utils/security';
 import { generateEntityId } from '../utils/idUtils';
+import { ImageWithSkeleton, VideoWithSkeleton } from './MediaWithSkeleton';
 
 interface CreateProductModalProps {
   isOpen: boolean;
@@ -312,9 +313,16 @@ export const CreateProductModal: React.FC<CreateProductModalProps> = ({ isOpen, 
                 {mediaList.map((item) => (
                   <div key={item.id} className="relative group rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 aspect-video bg-black">
                     {item.type === 'video' ? (
-                      <video src={getSafeMediaUrl(item.url)} className="w-full h-full object-cover" />
+                      <VideoWithSkeleton
+                        src={getSafeVideoPreviewUrl(item.url)}
+                        preload="metadata"
+                        muted
+                        playsInline
+                        className="w-full h-full"
+                        skeletonClassName="bg-slate-800/80"
+                      />
                     ) : (
-                      <img src={getSafeMediaUrl(item.url)} alt="" className="w-full h-full object-cover" />
+                      <ImageWithSkeleton src={getSafeMediaUrl(item.url)} alt="" className="w-full h-full" skeletonClassName="bg-slate-800/80" />
                     )}
                     <span className="absolute bottom-1 right-1 text-[9px] bg-slate-900/80 text-white px-1.5 py-0.5 rounded font-bold">
                       {item.type === 'video' ? 'فيديو' : 'صورة'}

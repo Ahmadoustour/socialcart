@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { getSafeMediaUrl } from '../utils/urlUtils';
+import { getSafeMediaUrl, getSafeVideoPreviewUrl } from '../utils/urlUtils';
 import { generateEntityId } from '../utils/idUtils';
 import { 
   Search, 
@@ -24,6 +24,8 @@ import {
 import { Product, User, MediaItem } from '../types';
 import { MediaLightboxModal } from './MediaLightboxModal';
 import { formatRelativeTime } from '../utils/dateUtils';
+import { ProductCardSkeleton } from './Skeleton';
+import { ImageWithSkeleton, VideoWithSkeleton } from './MediaWithSkeleton';
 
 interface MarketplaceProps {
   products: Product[];
@@ -34,6 +36,7 @@ interface MarketplaceProps {
   onOpenReportModal: (targetType: 'post' | 'product', targetId: string, targetName: string) => void;
   onOpenDirectChat: (username: string, displayName: string, avatar: string, productTitle?: string, targetUserId?: string) => void;
   onViewProductReviews: (product: Product) => void;
+  isLoading?: boolean;
 }
 
 export const Marketplace: React.FC<MarketplaceProps> = ({
@@ -44,7 +47,8 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
   onOpenSellModal,
   onOpenReportModal,
   onOpenDirectChat,
-  onViewProductReviews
+  onViewProductReviews,
+  isLoading = false
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('الكل');
@@ -197,7 +201,13 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
       </div>
 
       {/* Products Grid */}
-      {filteredProducts.length === 0 ? (
+      {isLoading && products.length === 0 ? (
+        <div aria-busy="true" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-6">
+          {Array.from({ length: 6 }).map((_, idx) => (
+            <ProductCardSkeleton key={idx} />
+          ))}
+        </div>
+      ) : filteredProducts.length === 0 ? (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-8 sm:p-12 text-center space-y-4 shadow-sm">
           <div className="w-16 h-16 mx-auto rounded-2xl bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
             <ShoppingCart className="w-8 h-8" />
@@ -257,24 +267,25 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
                 >
                   {mainMedia?.type === 'video' || isVideoUrl(mainMedia?.url || '') ? (
                     <div className="w-full h-full relative bg-slate-950">
-                      <video
-                        src={`${getSafeMediaUrl(mainMedia?.url)}#t=0.001`}
+                      <VideoWithSkeleton
+                        src={getSafeVideoPreviewUrl(mainMedia?.url)}
                         preload="metadata"
                         muted
                         playsInline
-                        className="w-full h-full object-cover"
+                        className="w-full h-full"
                       />
-                      <div className="absolute inset-0 bg-black/25 flex items-center justify-center group-hover/cover:bg-black/35 transition">
+                      <div className="absolute inset-0 bg-black/25 flex items-center justify-center group-hover/cover:bg-black/35 transition pointer-events-none">
                         <div className="w-10 h-10 rounded-full bg-slate-900/80 backdrop-blur-md text-white flex items-center justify-center shadow-lg border border-white/20 group-hover/cover:scale-110 transition">
                           <Play className="w-4 h-4 fill-white translate-x-0.5" />
                         </div>
                       </div>
                     </div>
                   ) : (
-                    <img
+                    <ImageWithSkeleton
                       src={getSafeMediaUrl(mainMedia?.url, 'https://images.unsplash.com/photo-1551288049-bebda4e38f71?w=800&auto=format&fit=crop&q=80')}
                       alt={product.title}
-                      className="w-full h-full object-cover group-hover/cover:scale-105 transition duration-300"
+                      className="w-full h-full"
+                      mediaClassName="object-cover group-hover/cover:scale-105 transition duration-300"
                     />
                   )}
 
@@ -329,10 +340,10 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
                       className="flex items-center gap-2 cursor-pointer group/seller"
                       title="مراسلة البائع والاستفسار"
                     >
-                      <img
+                      <ImageWithSkeleton
                         src={getSafeMediaUrl(product.seller?.avatar, 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80')}
                         alt={product.seller?.displayName || 'بائع'}
-                        className="w-7 h-7 rounded-lg object-cover ring-1 ring-slate-200 dark:ring-slate-700"
+                        className="w-7 h-7 rounded-lg ring-1 ring-slate-200 dark:ring-slate-700 shrink-0"
                       />
                       <div>
                         <div className="flex items-center gap-1">

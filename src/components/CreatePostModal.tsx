@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { getSafeMediaUrl } from '../utils/urlUtils';
+import { getSafeMediaUrl, getSafeVideoPreviewUrl } from '../utils/urlUtils';
 import { 
   X, 
   Image as ImageIcon, 
@@ -14,6 +14,7 @@ import {
 import { MediaItem } from '../types';
 import { scanUrlOrFile, scanUrlLive, scanContentLive } from '../utils/security';
 import { generateEntityId } from '../utils/idUtils';
+import { ImageWithSkeleton, VideoWithSkeleton } from './MediaWithSkeleton';
 
 interface CreatePostModalProps {
   isOpen: boolean;
@@ -263,9 +264,16 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({ isOpen, onClos
                 {mediaList.map((item) => (
                   <div key={item.id} className="relative group rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 aspect-video bg-black">
                     {item.type === 'video' ? (
-                      <video src={getSafeMediaUrl(item.url)} className="w-full h-full object-cover" />
+                      <VideoWithSkeleton
+                        src={getSafeVideoPreviewUrl(item.url)}
+                        preload="metadata"
+                        muted
+                        playsInline
+                        className="w-full h-full"
+                        skeletonClassName="bg-slate-800/80"
+                      />
                     ) : (
-                      <img src={getSafeMediaUrl(item.url)} alt="" className="w-full h-full object-cover" />
+                      <ImageWithSkeleton src={getSafeMediaUrl(item.url)} alt="" className="w-full h-full" skeletonClassName="bg-slate-800/80" />
                     )}
                     
                     {/* Badge */}

@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { getSafeMediaUrl } from '../utils/urlUtils';
+import { getSafeMediaUrl, getSafeVideoPreviewUrl } from '../utils/urlUtils';
 import { 
   Search, 
   Send, 
@@ -25,6 +25,8 @@ import { formatMessageTime, formatConversationTime } from '../utils/dateUtils';
 import { MediaLightboxModal } from './MediaLightboxModal';
 import { getConversationPartner, getConversationUnreadCount, isConversationDeleted, normalizeUsername } from '../utils/conversationUtils';
 import { generateEntityId } from '../utils/idUtils';
+import { ConversationRowSkeleton, ChatMessageSkeleton } from './Skeleton';
+import { ImageWithSkeleton, VideoWithSkeleton } from './MediaWithSkeleton';
 
 export { getConversationPartner };
 
@@ -44,6 +46,7 @@ interface MessagesHubProps {
   onToggleUnread?: (conversationId: string) => void;
   onNavigateToMarket?: () => void;
   onNavigateToFeed?: () => void;
+  isLoading?: boolean;
 }
 
 export const MessagesHub: React.FC<MessagesHubProps> = ({
@@ -60,7 +63,8 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
   onDeleteConversation,
   onToggleUnread,
   onNavigateToMarket,
-  onNavigateToFeed
+  onNavigateToFeed,
+  isLoading = false
 }) => {
   const isMarket = mode === 'market';
   // Strictly filter conversations by the current mode ONLY using useMemo
@@ -471,7 +475,15 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
 
           {/* Conversations List */}
           <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/60 p-2 space-y-1">
-            {filteredConversations.length === 0 ? (
+            {isLoading && modeConversations.length === 0 ? (
+              <div aria-busy="true" className="space-y-1 p-1">
+                <ConversationRowSkeleton />
+                <ConversationRowSkeleton />
+                <ConversationRowSkeleton />
+                <ConversationRowSkeleton />
+                <ConversationRowSkeleton />
+              </div>
+            ) : filteredConversations.length === 0 ? (
               <div className="text-center py-16 px-4 space-y-3">
                 <div className={`w-12 h-12 mx-auto rounded-2xl flex items-center justify-center ${
                   isMarket ? 'bg-emerald-50 text-emerald-600 dark:bg-emerald-950/40 dark:text-emerald-400' : 'bg-indigo-50 text-indigo-600 dark:bg-indigo-950/40 dark:text-indigo-400'
@@ -561,10 +573,10 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                   >
                     {/* Avatar */}
                     <div className="relative shrink-0">
-                      <img
+                      <ImageWithSkeleton
                         src={getSafeMediaUrl(partner.avatar)}
                         alt={partner.displayName}
-                        className="w-11 h-11 rounded-xl object-cover ring-1 ring-slate-200 dark:ring-slate-700"
+                        className="w-11 h-11 rounded-xl ring-1 ring-slate-200 dark:ring-slate-700"
                       />
                       {hasUnread && (
                         <span
@@ -717,10 +729,10 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                     <span>الرجوع</span>
                   </button>
 
-                  <img
+                  <ImageWithSkeleton
                     src={getSafeMediaUrl(activePartner.avatar)}
                     alt={activePartner.displayName}
-                    className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl object-cover ring-1 ring-slate-200 dark:ring-slate-700 shrink-0"
+                    className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl ring-1 ring-slate-200 dark:ring-slate-700 shrink-0"
                   />
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5 truncate">
@@ -830,6 +842,14 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                     .slice()
                     .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
 
+                  if (isLoading && sortedChatMessages.length === 0) {
+                    return (
+                      <div aria-busy="true">
+                        <ChatMessageSkeleton />
+                      </div>
+                    );
+                  }
+
                   if (sortedChatMessages.length === 0) {
                     return (
                       <div className="h-full min-h-[260px] flex flex-col items-center justify-center text-center p-6 my-auto text-slate-400">
@@ -881,10 +901,10 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                           isMsgMe ? 'mr-auto flex-row-reverse' : 'ml-auto'
                         }`}
                       >
-                        <img
+                        <ImageWithSkeleton
                           src={getSafeMediaUrl(bubbleAvatar)}
                           alt={bubbleUsername}
-                          className="w-7 h-7 rounded-lg object-cover ring-1 ring-slate-200 dark:ring-slate-700 mt-0.5 shrink-0"
+                          className="w-7 h-7 rounded-lg ring-1 ring-slate-200 dark:ring-slate-700 mt-0.5 shrink-0"
                         />
 
                         <div className="space-y-1 max-w-full">
@@ -920,31 +940,36 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                                       );
                                     }}
                                   >
-                                    {m.type === 'video' ? (
-                                      <div className="relative bg-black group/vid">
-                                        <video 
-                                          src={getSafeMediaUrl(m.url)} 
-                                          className="w-full max-h-56 rounded-lg bg-black object-contain pointer-events-none" 
-                                          preload="metadata"
-                                        />
-                                        <div className="absolute inset-0 bg-black/35 flex items-center justify-center transition-all group-hover:bg-black/55">
-                                          <div className="w-11 h-11 rounded-full bg-white/90 text-slate-900 flex items-center justify-center shadow-lg transition-transform group-hover:scale-110">
-                                            <Play className="w-5 h-5 fill-slate-900 text-slate-900 mr-0.5" />
+                                      {m.type === 'video' ? (
+                                        <div className="relative bg-black group/vid">
+                                          <VideoWithSkeleton 
+                                            src={getSafeMediaUrl(m.url)} 
+                                            className="w-full max-h-56 rounded-lg bg-black pointer-events-none"
+                                            loadingClassName="min-h-[120px]"
+                                            mediaClassName="h-auto max-h-56 object-contain pointer-events-none"
+                                            skeletonClassName="bg-slate-800/80"
+                                            preload="metadata"
+                                          />
+                                          <div className="absolute inset-0 bg-black/35 flex items-center justify-center transition-all group-hover:bg-black/55">
+                                            <div className="w-11 h-11 rounded-full bg-white/90 text-slate-900 flex items-center justify-center shadow-lg transition-transform group-hover:scale-110">
+                                              <Play className="w-5 h-5 fill-slate-900 text-slate-900 mr-0.5" />
+                                            </div>
+                                          </div>
+                                          <div className="absolute bottom-2 left-2 bg-black/75 text-white text-[10px] px-2 py-0.5 rounded-md flex items-center gap-1 backdrop-blur-xs font-medium">
+                                            <Maximize2 className="w-3 h-3" />
+                                            <span>تشغيل وتكبير الفيديو</span>
                                           </div>
                                         </div>
-                                        <div className="absolute bottom-2 left-2 bg-black/75 text-white text-[10px] px-2 py-0.5 rounded-md flex items-center gap-1 backdrop-blur-xs font-medium">
-                                          <Maximize2 className="w-3 h-3" />
-                                          <span>تشغيل وتكبير الفيديو</span>
-                                        </div>
-                                      </div>
-                                    ) : (
-                                      <div className="relative group/img overflow-hidden">
-                                        <img 
-                                          src={getSafeMediaUrl(m.url)} 
-                                          alt="" 
-                                          className="w-full max-h-56 object-cover rounded-lg transition-transform duration-200 group-hover:scale-105" 
-                                          loading="lazy"
-                                        />
+                                      ) : (
+                                        <div className="relative group/img overflow-hidden">
+                                          <ImageWithSkeleton 
+                                            src={getSafeMediaUrl(m.url)} 
+                                            alt="" 
+                                            className="w-full max-h-56 rounded-lg"
+                                            loadingClassName="min-h-[120px]"
+                                            mediaClassName="h-auto max-h-56 object-cover rounded-lg transition-transform duration-200 group-hover:scale-105"
+                                            loading="lazy"
+                                          />
                                         <div className="absolute inset-0 bg-black/0 group-hover:bg-black/25 transition-all flex items-center justify-center">
                                           <span className="opacity-0 group-hover:opacity-100 transition-opacity bg-black/75 text-white text-[10px] px-2.5 py-1 rounded-full flex items-center gap-1.5 shadow-md backdrop-blur-xs font-medium">
                                             <Maximize2 className="w-3 h-3" />
@@ -989,9 +1014,16 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                   {attachedMedia.map((m) => (
                     <div key={m.id} className="relative w-12 h-12 rounded-lg overflow-hidden border border-slate-300 dark:border-slate-600 bg-black">
                       {m.type === 'video' ? (
-                        <video src={getSafeMediaUrl(m.url)} className="w-full h-full object-cover" />
+                        <VideoWithSkeleton
+                          src={getSafeVideoPreviewUrl(m.url)}
+                          preload="metadata"
+                          muted
+                          playsInline
+                          className="w-full h-full"
+                          skeletonClassName="bg-slate-800/80"
+                        />
                       ) : (
-                        <img src={getSafeMediaUrl(m.url)} alt="" className="w-full h-full object-cover" />
+                        <ImageWithSkeleton src={getSafeMediaUrl(m.url)} alt="" className="w-full h-full" skeletonClassName="bg-slate-800/80" />
                       )}
                       <button
                         onClick={() => setAttachedMedia(prev => prev.filter(i => i.id !== m.id))}
