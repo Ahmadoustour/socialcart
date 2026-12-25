@@ -13,7 +13,9 @@
     "test:e2e": "node tests/social-e2e.mjs",
     "test:auth-audit": "node tests/auth-audit-e2e.mjs",
     "test:auth-full": "node tests/auth-security-full.mjs",
-    "test:account-deletion": "node tests/account-deletion-full-e2e.mjs"
+    "test:account-deletion": "node tests/account-deletion-full-e2e.mjs",
+    "test:images": "node tests/image-webp-avif.mjs",
+    "test:images:e2e": "node tests/image-webp-avif-e2e.mjs"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.1.14",

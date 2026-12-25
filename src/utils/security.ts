@@ -203,7 +203,14 @@ function hasDangerousFileExtension(lower: string): string | null {
 
 export function scanUrlOrFile(url: string): SecurityScanResult {
   const threats: string[] = [];
-  const lower = (url || '').normalize('NFKC').toLowerCase().trim();
+  const rawTrimmed = (url || '').trim();
+
+  // Fast path: valid raster base64 data URI (avoids expensive NFKC/phishing scans on large payloads)
+  if (/^data:image\/(png|jpeg|jpg|webp|avif|gif);base64,[a-z0-9+/=]+$/i.test(rawTrimmed)) {
+    return { isSafe: true, score: 100, threats: [], protocol: 'blob' };
+  }
+
+  const lower = rawTrimmed.normalize('NFKC').toLowerCase();
 
   // 1. Check protocol schemes
   let protocol: 'https' | 'http' | 'blob' | 'unknown' = 'unknown';
@@ -219,6 +226,9 @@ export function scanUrlOrFile(url: string): SecurityScanResult {
   if (lower.startsWith('javascript:')) {
     threats.push('تم حظر الرابط: يحتوي على بروتوكول javascript: غير مسموح.');
   }
+  if (lower.startsWith('data:image/svg+xml') || lower.startsWith('data:text/html')) {
+    threats.push('تم حظر نوع البيانات المضمنة (SVG/HTML) لأسباب أمنية.');
+  }
   if (lower.includes('<script') || lower.includes('javascript:') || lower.includes('onerror=') || lower.includes('onload=')) {
     threats.push('تم اكتشاف أوامر برمجية أو سكريبتات مشبوهة مدمجة داخل الوسائط أو الرابط.');
   }
@@ -233,7 +243,7 @@ export function scanUrlOrFile(url: string): SecurityScanResult {
   }
 
   // 4. Check for double extension spoofing (e.g. video.mp4.exe, image.png.bat)
-  if (/\.(mp4|webm|jpg|jpeg|png|gif|webp|svg|pdf)\.[a-z0-9]{2,4}(\?.*)?$/i.test(lower)) {
+  if (/\.(mp4|webm|jpg|jpeg|png|gif|webp|avif|svg|pdf)\.[a-z0-9]{2,4}(\?.*)?$/i.test(lower)) {
     threats.push('تم كشف محاولة تمويه خبيثة للملف (Double Extension Spoofing).');
   }
 

@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { MediaItem } from '../types';
 import { getSafeMediaUrl } from '../utils/urlUtils';
+import { getImageExtensionFromUrl } from '../utils/imageUtils';
 import { ImageWithSkeleton, VideoWithSkeleton } from './MediaWithSkeleton';
 
 interface MediaLightboxModalProps {
@@ -32,7 +33,7 @@ interface MediaLightboxModalProps {
 const isFileName = (str?: string) => {
   if (!str) return false;
   const trimmed = str.trim();
-  return /\.(jpg|jpeg|png|gif|webp|svg|bmp|mp4|mov|webm|avi|mkv|pdf|heic)$/i.test(trimmed) ||
+  return /\.(jpg|jpeg|png|gif|webp|avif|svg|bmp|mp4|mov|webm|avi|mkv|pdf|heic)$/i.test(trimmed) ||
     /^(image|img|video|vid|file|photo|screenshot|media|chat_med)[\d_.-]/i.test(trimmed);
 };
 
@@ -105,11 +106,16 @@ export const MediaLightboxModal: React.FC<MediaLightboxModalProps> = ({
   };
 
   const handleDownload = () => {
-    if (!currentMedia.url) return;
+    const safeUrl = getSafeMediaUrl(currentMedia.url);
+    if (!safeUrl) return;
+    const ext = getImageExtensionFromUrl(safeUrl, currentMedia.type === 'video' ? 'video' : 'image');
     const a = document.createElement('a');
-    a.href = currentMedia.url;
-    a.download = `media_${currentIndex + 1}.${currentMedia.type === 'video' ? 'mp4' : 'jpg'}`;
-    a.target = '_blank';
+    a.href = safeUrl;
+    a.download = `media_${currentIndex + 1}.${ext}`;
+    if (!safeUrl.startsWith('data:')) {
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+    }
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -202,15 +208,21 @@ export const MediaLightboxModal: React.FC<MediaLightboxModalProps> = ({
             <Download className="w-4 h-4" />
           </button>
 
-          <a
-            href={currentMedia.url}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="p-2 text-white/80 hover:text-white hover:bg-white/10 rounded-xl transition"
-            title="فتح في نافذة منفصلة"
-          >
-            <ExternalLink className="w-4 h-4" />
-          </a>
+          {(() => {
+            const safeExternalUrl = getSafeMediaUrl(currentMedia.url);
+            if (!safeExternalUrl || safeExternalUrl.startsWith('data:')) return null;
+            return (
+              <a
+                href={safeExternalUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="p-2 text-white/80 hover:text-white hover:bg-white/10 rounded-xl transition"
+                title="فتح في نافذة منفصلة"
+              >
+                <ExternalLink className="w-4 h-4" />
+              </a>
+            );
+          })()}
 
           {/* Close button */}
           <button

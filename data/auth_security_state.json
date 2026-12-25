@@ -10,17 +10,7 @@
   "botQuarantine": {},
   "botStrikes": {},
   "botVerifyFails": {},
-  "handshakes": {
-    "sc_hs_4opgN7LPEnLl2DFK1G5wIrzg2nGODDwG": {
-      "token": "sc_hs_4opgN7LPEnLl2DFK1G5wIrzg2nGODDwG",
-      "ip": "127.0.0.1",
-      "userAgent": "SmokeCheck/1.0",
-      "createdAt": 1798197084629,
-      "expiresAt": 1798197684629,
-      "usedChecks": 1,
-      "maxChecks": 25
-    }
-  },
+  "handshakes": {},
   "botChallenges": {},
   "botTokens": {}
 }

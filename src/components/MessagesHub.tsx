@@ -21,6 +21,12 @@ import {
 } from 'lucide-react';
 import { Conversation, User, MediaItem } from '../types';
 import { scanUrlOrFile } from '../utils/security';
+import {
+  ACCEPTED_MEDIA_TYPES,
+  compressImageToWebP,
+  isVideoFile,
+  readFileAsDataUrl,
+} from '../utils/imageUtils';
 import { formatMessageTime, formatConversationTime } from '../utils/dateUtils';
 import { MediaLightboxModal } from './MediaLightboxModal';
 import { getConversationPartner, getConversationUnreadCount, isConversationDeleted, normalizeUsername } from '../utils/conversationUtils';
@@ -92,6 +98,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
   
   // Media attachment state in chat
   const [attachedMedia, setAttachedMedia] = useState<MediaItem[]>([]);
+  const [isCompressingMedia, setIsCompressingMedia] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   
   // Controlled chat scrolling - NEVER force scroll whole page or yank user down when reading history
@@ -282,6 +289,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
   };
 
   const handleSend = () => {
+    if (isCompressingMedia) return;
     if (!messageInput.trim() && attachedMedia.length === 0) return;
     if (!activeConversation) return;
     if (isConversationDeleted(activeConversation)) return;
@@ -291,33 +299,40 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
     setAttachedMedia([]);
   };
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
 
     const scan = scanUrlOrFile(file.name);
     if (!scan.isSafe) {
       alert(`تحذير أمني: ${scan.threats.join(' - ')}`);
-      e.target.value = '';
       return;
     }
 
-    const isVid = file.type.startsWith('video');
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const result = event.target?.result as string;
-      if (result) {
-        const item: MediaItem = {
-          id: generateEntityId('chat_med'),
-          type: isVid ? 'video' : 'image',
-          url: result,
-          caption: ''
-        };
-        setAttachedMedia(prev => [...prev, item]);
-      }
-    };
-    reader.readAsDataURL(file);
-    e.target.value = '';
+    const isVid = isVideoFile(file);
+    setIsCompressingMedia(true);
+    try {
+      const result = isVid
+        ? await readFileAsDataUrl(file)
+        : (await compressImageToWebP(file, {
+            maxDimension: 1600,
+            quality: 0.8,
+            maxInputBytes: 10 * 1024 * 1024,
+            targetMaxOutputBytes: 350 * 1024,
+          })).dataUrl;
+      const item: MediaItem = {
+        id: generateEntityId('chat_med'),
+        type: isVid ? 'video' : 'image',
+        url: result,
+        caption: ''
+      };
+      setAttachedMedia(prev => [...prev, item]);
+    } catch (err: any) {
+      alert(err?.message || 'تعذر معالجة الملف المرفق.');
+    } finally {
+      setIsCompressingMedia(false);
+    }
   };
 
   const handleCreateNewChat = () => {
@@ -1050,18 +1065,20 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                   <input
                     ref={fileInputRef}
                     type="file"
-                    accept="image/*,video/*"
+                    accept={ACCEPTED_MEDIA_TYPES}
+                    disabled={isCompressingMedia}
                     onChange={handleFileUpload}
                     className="hidden"
                   />
 
                   <button
                     type="button"
+                    disabled={isCompressingMedia}
                     onClick={() => fileInputRef.current?.click()}
-                    className={`p-2 rounded-xl text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 transition ${
+                    className={`p-2 rounded-xl text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 transition disabled:opacity-50 ${
                       isMarket ? 'hover:text-emerald-600' : 'hover:text-indigo-600'
                     }`}
-                    title="اختيار صورة أو فيديو مباشرة من جهازك"
+                    title={isCompressingMedia ? 'جاري ضغط الصورة...' : 'اختيار صورة أو فيديو مباشرة من جهازك'}
                   >
                     <ImageIcon className="w-4 h-4" />
                   </button>
@@ -1083,7 +1100,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                   <button
                     data-testid="chat-send-btn"
                     onClick={handleSend}
-                    disabled={!messageInput.trim() && attachedMedia.length === 0}
+                    disabled={isCompressingMedia || (!messageInput.trim() && attachedMedia.length === 0)}
                     className={`text-white font-bold p-2.5 rounded-xl transition shadow-xs disabled:opacity-50 ${
                       isMarket
                         ? 'bg-emerald-600 hover:bg-emerald-700'

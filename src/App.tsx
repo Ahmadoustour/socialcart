@@ -588,8 +588,10 @@ export default function App() {
               }
             });
             setCartItems(mergedCart);
-            localStorage.setItem(getUserStorageKey('socialcart_cart', currentId), JSON.stringify(mergedCart));
-            localStorage.removeItem(getUserStorageKey('socialcart_cart', 'guest'));
+            try {
+              localStorage.setItem(getUserStorageKey('socialcart_cart', currentId), JSON.stringify(mergedCart));
+              localStorage.removeItem(getUserStorageKey('socialcart_cart', 'guest'));
+            } catch {}
             cartSyncedUserIdRef.current = currentId;
             if (guestCart.length > 0 || !authoritative) {
               saveRemoteCart(currentId, mergedCart, getActiveSyncSignal());
@@ -610,7 +612,9 @@ export default function App() {
               if (cancelled || cartMutationEpochRef.current !== epochAtStart || sessionEpochRef.current !== syncEpochAtStart) return;
               if (authoritative) {
                 setCartItems(remoteCart);
-                localStorage.setItem(getUserStorageKey('socialcart_cart', currentId), JSON.stringify(remoteCart));
+                try {
+                  localStorage.setItem(getUserStorageKey('socialcart_cart', currentId), JSON.stringify(remoteCart));
+                } catch {}
               }
               cartSyncedUserIdRef.current = currentId;
             })
@@ -649,7 +653,9 @@ export default function App() {
           if (cancelled || cartMutationEpochRef.current !== epochAtStart || sessionEpochRef.current !== syncEpochAtStart) return;
           if (authoritative) {
             setCartItems(remoteCart);
-            localStorage.setItem(getUserStorageKey('socialcart_cart', currentId), JSON.stringify(remoteCart));
+            try {
+              localStorage.setItem(getUserStorageKey('socialcart_cart', currentId), JSON.stringify(remoteCart));
+            } catch {}
           }
           cartSyncedUserIdRef.current = currentId;
         })
@@ -668,7 +674,11 @@ export default function App() {
   useEffect(() => {
     if (previousUserIdRef.current !== currentUser.id) return;
     const key = getUserStorageKey('socialcart_cart', currentUser.id);
-    localStorage.setItem(key, JSON.stringify(cartItems));
+    try {
+      localStorage.setItem(key, JSON.stringify(cartItems));
+    } catch (err) {
+      console.warn('Notice: localStorage cart save:', err);
+    }
     if (currentUser.id !== 'guest' && (cartSyncedUserIdRef.current === currentUser.id || cartMutationEpochRef.current > 0)) {
       saveRemoteCart(currentUser.id, cartItems, getActiveSyncSignal());
     }
@@ -677,7 +687,11 @@ export default function App() {
   useEffect(() => {
     if (previousUserIdRef.current !== currentUser.id) return;
     const key = getUserStorageKey('socialcart_orders', currentUser.id);
-    localStorage.setItem(key, JSON.stringify(orders));
+    try {
+      localStorage.setItem(key, JSON.stringify(orders));
+    } catch (err) {
+      console.warn('Notice: localStorage orders save:', err);
+    }
   }, [orders, currentUser.id]);
 
   const prevPostsLengthForStorageRef = useRef<number>(posts.length);
@@ -707,7 +721,11 @@ export default function App() {
   }, [posts]);
 
   useEffect(() => {
-    localStorage.setItem('socialcart_products', JSON.stringify(products));
+    try {
+      localStorage.setItem('socialcart_products', JSON.stringify(products));
+    } catch (err) {
+      console.warn('Notice: localStorage products save:', err);
+    }
   }, [products]);
 
   useEffect(() => {
@@ -715,7 +733,11 @@ export default function App() {
     if (previousUserIdRef.current !== currentUser.id) return;
 
     const key = getUserStorageKey('socialcart_conversations', currentUser.id);
-    localStorage.setItem(key, JSON.stringify(conversations));
+    try {
+      localStorage.setItem(key, JSON.stringify(conversations));
+    } catch (err) {
+      console.warn('Notice: localStorage conversations save:', err);
+    }
 
     // Sync active conversations to shared pool strictly keyed by immutable IDs (skip deleted-account chats)
     try {
@@ -740,7 +762,11 @@ export default function App() {
   useEffect(() => {
     if (previousUserIdRef.current !== currentUser.id) return;
     const key = getUserStorageKey('socialcart_notifications', currentUser.id);
-    localStorage.setItem(key, JSON.stringify(notifications));
+    try {
+      localStorage.setItem(key, JSON.stringify(notifications));
+    } catch (err) {
+      console.warn('Notice: localStorage notifications save:', err);
+    }
   }, [notifications, currentUser.id]);
 
   // One-time cleanup effect to purge any legacy mock/fake items from browser storage
@@ -991,7 +1017,9 @@ export default function App() {
           });
           const result = Array.from(map.values());
           const userKey = getUserStorageKey('socialcart_conversations', currentUser.id);
-          localStorage.setItem(userKey, JSON.stringify(result));
+          try {
+            localStorage.setItem(userKey, JSON.stringify(result));
+          } catch {}
           return result;
         });
       }
@@ -1038,7 +1066,9 @@ export default function App() {
           });
           const result = Array.from(map.values());
           const userKey = getUserStorageKey('socialcart_conversations', currentUser.id);
-          localStorage.setItem(userKey, JSON.stringify(result));
+          try {
+            localStorage.setItem(userKey, JSON.stringify(result));
+          } catch {}
           return result;
         });
       }
@@ -1066,7 +1096,9 @@ export default function App() {
               prev.forEach(o => { if (o && o.id && !map.has(o.id)) map.set(o.id, o); });
               const combined = Array.from(map.values());
               const key = getUserStorageKey('socialcart_orders', currentUser.id);
-              localStorage.setItem(key, JSON.stringify(combined));
+              try {
+                localStorage.setItem(key, JSON.stringify(combined));
+              } catch {}
               return combined;
             });
           }
@@ -1167,8 +1199,12 @@ export default function App() {
         const safeMerged = sanitizeClientUser(mergedUser);
         setCurrentUser(safeMerged);
         setIsLoggedIn(true);
-        localStorage.setItem('socialcart_logged_in', 'true');
-        localStorage.setItem('socialcart_user', JSON.stringify(safeMerged));
+        try {
+          localStorage.setItem('socialcart_logged_in', 'true');
+          localStorage.setItem('socialcart_user', JSON.stringify(safeMerged));
+        } catch (err) {
+          console.warn('Notice: localStorage user save:', err);
+        }
 
         // Match strictly by immutable user ID so re-registered accounts never inherit stale cached fields
         const regIdx = registeredUsers.findIndex(u => Boolean(u && safeMerged.id && u.id === safeMerged.id));
@@ -1177,7 +1213,11 @@ export default function App() {
         } else {
           registeredUsers.push(safeMerged);
         }
-        localStorage.setItem('socialcart_registered_users', JSON.stringify(registeredUsers));
+        try {
+          localStorage.setItem('socialcart_registered_users', JSON.stringify(registeredUsers));
+        } catch (err) {
+          console.warn('Notice: localStorage registered_users save:', err);
+        }
 
         // Persist to server and Firebase Firestore
         saveRemoteUser(safeMerged, getActiveSyncSignal());
@@ -1252,7 +1292,11 @@ export default function App() {
                     username: prev.username || serverUser.username || '',
                     savedCard: prev.savedCard !== undefined ? prev.savedCard : (serverUser.savedCard ?? null)
                   });
-                  localStorage.setItem('socialcart_user', JSON.stringify(merged));
+                  try {
+                    localStorage.setItem('socialcart_user', JSON.stringify(merged));
+                  } catch (err) {
+                    console.warn('Notice: localStorage user save:', err);
+                  }
                   return merged;
                 });
               }
@@ -1399,8 +1443,10 @@ export default function App() {
 
     setCurrentUser(mergedUser);
     setIsLoggedIn(true);
-    localStorage.setItem('socialcart_logged_in', 'true');
-    localStorage.setItem('socialcart_user', JSON.stringify(mergedUser));
+    try {
+      localStorage.setItem('socialcart_logged_in', 'true');
+      localStorage.setItem('socialcart_user', JSON.stringify(mergedUser));
+    } catch {}
 
     const idx = registeredUsers.findIndex(u => Boolean(u && u.id && mergedUser.id && u.id === mergedUser.id));
     if (idx >= 0) {
@@ -1408,7 +1454,9 @@ export default function App() {
     } else {
       registeredUsers.push(mergedUser);
     }
-    localStorage.setItem('socialcart_registered_users', JSON.stringify(registeredUsers));
+    try {
+      localStorage.setItem('socialcart_registered_users', JSON.stringify(registeredUsers));
+    } catch {}
   };
 
   const handleLogout = () => {
@@ -1432,8 +1480,10 @@ export default function App() {
     setCurrentUser(GUEST_USER);
     setSessionGatewayError(null);
     // Clear ONLY active user's session & draft keys while keeping other accounts' data intact (3.3)
-    localStorage.setItem('socialcart_logged_in', 'false');
-    localStorage.removeItem('socialcart_user');
+    try {
+      localStorage.setItem('socialcart_logged_in', 'false');
+      localStorage.removeItem('socialcart_user');
+    } catch {}
     if (activeUserId && activeUserId !== 'guest') {
       try {
         localStorage.removeItem(getUserStorageKey('socialcart_draft', activeUserId));
@@ -1648,18 +1698,20 @@ export default function App() {
     const safeUser = sanitizeClientUser(user);
     setCurrentUser(safeUser);
     setIsLoggedIn(true);
-    localStorage.setItem('socialcart_logged_in', 'true');
-    localStorage.setItem('socialcart_user', JSON.stringify(safeUser));
+    try {
+      localStorage.setItem('socialcart_logged_in', 'true');
+      localStorage.setItem('socialcart_user', JSON.stringify(safeUser));
+    } catch {}
   };
 
   // Apply dark mode class to HTML
   useEffect(() => {
     if (darkMode) {
       document.documentElement.classList.add('dark');
-      localStorage.setItem('socialcart_theme', 'dark');
+      try { localStorage.setItem('socialcart_theme', 'dark'); } catch {}
     } else {
       document.documentElement.classList.remove('dark');
-      localStorage.setItem('socialcart_theme', 'light');
+      try { localStorage.setItem('socialcart_theme', 'light'); } catch {}
     }
   }, [darkMode]);
 
@@ -1822,7 +1874,7 @@ export default function App() {
         return c;
       });
       const key = getUserStorageKey('socialcart_conversations', currentUser.id);
-      localStorage.setItem(key, JSON.stringify(next));
+      try { localStorage.setItem(key, JSON.stringify(next)); } catch {}
       return next;
     });
   }, [currentUser.id, currentUser.username]);
@@ -1878,7 +1930,7 @@ export default function App() {
         return c;
       });
       const key = getUserStorageKey('socialcart_conversations', currentUser.id);
-      localStorage.setItem(key, JSON.stringify(next));
+      try { localStorage.setItem(key, JSON.stringify(next)); } catch {}
       return next;
     });
   }, [activeSection, currentUser.id, currentUser.username]);
@@ -2418,7 +2470,7 @@ export default function App() {
           ...prev,
           totalSales: (prev.totalSales || 0) + userSalesAdded
         };
-        localStorage.setItem('socialcart_user', JSON.stringify(updated));
+        try { localStorage.setItem('socialcart_user', JSON.stringify(updated)); } catch {}
         return updated;
       });
 
@@ -2524,7 +2576,7 @@ export default function App() {
           sellerRating: newAvg,
           sellerReviewsCount: nextReviewsCount
         };
-        localStorage.setItem('socialcart_user', JSON.stringify(updated));
+        try { localStorage.setItem('socialcart_user', JSON.stringify(updated)); } catch {}
         return updated;
       });
     }
@@ -2666,7 +2718,7 @@ export default function App() {
     setConversations(prev => {
       const next = prev.map(c => c.id === conversationId ? updatedConv : c);
       const userKey = getUserStorageKey('socialcart_conversations', currentUser.id);
-      localStorage.setItem(userKey, JSON.stringify(next));
+      try { localStorage.setItem(userKey, JSON.stringify(next)); } catch {}
       return next;
     });
   };
@@ -2682,7 +2734,7 @@ export default function App() {
     setConversations(prev => {
       const filtered = prev.filter(c => c.id !== conversationId);
       const userKey = getUserStorageKey('socialcart_conversations', currentUser.id);
-      localStorage.setItem(userKey, JSON.stringify(filtered));
+      try { localStorage.setItem(userKey, JSON.stringify(filtered)); } catch {}
       return filtered;
     });
 
@@ -2748,7 +2800,7 @@ export default function App() {
         return c;
       });
       const key = getUserStorageKey('socialcart_conversations', currentUser.id);
-      localStorage.setItem(key, JSON.stringify(next));
+      try { localStorage.setItem(key, JSON.stringify(next)); } catch {}
       return next;
     });
   };
@@ -2917,7 +2969,11 @@ export default function App() {
     const safeUser = sanitizeClientUser(updatedUser);
     setCurrentUser(prev => {
       const merged = sanitizeClientUser({ ...prev, ...safeUser });
-      localStorage.setItem('socialcart_user', JSON.stringify(merged));
+      try {
+        localStorage.setItem('socialcart_user', JSON.stringify(merged));
+      } catch (err) {
+        console.warn('Notice: localStorage user save:', err);
+      }
       return merged;
     });
 
@@ -2935,7 +2991,11 @@ export default function App() {
     } else {
       registeredUsers.push(safeUser);
     }
-    localStorage.setItem('socialcart_registered_users', JSON.stringify(registeredUsers));
+    try {
+      localStorage.setItem('socialcart_registered_users', JSON.stringify(registeredUsers));
+    } catch (err) {
+      console.warn('Notice: localStorage registered_users save:', err);
+    }
 
     // Sync Firebase Auth credentials best-effort without touching POST /api/users
     if (auth.currentUser) {
@@ -2968,7 +3028,11 @@ export default function App() {
     });
 
     // 1. Immediately persist sanitized user to active user localStorage
-    localStorage.setItem('socialcart_user', JSON.stringify(nextUser));
+    try {
+      localStorage.setItem('socialcart_user', JSON.stringify(nextUser));
+    } catch (err) {
+      console.warn('Notice: localStorage user save:', err);
+    }
 
     // 2. Persist to registered users list for multi-account caching (no plaintext passwords)
     const registeredStr = localStorage.getItem('socialcart_registered_users');
@@ -2988,7 +3052,11 @@ export default function App() {
     } else {
       registeredUsers.push(nextUser);
     }
-    localStorage.setItem('socialcart_registered_users', JSON.stringify(registeredUsers));
+    try {
+      localStorage.setItem('socialcart_registered_users', JSON.stringify(registeredUsers));
+    } catch (err) {
+      console.warn('Notice: localStorage registered_users save:', err);
+    }
 
     // 3. Persist safe profile fields to server REST API and Firebase Firestore
     const hasServerProfileFields =

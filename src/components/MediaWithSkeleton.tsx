@@ -79,6 +79,7 @@ export const ImageWithSkeleton: React.FC<ImageWithSkeletonProps> = ({
         ref={imgRef}
         src={src}
         alt={alt}
+        decoding="async"
         className={`${mediaSizeCls} transition-opacity duration-200 ${mediaClassName} ${
           loaded && !showFallback ? 'opacity-100' : 'opacity-0 pointer-events-none select-none'
         }`}

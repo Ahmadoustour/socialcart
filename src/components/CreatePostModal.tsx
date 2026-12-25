@@ -13,6 +13,13 @@ import {
 } from 'lucide-react';
 import { MediaItem } from '../types';
 import { scanUrlOrFile, scanUrlLive, scanContentLive } from '../utils/security';
+import {
+  ACCEPTED_MEDIA_TYPES,
+  compressImageToWebP,
+  isSafeClientDataImageUrl,
+  isVideoFile,
+  readFileAsDataUrl,
+} from '../utils/imageUtils';
 import { generateEntityId } from '../utils/idUtils';
 import { ImageWithSkeleton, VideoWithSkeleton } from './MediaWithSkeleton';
 
@@ -33,6 +40,7 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({ isOpen, onClos
   const [mediaCaptionInput, setMediaCaptionInput] = useState('');
   const [securityError, setSecurityError] = useState<string | null>(null);
   const [isScanning, setIsScanning] = useState(false);
+  const [isCompressing, setIsCompressing] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   useEffect(() => {
@@ -62,23 +70,26 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({ isOpen, onClos
     return /\.(mp4|webm|ogg|mov|mkv)(\?.*)?$/i.test(url) || url.includes('youtube.com') || url.includes('vimeo.com');
   };
 
-  const handleAddMedia = async (urlToAdd?: string, typeToAdd?: 'image' | 'video', captionToAdd?: string) => {
+  const handleAddMedia = async (urlToAdd?: string, typeToAdd?: 'image' | 'video', captionToAdd?: string, skipRemoteScan = false) => {
     const url = urlToAdd || mediaUrlInput.trim();
     const type = typeToAdd || (isVideoUrl(url) ? 'video' : 'image');
     const caption = captionToAdd || mediaCaptionInput.trim();
 
     if (!url) return;
 
-    setIsScanning(true);
+    const isInlineVideo = type === 'video' && /^data:video\/(mp4|webm|ogg);base64,[a-z0-9+/=]+$/i.test(url);
     setSecurityError(null);
 
-    // Run deep security scan on URL or media link
-    const scan = await scanUrlLive(url, type);
-    setIsScanning(false);
+    if (!(skipRemoteScan && type === 'image' && isSafeClientDataImageUrl(url)) && !isInlineVideo) {
+      setIsScanning(true);
+      // Run deep security scan on external URLs or manually pasted data URIs
+      const scan = await scanUrlLive(url, type);
+      setIsScanning(false);
 
-    if (!scan.isSafe) {
-      setSecurityError(scan.threats.join(' - '));
-      return;
+      if (!scan.isSafe) {
+        setSecurityError(scan.threats.join(' - '));
+        return;
+      }
     }
 
     const newItem: MediaItem = {
@@ -94,9 +105,10 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({ isOpen, onClos
     setMediaCaptionInput('');
   };
 
-  // Handle local file upload
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  // Handle local file upload (compresses raster images to WebP, keeps GIFs/videos intact)
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
 
     // Security check on extension and file name
@@ -106,15 +118,27 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({ isOpen, onClos
       return;
     }
 
-    const isVid = file.type.startsWith('video');
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const result = event.target?.result as string;
-      if (result) {
-        handleAddMedia(result, isVid ? 'video' : 'image', '');
+    const isVid = isVideoFile(file);
+    setSecurityError(null);
+    setIsCompressing(true);
+    try {
+      if (isVid) {
+        const result = await readFileAsDataUrl(file);
+        await handleAddMedia(result, 'video', '', true);
+      } else {
+        const compressed = await compressImageToWebP(file, {
+          maxDimension: 1600,
+          quality: 0.8,
+          maxInputBytes: 10 * 1024 * 1024,
+          targetMaxOutputBytes: 350 * 1024,
+        });
+        await handleAddMedia(compressed.dataUrl, 'image', '', true);
       }
-    };
-    reader.readAsDataURL(file);
+    } catch (err: any) {
+      setSecurityError(err?.message || 'تعذر معالجة ملف الصورة المرفوع.');
+    } finally {
+      setIsCompressing(false);
+    }
   };
 
   const handleRemoveMedia = (idToRemove: string) => {
@@ -124,7 +148,7 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({ isOpen, onClos
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isSubmitting || isScanning) return;
+    if (isSubmitting || isScanning || isCompressing) return;
 
     if (!title.trim() || !description.trim()) {
       alert('يرجى كتابة عنوان وتفاصيل للمنشور');
@@ -136,10 +160,13 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({ isOpen, onClos
       setIsScanning(true);
       setSecurityError(null);
 
-      // Scan the whole post text and media links for malicious content
+      // Scan post text and non-verified media URLs (avoid re-uploading safe base64 images)
+      const mediaToScan = mediaList
+        .map(m => m.url)
+        .filter(u => !isSafeClientDataImageUrl(u) && !/^data:video\/(mp4|webm|ogg);base64,[a-z0-9+/=]+$/i.test(u));
       const contentCheck = await scanContentLive(
         `${title} ${description}`,
-        mediaList.map(m => m.url)
+        mediaToScan
       );
 
       if (!contentCheck.isSafe) {
@@ -300,10 +327,13 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({ isOpen, onClos
               {/* Primary: Direct Local File Upload */}
               <label className="flex items-center justify-center gap-2 cursor-pointer bg-indigo-50 dark:bg-indigo-950/40 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300 px-4 py-3 rounded-xl border border-dashed border-indigo-300 dark:border-indigo-700 font-bold transition">
                 <UploadCloud className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />
-                <span className="text-xs">اختيار صورة أو فيديو مباشرة من الملفات</span>
+                <span className="text-xs">
+                  {isCompressing ? 'جاري ضغط وتحسين الصورة...' : 'اختيار صورة أو فيديو مباشرة من الملفات'}
+                </span>
                 <input
                   type="file"
-                  accept="image/*,video/*"
+                  accept={ACCEPTED_MEDIA_TYPES}
+                  disabled={isCompressing}
                   onChange={handleFileUpload}
                   className="hidden"
                 />
@@ -369,15 +399,15 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({ isOpen, onClos
             </button>
             <button
               type="submit"
-              disabled={isSubmitting || isScanning}
+              disabled={isSubmitting || isScanning || isCompressing}
               className={`bg-indigo-600 hover:bg-indigo-700 text-white font-bold px-6 py-2.5 rounded-xl shadow-md transition flex items-center gap-2 select-none ${
-                isSubmitting || isScanning ? 'opacity-60 cursor-not-allowed pointer-events-none' : 'active:scale-95 cursor-pointer'
+                isSubmitting || isScanning || isCompressing ? 'opacity-60 cursor-not-allowed pointer-events-none' : 'active:scale-95 cursor-pointer'
               }`}
             >
-              {isSubmitting || isScanning ? (
+              {isSubmitting || isScanning || isCompressing ? (
                 <>
                   <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                  <span>جاري فحص ونشر المنشور...</span>
+                  <span>{isCompressing ? 'جاري ضغط الصورة...' : 'جاري فحص ونشر المنشور...'}</span>
                 </>
               ) : (
                 <>

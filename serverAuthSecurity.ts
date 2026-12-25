@@ -332,19 +332,95 @@ function validatePasswordStrength(password: string, context?: { username?: strin
   return { valid: true, entropyBits };
 }
 
+export const SAFE_IMAGE_DATA_URL_RX =
+  /^data:image\/(png|jpeg|jpg|webp|avif|gif);base64,([A-Za-z0-9+/=]+)$/i;
+
+const AVIF_COMPAT_BRANDS = new Set(["avif", "avis", "mif1", "msf1"]);
+
+function verifyImageMagicBytes(mimeSubType: string, header: Buffer): boolean {
+  if (header.length < 4) return false;
+  switch (mimeSubType) {
+    case "png":
+      return header[0] === 0x89 && header[1] === 0x50 && header[2] === 0x4e && header[3] === 0x47;
+    case "jpeg":
+    case "jpg":
+      return header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff;
+    case "gif":
+      return header.subarray(0, 4).toString("ascii") === "GIF8";
+    case "webp":
+      return (
+        header.length >= 12 &&
+        header.subarray(0, 4).toString("ascii") === "RIFF" &&
+        header.subarray(8, 12).toString("ascii") === "WEBP"
+      );
+    case "avif": {
+      if (header.length < 12) return false;
+      const boxType = header.subarray(4, 8).toString("ascii");
+      const majorBrand = header.subarray(8, 12).toString("ascii");
+      if (boxType !== "ftyp") return false;
+      if (AVIF_COMPAT_BRANDS.has(majorBrand)) return true;
+      // Check compatible brands if enough header bytes are present
+      for (let off = 16; off + 4 <= header.length; off += 4) {
+        if (AVIF_COMPAT_BRANDS.has(header.subarray(off, off + 4).toString("ascii"))) {
+          return true;
+        }
+      }
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
+export function isSafeImageDataUrl(
+  raw: unknown,
+  maxBytes = 2 * 1024 * 1024
+): { valid: boolean; reason?: string; mimeType?: string } {
+  if (typeof raw !== "string") {
+    return { valid: false, reason: "بيانات الصورة غير صالحة." };
+  }
+  const val = raw.trim();
+  const match = SAFE_IMAGE_DATA_URL_RX.exec(val);
+  if (!match) {
+    return { valid: false, reason: "نوع الصورة أو ترميز Base64 غير مسموح به." };
+  }
+  const mimeSubType = match[1].toLowerCase();
+  const b64 = match[2];
+  const noPad = b64.replace(/=+$/, "");
+  const padding = b64.length - noPad.length;
+  if (padding > 2 || b64.length % 4 !== 0 || noPad.includes("=")) {
+    return { valid: false, reason: "ترميز Base64 للصورة غير صالح." };
+  }
+  const byteSize = Math.floor((b64.length * 3) / 4) - padding;
+  if (byteSize < 12) {
+    return { valid: false, reason: "محتوى الصورة تالف أو قصير جداً." };
+  }
+  if (byteSize > maxBytes) {
+    const maxMb = Math.max(1, Math.round(maxBytes / (1024 * 1024)));
+    return { valid: false, reason: `حجم الصورة يتجاوز الحد الأقصى (${maxMb} ميجابايت).` };
+  }
+  try {
+    // Decode only the header bytes to verify the true file signature cheaply
+    const headerBuf = Buffer.from(b64.slice(0, 64), "base64");
+    if (!verifyImageMagicBytes(mimeSubType, headerBuf)) {
+      return { valid: false, reason: "توقيع ملف الصورة (Magic Bytes) لا يطابق صيغتها المعلنة." };
+    }
+  } catch {
+    return { valid: false, reason: "ترميز Base64 للصورة غير صالح." };
+  }
+  return { valid: true, mimeType: `image/${mimeSubType === "jpg" ? "jpeg" : mimeSubType}` };
+}
+
 function isSafeAvatarUrl(raw: unknown): { valid: boolean; reason?: string } {
   if (typeof raw !== "string") return { valid: false, reason: "رابط الصورة الشخصية غير صالح." };
   const val = raw.trim();
   if (!val) return { valid: true };
-  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(val)) {
-    const b64 = val.split(",")[1] || "";
-    const byteSize = Math.floor((b64.length * 3) / 4);
-    if (byteSize > 2 * 1024 * 1024) {
-      return { valid: false, reason: "حجم الصورة يتجاوز الحد الأقصى (2 ميجابايت)." };
-    }
+  if (/^data:/i.test(val)) {
+    const check = isSafeImageDataUrl(val, 2 * 1024 * 1024);
+    if (!check.valid) return { valid: false, reason: check.reason || "نوع الصورة غير مسموح به." };
     return { valid: true };
   }
-  if (/^data:/i.test(val) || /^javascript:/i.test(val) || /^vbscript:/i.test(val)) {
+  if (/^javascript:/i.test(val) || /^vbscript:/i.test(val)) {
     return { valid: false, reason: "نوع الصورة أو البروتوكول غير مسموح به." };
   }
   if (val.length > 2048 || /\s/.test(val)) {

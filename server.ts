@@ -5,7 +5,7 @@ import crypto from "crypto";
 import Stripe from "stripe";
 import nodemailer, { type Transporter } from "nodemailer";
 import dotenv from "dotenv";
-import { registerAuthSecurityRoutes } from "./serverAuthSecurity";
+import { registerAuthSecurityRoutes, isSafeImageDataUrl, SAFE_IMAGE_DATA_URL_RX } from "./serverAuthSecurity";
 import { DANGEROUS_EXTENSIONS, SUSPICIOUS_DOMAINS, HIGH_RISK_TLDS, extractNormalizedHostname } from "./src/utils/securityLists";
 
 dotenv.config();
@@ -312,9 +312,13 @@ app.use((req, res, next) => {
 // Body Size Limits: 1MB on standard auth/API routes (413), 5MB on LARGE_BODY_ROUTE_PATHS
 const LARGE_BODY_ROUTE_PATHS = new Set([
   "/api/auth/update-profile",
+  "/api/users",
   "/api/posts",
   "/api/products",
-  "/api/conversations"
+  "/api/conversations",
+  "/conversations",
+  "/api/security/scan-url",
+  "/api/security/scan-content"
 ]);
 const json1MbParser = express.json({ limit: "1mb" });
 const urlencoded1MbParser = express.urlencoded({ extended: true, limit: "1mb" });
@@ -342,8 +346,13 @@ app.use((req: any, res, next) => {
     return next();
   }
 
-  const reqPath = String(req.path || "").split("?")[0].toLowerCase();
-  const isLargeRoute = LARGE_BODY_ROUTE_PATHS.has(reqPath) || reqPath.startsWith("/api/posts/") || reqPath.startsWith("/api/products/") || reqPath.startsWith("/api/conversations/");
+  const reqPath = String(req.path || "").split("?")[0].toLowerCase().replace(/\/+$/, "") || "/";
+  const isLargeRoute =
+    LARGE_BODY_ROUTE_PATHS.has(reqPath) ||
+    reqPath.startsWith("/api/posts/") ||
+    reqPath.startsWith("/api/products/") ||
+    reqPath.startsWith("/api/conversations/") ||
+    reqPath.startsWith("/conversations/");
   const jsonParser = isLargeRoute ? json5MbParser : json1MbParser;
   const urlParser = isLargeRoute ? urlencoded5MbParser : urlencoded1MbParser;
 
@@ -384,6 +393,11 @@ app.use((req: any, res, next) => {
 // =======================================================
 function sanitizeStringValue(input: string): string {
   if (typeof input !== "string") return input;
+  const trimmed = input.trim();
+  // Fast path: skip multi-pass XSS regexes on strictly validated raster base64 image data URIs
+  if (SAFE_IMAGE_DATA_URL_RX.test(trimmed)) {
+    return trimmed;
+  }
   let s = input.replace(/\0/g, "");
   for (let pass = 0; pass < 8; pass++) {
     const prev = s;
@@ -1332,19 +1346,62 @@ function hasDangerousFileExtension(lower: string): string | null {
   return null;
 }
 
+const SAFE_VIDEO_DATA_URL_RX = /^data:video\/(mp4|webm|ogg);base64,[A-Za-z0-9+/=]+$/i;
+
+function validateMediaList(media: unknown): { valid: boolean; reason?: string } {
+  if (media === undefined || media === null) return { valid: true };
+  if (!Array.isArray(media)) return { valid: false, reason: "تنسيق قائمة الوسائط غير صالح." };
+  for (const item of media) {
+    if (!item || typeof item !== "object") continue;
+    const rawUrl = String((item as any).url || "").trim();
+    if (!rawUrl) continue;
+    const lower = rawUrl.toLowerCase();
+    if (lower.startsWith("javascript:") || lower.startsWith("vbscript:") || lower.startsWith("data:image/svg+xml") || lower.startsWith("data:text/html")) {
+      return { valid: false, reason: "رابط أو نوع الوسائط غير مسموح به لأسباب أمنية." };
+    }
+    if (lower.startsWith("data:")) {
+      const isVideo = (item as any).type === "video";
+      if (isVideo) {
+        if (!SAFE_VIDEO_DATA_URL_RX.test(rawUrl)) {
+          return { valid: false, reason: "نوع الفيديو المضمن غير مسموح به." };
+        }
+      } else {
+        const check = isSafeImageDataUrl(rawUrl, 2 * 1024 * 1024);
+        if (!check.valid) {
+          return { valid: false, reason: check.reason || "بيانات الصورة غير صالحة." };
+        }
+      }
+    } else if (!/^(https?:\/\/|\/)/i.test(rawUrl)) {
+      return { valid: false, reason: "رابط أو نوع الوسائط غير مسموح به لأسباب أمنية." };
+    }
+  }
+  return { valid: true };
+}
+
 function inspectContentForThreats(target: string): { isSafe: boolean; threats: string[]; score: number } {
   const threats: string[] = [];
-  const lower = (target || "").normalize("NFKC").toLowerCase().trim();
+  const rawTrimmed = (target || "").trim();
 
-  // 1. Check dangerous protocol schemes (e.g. javascript:, vbscript:, data:text/html)
+  // Fast path: skip heavy NFKC normalization and phishing heuristics on valid raster data URIs
+  if (SAFE_IMAGE_DATA_URL_RX.test(rawTrimmed)) {
+    const check = isSafeImageDataUrl(rawTrimmed, 2 * 1024 * 1024);
+    if (check.valid) {
+      return { isSafe: true, threats: [], score: 100 };
+    }
+    return { isSafe: false, threats: [check.reason || "بيانات الصورة غير صالحة."], score: 20 };
+  }
+
+  const lower = rawTrimmed.normalize("NFKC").toLowerCase();
+
+  // 1. Check dangerous protocol schemes (e.g. javascript:, vbscript:, data:text/html, data:image/svg+xml)
   if (lower.startsWith('javascript:')) {
     threats.push('تم اكتشاف بروتوكول javascript: محظور ينفذ أوامر برمجية خبيثة.');
   }
   if (lower.startsWith('vbscript:')) {
     threats.push('تم اكتشاف بروتوكول vbscript: محظور.');
   }
-  if (lower.startsWith('data:text/html')) {
-    threats.push('تم اكتشاف تضمين صفحة HTML مشبوهة داخل كود Data URI (XSS Attack).');
+  if (lower.startsWith('data:text/html') || lower.startsWith('data:image/svg+xml')) {
+    threats.push('تم اكتشاف تضمين محتوى SVG/HTML غير آمن داخل Data URI (XSS Attack).');
   }
 
   // 2. Check for embedded script tags in SVG or Base64 images/videos
@@ -1362,7 +1419,7 @@ function inspectContentForThreats(target: string): { isSafe: boolean; threats: s
   }
 
   // 4. Check for double extension spoofing (e.g., video.mp4.exe, image.png.bat)
-  if (/\.(mp4|webm|jpg|jpeg|png|gif|webp|svg|pdf)\.[a-z0-9]{2,4}(\?.*)?$/i.test(lower)) {
+  if (/\.(mp4|webm|jpg|jpeg|png|gif|webp|avif|svg|pdf)\.[a-z0-9]{2,4}(\?.*)?$/i.test(lower)) {
     threats.push('تم كشف محاولة تمويه خبيثة للملف (Double Extension Spoofing) لخداع المستخدمين.');
   }
 
@@ -1626,6 +1683,10 @@ app.post("/api/posts", (req, res) => {
     const postIdRes = resolveEntityId(rawPost.id, "post");
     if (!postIdRes.ok) {
       return res.status(400).json({ error: "INVALID_ID_FORMAT", message: postIdRes.error });
+    }
+    const postMediaCheck = validateMediaList(rawPost.media);
+    if (!postMediaCheck.valid) {
+      return res.status(400).json({ error: "INVALID_MEDIA", message: postMediaCheck.reason });
     }
     const post = { ...rawPost, id: postIdRes.id };
     const posts = [...getPostsStore()];
@@ -1934,6 +1995,10 @@ app.post("/api/products", (req, res) => {
     const productIdRes = resolveEntityId(rawProduct.id, "prod");
     if (!productIdRes.ok) {
       return res.status(400).json({ error: "INVALID_ID_FORMAT", message: productIdRes.error });
+    }
+    const productMediaCheck = validateMediaList(rawProduct.media);
+    if (!productMediaCheck.valid) {
+      return res.status(400).json({ error: "INVALID_MEDIA", message: productMediaCheck.reason });
     }
     const product = { ...rawProduct, id: productIdRes.id };
     const products = readJsonFile<any[]>(PRODUCTS_FILE, []);
@@ -2695,6 +2760,10 @@ app.post(["/api/conversations", "/conversations"], (req, res) => {
         if (!msgIdRes.ok) {
           return res.status(400).json({ error: "INVALID_ID_FORMAT", message: msgIdRes.error });
         }
+        const msgMediaCheck = validateMediaList(m.media);
+        if (!msgMediaCheck.valid) {
+          return res.status(400).json({ error: "INVALID_MEDIA", message: msgMediaCheck.reason });
+        }
         if (!msgMap.has(msgIdRes.id)) {
           msgMap.set(msgIdRes.id, {
             id: msgIdRes.id,
@@ -2737,6 +2806,10 @@ app.post(["/api/conversations", "/conversations"], (req, res) => {
         const msgIdRes = resolveEntityId(m.id, "msg", ["msg", "msg_init"]);
         if (!msgIdRes.ok) {
           return res.status(400).json({ error: "INVALID_ID_FORMAT", message: msgIdRes.error });
+        }
+        const msgMediaCheck = validateMediaList(m.media);
+        if (!msgMediaCheck.valid) {
+          return res.status(400).json({ error: "INVALID_MEDIA", message: msgMediaCheck.reason });
         }
         sanitizedMessages.push({
           id: msgIdRes.id,
@@ -2802,6 +2875,10 @@ app.post(["/api/conversations/:id/messages", "/conversations/:id/messages"], (re
     const msgIdRes = resolveEntityId(rawMessage.id, "msg", ["msg", "msg_init"]);
     if (!msgIdRes.ok) {
       return res.status(400).json({ error: "INVALID_ID_FORMAT", message: msgIdRes.error });
+    }
+    const msgMediaCheck = validateMediaList(rawMessage.media);
+    if (!msgMediaCheck.valid) {
+      return res.status(400).json({ error: "INVALID_MEDIA", message: msgMediaCheck.reason });
     }
     const message = {
       id: msgIdRes.id,

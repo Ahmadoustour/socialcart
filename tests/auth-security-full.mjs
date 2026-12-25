@@ -978,12 +978,32 @@ async function runDevSuite(base, getLogs = () => '') {
   const badAv5 = await req(base, 'POST', '/api/auth/update-profile', { avatar: 'https://user:pass@example.com/a.png' }, { Cookie: prefA.cookie });
   const validAvatarUrl = 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150';
   const goodAv = await req(base, 'POST', '/api/auth/update-profile', { avatar: validAvatarUrl }, { Cookie: prefA.cookie });
+  // Valid minimal WebP and AVIF headers (magic bytes) vs spoofed payloads
+  const validWebpB64 = Buffer.from('RIFF\x24\x00\x00\x00WEBPVP8 \x18\x00\x00\x00', 'binary').toString('base64');
+  const validAvifB64 = Buffer.from('\x00\x00\x00\x1cftypavif\x00\x00\x00\x00avifmif1', 'binary').toString('base64');
+  const spoofedB64 = Buffer.from('NOT_A_REAL_IMAGE_PAYLOAD_1234', 'utf8').toString('base64');
+  const goodWebpAv = await req(base, 'POST', '/api/auth/update-profile', { avatar: `data:image/webp;base64,${validWebpB64}` }, { Cookie: prefA.cookie });
+  const goodAvifAv = await req(base, 'POST', '/api/auth/update-profile', { avatar: `data:image/avif;base64,${validAvifB64}` }, { Cookie: prefA.cookie });
+  const badWebpAv = await req(base, 'POST', '/api/auth/update-profile', { avatar: `data:image/webp;base64,${spoofedB64}` }, { Cookie: prefA.cookie });
+  const badAvifAv = await req(base, 'POST', '/api/auth/update-profile', { avatar: `data:image/avif;base64,${spoofedB64}` }, { Cookie: prefA.cookie });
+  const badPostSvg = await req(base, 'POST', '/api/posts', {
+    title: 'svg test',
+    description: 'svg test',
+    media: [{ id: 'med_svg_test', type: 'image', url: 'data:image/svg+xml;base64,PHN2Zz4=' }]
+  }, { Cookie: prefA.cookie });
+  const badProdSvg = await req(base, 'POST', '/api/products', {
+    title: 'svg prod',
+    description: 'svg prod',
+    price: 10,
+    media: [{ id: 'prod_med_svg_test', type: 'image', url: `data:image/webp;base64,${spoofedB64}` }]
+  }, { Cookie: prefA.cookie });
   record('2.30/2.37/8.14', 2,
     uNoPwd.status === 403 && uNoPwd.json?.requiresPassword === true &&
-    [badAv1, badAv2, badAv3, badAv4, badAv5].every(r => r.status === 400) &&
-    goodAv.status === 200 && goodAv.json?.user?.avatar === validAvatarUrl,
-    'حماية update-profile (كلمة السر لاسم المستخدم، ورفض الصور والروابط غير الآمنة)',
-    `noPwd=${uNoPwd.status}, badAv=${[badAv1, badAv2, badAv3, badAv4, badAv5].map(r => r.status).join(',')}, ok=${goodAv.status}/${goodAv.json?.user?.avatar === validAvatarUrl}`);
+    [badAv1, badAv2, badAv3, badAv4, badAv5, badWebpAv, badAvifAv, badPostSvg, badProdSvg].every(r => r.status === 400) &&
+    goodAv.status === 200 && goodAv.json?.user?.avatar === validAvatarUrl &&
+    goodWebpAv.status === 200 && goodAvifAv.status === 200,
+    'حماية update-profile والوسائط (كلمة السر، قبول WebP/AVIF صالح، رفض SVG والبصمات المزيفة)',
+    `noPwd=${uNoPwd.status}, badAv=${[badAv1, badAv2, badAv3, badAv4, badAv5, badWebpAv, badAvifAv, badPostSvg, badProdSvg].map(r => r.status).join(',')}, ok=${goodAv.status}/webp=${goodWebpAv.status}/avif=${goodAvifAv.status}`);
 
   // =========================================================================
   // SECTION 3: Logout, Public Bypass Cookie Cleanup, Keyring Isolation & Logout-All

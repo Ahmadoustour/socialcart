@@ -34,6 +34,7 @@ function aistudioMediaPlugin(): Plugin {
                 '.png': 'image/png',
                 '.gif': 'image/gif',
                 '.webp': 'image/webp',
+                '.avif': 'image/avif',
                 '.svg': 'image/svg+xml',
                 '.bmp': 'image/bmp',
                 '.ico': 'image/x-icon',

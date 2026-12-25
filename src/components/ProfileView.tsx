@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { getSafeMediaUrl, getSafeVideoPreviewUrl } from '../utils/urlUtils';
+import { ACCEPTED_IMAGE_TYPES, compressImageToWebP } from '../utils/imageUtils';
 import { 
   User as UserIcon, 
   CreditCard, 
@@ -198,6 +199,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [tempAvatar, setTempAvatar] = useState(currentUser.avatar);
   const [urlInput, setUrlInput] = useState('');
   const [avatarUploadError, setAvatarUploadError] = useState<string | null>(null);
+  const [isCompressingAvatar, setIsCompressingAvatar] = useState(false);
   const [avatarToast, setAvatarToast] = useState(false);
 
   // File input refs
@@ -626,56 +628,53 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     }
   };
 
-  // Handle File Upload from device
-  const processImageFile = (file: File) => {
+  // Handle File Upload from device (resizes & converts raster avatars to WebP)
+  const processImageFile = async (file: File) => {
     setAvatarUploadError(null);
-
-    if (!file.type.startsWith('image/')) {
-      setAvatarUploadError('يرجى اختيار ملف صورة صالح بتنسيق (PNG, JPG, JPEG, WEBP).');
-      return;
+    setIsCompressingAvatar(true);
+    try {
+      const compressed = await compressImageToWebP(file, {
+        maxDimension: 512,
+        quality: 0.82,
+        maxInputBytes: 6 * 1024 * 1024,
+        maxGifBytes: 700 * 1024,
+        targetMaxOutputBytes: 150 * 1024,
+      });
+      setTempAvatar(compressed.dataUrl);
+    } catch (err: any) {
+      setAvatarUploadError(err?.message || 'يرجى اختيار ملف صورة صالح بتنسيق (PNG, JPG, JPEG, WEBP, AVIF, GIF).');
+    } finally {
+      setIsCompressingAvatar(false);
     }
-
-    if (file.size > 6 * 1024 * 1024) {
-      setAvatarUploadError('حجم الصورة كبير جداً، الحد الأقصى المسموح هو 6 ميغابايت.');
-      return;
-    }
-
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setTempAvatar(reader.result);
-      }
-    };
-    reader.onerror = () => {
-      setAvatarUploadError('حدث خطأ أثناء قراءة ملف الصورة، يرجى المحاولة مرة أخرى.');
-    };
-    reader.readAsDataURL(file);
   };
 
   // Direct fast upload from file input without opening modal
-  const handleDirectFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleDirectFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-
-    if (!file.type.startsWith('image/')) {
-      alert('يرجى اختيار ملف صورة صالح.');
-      return;
-    }
-
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        const newImg = reader.result;
-        setAvatar(newImg);
-        setTempAvatar(newImg);
-        onUpdateProfile({ avatar: newImg });
-        setAvatarToast(true);
-        setTimeout(() => setAvatarToast(false), 3500);
-      }
-    };
-    reader.readAsDataURL(file);
     // Reset input value so same file can be re-selected if needed
     e.target.value = '';
+    if (!file) return;
+
+    setAvatarUploadError(null);
+    setIsCompressingAvatar(true);
+    try {
+      const compressed = await compressImageToWebP(file, {
+        maxDimension: 512,
+        quality: 0.82,
+        maxInputBytes: 6 * 1024 * 1024,
+        maxGifBytes: 700 * 1024,
+        targetMaxOutputBytes: 150 * 1024,
+      });
+      setAvatar(compressed.dataUrl);
+      setTempAvatar(compressed.dataUrl);
+      onUpdateProfile({ avatar: compressed.dataUrl });
+      setAvatarToast(true);
+      setTimeout(() => setAvatarToast(false), 3500);
+    } catch (err: any) {
+      setAvatarUploadError(err?.message || 'يرجى اختيار ملف صورة صالح بتنسيق (PNG, JPG, JPEG, WEBP, AVIF, GIF).');
+    } finally {
+      setIsCompressingAvatar(false);
+    }
   };
 
   // Save selected avatar
@@ -2196,16 +2195,18 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 type="file"
                 ref={directFileInputRef}
                 onChange={handleDirectFileChange}
-                accept="image/png,image/jpeg,image/webp,image/gif"
+                accept={ACCEPTED_IMAGE_TYPES}
+                disabled={isCompressingAvatar}
                 className="hidden"
               />
               <button
                 type="button"
+                disabled={isCompressingAvatar}
                 onClick={() => directFileInputRef.current?.click()}
-                className="flex-1 sm:flex-initial px-3.5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl transition flex items-center justify-center gap-1.5 text-xs shadow-xs cursor-pointer active:scale-95"
+                className="flex-1 sm:flex-initial px-3.5 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white font-bold rounded-xl transition flex items-center justify-center gap-1.5 text-xs shadow-xs cursor-pointer active:scale-95"
               >
                 <Upload className="w-3.5 h-3.5" />
-                <span>رفع صورة من جهازك</span>
+                <span>{isCompressingAvatar ? 'جاري ضغط الصورة...' : 'رفع صورة من جهازك'}</span>
               </button>
 
               <button
@@ -2221,6 +2222,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               </button>
             </div>
           </div>
+
+          {avatarUploadError && !isAvatarModalOpen && (
+            <div className="mb-4 flex items-center gap-2 rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/30 px-3 py-2 text-xs font-bold text-rose-700 dark:text-rose-300">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>{avatarUploadError}</span>
+            </div>
+          )}
 
           <form onSubmit={handleSaveInfo} className="space-y-4 text-xs">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -3584,14 +3592,16 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     ref={modalFileInputRef}
                     onChange={(e) => {
                       const file = e.target.files?.[0];
+                      e.target.value = '';
                       if (file) processImageFile(file);
                     }}
-                    accept="image/png,image/jpeg,image/webp,image/gif"
+                    accept={ACCEPTED_IMAGE_TYPES}
+                    disabled={isCompressingAvatar}
                     className="hidden"
                   />
 
                   <div
-                    onClick={() => modalFileInputRef.current?.click()}
+                    onClick={() => !isCompressingAvatar && modalFileInputRef.current?.click()}
                     className="border-2 border-dashed border-indigo-200 dark:border-indigo-900/60 hover:border-indigo-500 dark:hover:border-indigo-500 rounded-2xl p-6 text-center cursor-pointer bg-slate-50/70 dark:bg-slate-800/40 hover:bg-indigo-50/40 dark:hover:bg-indigo-950/20 transition flex flex-col items-center justify-center gap-2.5"
                   >
                     <div className="w-12 h-12 rounded-2xl bg-indigo-100 dark:bg-indigo-950 text-indigo-600 dark:text-indigo-400 flex items-center justify-center">
@@ -3599,10 +3609,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     </div>
                     <div>
                       <span className="font-bold text-xs text-slate-800 dark:text-slate-200 block">
-                        انقر لاختيار صورة من هاتفك أو حاسوبك
+                        {isCompressingAvatar ? 'جاري ضغط وتحسين الصورة...' : 'انقر لاختيار صورة من هاتفك أو حاسوبك'}
                       </span>
                       <span className="text-[11px] text-slate-400 mt-1 block">
-                        صيغ مدعومة: JPG, PNG, WEBP (حتى 6 ميغابايت)
+                        صيغ مدعومة: JPG, PNG, WEBP, AVIF (حتى 6 ميغابايت) وGIF (حتى 700 كيلوبايت)
                       </span>
                     </div>
                     <button
