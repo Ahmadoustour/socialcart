@@ -6,6 +6,7 @@ import Stripe from "stripe";
 import nodemailer, { type Transporter } from "nodemailer";
 import dotenv from "dotenv";
 import { registerAuthSecurityRoutes } from "./serverAuthSecurity";
+import { DANGEROUS_EXTENSIONS, SUSPICIOUS_DOMAINS, HIGH_RISK_TLDS, extractNormalizedHostname } from "./src/utils/securityLists";
 
 dotenv.config();
 
@@ -30,8 +31,7 @@ function requireAuthSession(req: express.Request, res: express.Response): any | 
     res.status(503).json({ success: false, error: "AUTH_UNAVAILABLE", message: "نظام المصادقة غير جاهز بعد." });
     return null;
   }
-  const users = readJsonFile<any[]>(USERS_FILE, []);
-  const session = authHelpers.getAuthenticatedSession(req, users);
+  const session = authHelpers.getAuthenticatedSession(req, []);
   if (!session?.user) {
     res.status(401).json({ success: false, error: "UNAUTHORIZED", message: "يرجى تسجيل الدخول لإتمام هذه العملية." });
     return null;
@@ -1297,18 +1297,7 @@ app.post(["/api/email/security-alert", "/email/security-alert"], async (req, res
 });
 
 // 5. VirusTotal Malicious URL, Media (Image/Video) & File Deep Scanner API
-const DANGEROUS_EXTENSIONS = [
-  '.exe', '.bat', '.cmd', '.scr', '.vbs', '.js', '.jar', '.msi', '.pif', '.hta', '.reg',
-  '.ps1', '.sh', '.bin', '.com', '.cpl', '.gadget', '.inf', '.ins', '.inx', '.isu', '.job',
-  '.wsf', '.vbe', '.jse', '.dll', '.scr', '.py', '.php', '.asp', '.aspx', '.jsp'
-];
-
-const SUSPICIOUS_DOMAINS = [
-  'free-crypto', 'claim-gift', 'free-download-now', 'hack-', 'phish', 'login-verify-account',
-  'account-security-update', 'paypal-secure-login', 'apple-id-verify', 'steam-gift', 'discord-nitro-gift'
-];
-
-const HIGH_RISK_TLDS = ['.top', '.xyz', '.tk', '.ml', '.ga', '.cf', '.gq', '.buzz', '.fit', '.pw'];
+// Shared DANGEROUS_EXTENSIONS (deduplicated), SUSPICIOUS_DOMAINS, and HIGH_RISK_TLDS imported from ./src/utils/securityLists
 
 function hasDangerousFileExtension(lower: string): string | null {
   if (!lower || lower.startsWith('data:') || lower.startsWith('blob:')) return null;
@@ -1377,9 +1366,10 @@ function inspectContentForThreats(target: string): { isSafe: boolean; threats: s
     threats.push('تم كشف محاولة تمويه خبيثة للملف (Double Extension Spoofing) لخداع المستخدمين.');
   }
 
-  // 5. Check for known phishing keyword patterns
+  // 5. Check for known phishing keyword patterns (normalize hostname for exact checks / future domain Bloom filter)
+  const normalizedHost = extractNormalizedHostname(lower) || "";
   for (const domain of SUSPICIOUS_DOMAINS) {
-    if (lower.includes(domain)) {
+    if (lower.includes(domain) || (normalizedHost && normalizedHost.includes(domain))) {
       threats.push(`تم حظر الرابط لاحتوائه على نطاق تصيد احتيالي معروف (${domain}).`);
       break;
     }
@@ -1586,6 +1576,9 @@ function resolveEntityId(
 function isActiveRegisteredUser(userId: string): boolean {
   const cleanId = String(userId || "").trim();
   if (!cleanId) return false;
+  if (authHelpers) {
+    return authHelpers.hasActiveUser(cleanId);
+  }
   const revokedSet = new Set<string>(readJsonFile<string[]>(REVOKED_USERS_FILE, []));
   if (revokedSet.has(cleanId)) return false;
   const users = readJsonFile<any[]>(USERS_FILE, []);
@@ -2571,10 +2564,9 @@ app.post(["/api/cart", "/cart"], (req, res) => {
       return res.status(400).json({ error: "Invalid cart payload" });
     }
     const carts = readJsonFile<Record<string, any[]>>(CARTS_FILE, {});
-    const revokedSet = new Set<string>(readJsonFile<string[]>(REVOKED_USERS_FILE, []));
     const validItems = items.filter(c =>
       c && c.product && c.product.id && Number(c.quantity) > 0 &&
-      !(c.product.sellerId && revokedSet.has(String(c.product.sellerId)))
+      !(c.product.sellerId && authHelpers?.isUserIdRevoked(String(c.product.sellerId)))
     );
     carts[sessionUser.id] = validItems;
     writeJsonFile(CARTS_FILE, carts);
@@ -2759,7 +2751,7 @@ app.post(["/api/conversations", "/conversations"], (req, res) => {
       }
       const lastMsg = sanitizedMessages.length > 0 ? sanitizedMessages[sanitizedMessages.length - 1] : null;
       const nowIso = new Date().toISOString();
-      const targetUser = readJsonFile<any[]>(USERS_FILE, []).find(u => u && u.id === incomingId2);
+      const targetUser = authHelpers?.findUserById(incomingId2);
       const created = {
         id: conv.id,
         userId: sessionUser.id,
@@ -2883,7 +2875,7 @@ app.post(["/api/conversations/:id/messages", "/conversations/:id/messages"], (re
       if (!isActiveRegisteredUser(otherId)) {
         return res.status(404).json({ error: "PARTICIPANT_NOT_FOUND", message: "المستخدم المستهدف غير موجود أو تم حذف حسابه." });
       }
-      const targetUser = readJsonFile<any[]>(USERS_FILE, []).find(u => u && u.id === otherId);
+      const targetUser = authHelpers?.findUserById(otherId);
       const targetType = conversation.type === "market" ? "market" : "social";
       const normalizedConvId = id.trim().toLowerCase();
       const newConv = {

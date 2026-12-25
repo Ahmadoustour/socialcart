@@ -1,5 +1,7 @@
 import type express from "express";
 import crypto from "crypto";
+import fs from "fs";
+import { StandardBloomFilter, CountingBloomFilter } from "./serverBloomFilters";
 
 export interface AuthSecurityDeps {
   USERS_FILE: string;
@@ -586,8 +588,8 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     AUTH_SECURITY_STATE_FILE,
     SESSION_SECRET,
     SERVER_FAKE_USERNAMES,
-    readJsonFile,
-    writeJsonFile,
+    readJsonFile: rawReadJsonFile,
+    writeJsonFile: rawWriteJsonFile,
     sanitizeStringValue,
     getTrustedClientIp,
     isRequestHttps,
@@ -595,6 +597,107 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     sendSystemEmail,
     onAccountDeleted
   } = deps;
+
+  // --- In-Memory User Index + Bloom Filters (negative-lookup fast paths; always verified against exact stores) ---
+  let usersMemoryCache: any[] | null = null;
+  let usersFileStamp = "";
+  const usersById = new Map<string, any>();
+  const usersByUsername = new Map<string, Set<string>>();
+  const usersByEmail = new Map<string, Set<string>>();
+  const usernameBloom = new CountingBloomFilter(2048, 0.001);
+  const emailBloom = new CountingBloomFilter(2048, 0.001);
+  const revokedTokensBloom = new StandardBloomFilter(4096, 0.001);
+  const revokedUsersBloom = new StandardBloomFilter(2048, 0.001);
+  const retiredEmailBloom = new CountingBloomFilter(2048, 0.001);
+
+  function getUsersFileStamp(): string {
+    try {
+      const st = fs.statSync(USERS_FILE);
+      return `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+    } catch {
+      return "missing";
+    }
+  }
+
+  function addIndexEntry(map: Map<string, Set<string>>, key: string, userId: string) {
+    if (!key || !userId) return;
+    let set = map.get(key);
+    if (!set) {
+      set = new Set<string>();
+      map.set(key, set);
+    }
+    set.add(userId);
+  }
+
+  function rebuildUserIndexes(list: any[]) {
+    usersById.clear();
+    usersByUsername.clear();
+    usersByEmail.clear();
+    const unameKeys: string[] = [];
+    const emailKeys: string[] = [];
+
+    for (const u of list) {
+      if (!u || typeof u !== "object" || !u.id) continue;
+      usersById.set(u.id, u);
+      if (u.username) {
+        const rawU = String(u.username).trim().replace(/\s+/g, "");
+        if (STRICT_ASCII_USERNAME_RX.test(rawU)) {
+          const cleanU = rawU.toLowerCase();
+          addIndexEntry(usersByUsername, cleanU, u.id);
+          unameKeys.push(cleanU);
+        }
+      }
+      if (u.email) {
+        const rawE = String(u.email).trim();
+        const lowerE = rawE.toLowerCase();
+        const canonE = canonicalizeEmail(rawE);
+        if (lowerE) {
+          addIndexEntry(usersByEmail, lowerE, u.id);
+          emailKeys.push(lowerE);
+        }
+        if (canonE && canonE !== lowerE) {
+          addIndexEntry(usersByEmail, canonE, u.id);
+          emailKeys.push(canonE);
+        }
+      }
+    }
+    usernameBloom.rebuild(unameKeys);
+    emailBloom.rebuild(emailKeys);
+  }
+
+  function ensureFreshUserCache(): any[] {
+    const stamp = getUsersFileStamp();
+    if (usersMemoryCache === null || stamp !== usersFileStamp) {
+      const loaded = rawReadJsonFile<any[]>(USERS_FILE, []);
+      usersMemoryCache = Array.isArray(loaded) ? loaded : [];
+      usersFileStamp = stamp;
+      rebuildUserIndexes(usersMemoryCache);
+    }
+    return usersMemoryCache;
+  }
+
+  function readJsonFile<T>(filePath: string, defaultValue: T): T {
+    if (filePath === USERS_FILE) {
+      return ensureFreshUserCache().slice() as unknown as T;
+    }
+    return rawReadJsonFile<T>(filePath, defaultValue);
+  }
+
+  function writeJsonFile<T>(filePath: string, data: T): boolean {
+    const ok = rawWriteJsonFile<T>(filePath, data);
+    if (filePath === USERS_FILE && ok) {
+      usersMemoryCache = Array.isArray(data) ? data.slice() : [];
+      usersFileStamp = getUsersFileStamp();
+      rebuildUserIndexes(usersMemoryCache);
+    }
+    return ok;
+  }
+
+  function findUserById(userId: string): any | undefined {
+    if (!userId) return undefined;
+    ensureFreshUserCache();
+    return usersById.get(userId);
+  }
 
   // --- Persistent Stores ---
   interface SessionEntry {
@@ -692,9 +795,11 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
   const revokedTokensStore = new Map<string, number>(
     Object.entries(initialRevokedTokens && typeof initialRevokedTokens === "object" ? initialRevokedTokens : {})
   );
+  revokedTokensBloom.rebuild(revokedTokensStore.keys());
 
   const initialRevokedIds = readJsonFile<string[]>(REVOKED_USERS_FILE, []);
   const revokedDeletedUserIds = new Set<string>(Array.isArray(initialRevokedIds) ? initialRevokedIds.filter(Boolean) : []);
+  revokedUsersBloom.rebuild(revokedDeletedUserIds);
 
   const defaultState: PersistedSecurityState = {
     throttles: {},
@@ -721,6 +826,7 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
   const pendingDeleteOtps = new Map<string, PendingOtpRecord>(Object.entries(loadedState.pendingDeleteOtps || {}));
   const pendingRegistrations = new Map<string, PendingOtpRecord>(Object.entries(loadedState.pendingRegistrations || {}));
   const retiredEmailsStore = new Map<string, string>(Object.entries(loadedState.retiredEmails || {}));
+  retiredEmailBloom.rebuild(retiredEmailsStore.keys());
   const botQuarantineStore = new Map<string, number>(Object.entries(loadedState.botQuarantine || {}));
   const botStrikeStore = new Map<string, number[]>(Object.entries(loadedState.botStrikes || {}));
   const botVerifyFailStore = new Map<string, number[]>(Object.entries(loadedState.botVerifyFails || {}));
@@ -812,6 +918,12 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     }
   }
 
+  function recordRevokedToken(key: string, expiresAt: number) {
+    if (!key) return;
+    revokedTokensStore.set(key, expiresAt);
+    revokedTokensBloom.add(key);
+  }
+
   function pruneExpiredRevokedTokens() {
     const now = Date.now();
     let changed = false;
@@ -821,28 +933,89 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
         changed = true;
       }
     }
-    if (changed) writeJsonFile(REVOKED_TOKENS_FILE, Object.fromEntries(revokedTokensStore.entries()));
+    if (changed) {
+      revokedTokensBloom.rebuild(revokedTokensStore.keys());
+      writeJsonFile(REVOKED_TOKENS_FILE, Object.fromEntries(revokedTokensStore.entries()));
+    }
   }
 
   function addRevokedToken(rawToken: string, expiresAt = Date.now() + SESSION_TTL_MS) {
     if (!rawToken) return;
     const now = Date.now();
+    let pruned = false;
     for (const [k, exp] of revokedTokensStore.entries()) {
-      if (now > exp) revokedTokensStore.delete(k);
+      if (now > exp) {
+        revokedTokensStore.delete(k);
+        pruned = true;
+      }
     }
-    revokedTokensStore.set(rawToken, expiresAt);
-    revokedTokensStore.set(hashTokenSha256(rawToken), expiresAt);
+    recordRevokedToken(rawToken, expiresAt);
+    recordRevokedToken(hashTokenSha256(rawToken), expiresAt);
+    if (pruned) {
+      revokedTokensBloom.rebuild(revokedTokensStore.keys());
+    }
     writeJsonFile(REVOKED_TOKENS_FILE, Object.fromEntries(revokedTokensStore.entries()));
   }
 
   function isTokenRevoked(rawToken: string): boolean {
     if (!rawToken) return false;
+    const hashed = hashTokenSha256(rawToken);
+    // Fast negative check via Bloom Filter (0% false negatives)
+    if (!revokedTokensBloom.mightContain(rawToken) && !revokedTokensBloom.mightContain(hashed)) {
+      return false;
+    }
     const now = Date.now();
     const rawExp = revokedTokensStore.get(rawToken);
     if (rawExp && rawExp > now) return true;
-    const hashExp = revokedTokensStore.get(hashTokenSha256(rawToken));
+    const hashExp = revokedTokensStore.get(hashed);
     if (hashExp && hashExp > now) return true;
     return false;
+  }
+
+  function isUserIdRevoked(uid: string): boolean {
+    const cleanUid = String(uid || "").trim();
+    if (!cleanUid) return false;
+    if (!revokedUsersBloom.mightContain(cleanUid)) return false;
+    return revokedDeletedUserIds.has(cleanUid);
+  }
+
+  function setRetiredEmail(canonEmail: string, userId: string) {
+    if (!canonEmail) return;
+    const existed = retiredEmailsStore.has(canonEmail);
+    retiredEmailsStore.set(canonEmail, userId);
+    if (!existed) {
+      retiredEmailBloom.add(canonEmail);
+      if (retiredEmailBloom.needsRebuild) {
+        retiredEmailBloom.rebuild(retiredEmailsStore.keys());
+      }
+    }
+  }
+
+  function deleteRetiredEmail(canonEmail: string) {
+    if (!canonEmail) return;
+    if (retiredEmailsStore.delete(canonEmail)) {
+      retiredEmailBloom.remove(canonEmail);
+      if (retiredEmailBloom.needsRebuild) {
+        retiredEmailBloom.rebuild(retiredEmailsStore.keys());
+      }
+    }
+  }
+
+  function clearRetiredEmails() {
+    retiredEmailsStore.clear();
+    retiredEmailBloom.clear();
+  }
+
+  function isEmailRetired(canonEmail: string): boolean {
+    if (!canonEmail) return false;
+    if (!retiredEmailBloom.mightContain(canonEmail)) return false;
+    return retiredEmailsStore.has(canonEmail);
+  }
+
+  function hasActiveUser(userId: string): boolean {
+    const cleanId = String(userId || "").trim();
+    if (!cleanId || isUserIdRevoked(cleanId)) return false;
+    return Boolean(findUserById(cleanId));
   }
 
   function persistSessionsStore() {
@@ -859,6 +1032,7 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     const cleanUid = String(uid || "").trim();
     if (!cleanUid) return;
     revokedDeletedUserIds.add(cleanUid);
+    revokedUsersBloom.add(cleanUid);
     writeJsonFile(REVOKED_USERS_FILE, Array.from(revokedDeletedUserIds));
   }
 
@@ -1165,7 +1339,7 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       const oldest = userSessions.shift();
       if (oldest) {
         sessionsStore.delete(oldest[0]);
-        revokedTokensStore.set(oldest[0], oldest[1].expiresAt);
+        recordRevokedToken(oldest[0], oldest[1].expiresAt);
       }
     }
 
@@ -1204,7 +1378,7 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     for (const [tokenHash, entry] of sessionsStore.entries()) {
       if (entry.userId === userId && tokenHash !== exceptTokenHash) {
         sessionsStore.delete(tokenHash);
-        revokedTokensStore.set(tokenHash, Math.max(entry.expiresAt, now + SESSION_TTL_MS));
+        recordRevokedToken(tokenHash, Math.max(entry.expiresAt, now + SESSION_TTL_MS));
         changed = true;
       }
     }
@@ -1231,12 +1405,12 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       persistSessionsStore();
       return { revoked: true };
     }
-    if (revokedDeletedUserIds.has(entry.userId)) {
+    if (isUserIdRevoked(entry.userId)) {
       sessionsStore.delete(tokenHash);
       persistSessionsStore();
       return { revoked: true, accountDeleted: true };
     }
-    const user = users.find(u => u && u.id === entry.userId);
+    const user = findUserById(entry.userId) ?? users.find(u => u && u.id === entry.userId);
     if (!user) return { revoked: true, accountDeleted: true };
 
     // Password change grace margin (500ms)
@@ -1707,7 +1881,8 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       writeJsonFile(SESSIONS_FILE, {});
       sessionsStore.clear();
       revokedDeletedUserIds.clear();
-      retiredEmailsStore.clear();
+      revokedUsersBloom.clear();
+      clearRetiredEmails();
       pendingRegistrations.clear();
       pendingEmailChangeOtps.clear();
       pendingEmailVerifyOtps.clear();
@@ -2035,30 +2210,51 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
   }
 
   function isUsernameOrEmailTaken(users: any[], username?: string, email?: string, excludeId?: string): { usernameTaken: boolean; emailTaken: boolean } {
+    if (usersMemoryCache === null) rebuildUserIndexes(users);
     let usernameTaken = false;
     let emailTaken = false;
     if (username) {
       const rawU = String(username).trim().replace(/\s+/g, "");
       if (STRICT_ASCII_USERNAME_RX.test(rawU)) {
         const cleanU = rawU.toLowerCase();
-        usernameTaken = users.some(u =>
-          u && (!excludeId || u.id !== excludeId) &&
-          !revokedDeletedUserIds.has(u.id) &&
-          u.username &&
-          String(u.username).trim().toLowerCase().replace(/\s+/g, "") === cleanU
-        );
+        // Fast negative check via Counting Bloom Filter, confirmed via O(1) exact index
+        if (usernameBloom.mightContain(cleanU)) {
+          const matchingIds = usersByUsername.get(cleanU);
+          if (matchingIds) {
+            for (const uid of matchingIds) {
+              if ((!excludeId || uid !== excludeId) && !isUserIdRevoked(uid)) {
+                usernameTaken = true;
+                break;
+              }
+            }
+          }
+        }
       }
     }
     if (email) {
       const rawE = String(email).trim();
       const canonE = canonicalizeEmail(rawE);
-      const cleanE = STRICT_ASCII_EMAIL_RX.test(rawE) ? rawE.toLowerCase() : rawE;
-      emailTaken = users.some(u =>
-        u && (!excludeId || u.id !== excludeId) &&
-        !revokedDeletedUserIds.has(u.id) &&
-        u.email &&
-        (String(u.email).trim().toLowerCase() === cleanE || canonicalizeEmail(u.email) === canonE)
-      ) || isEmailPendingByOther(canonE, excludeId);
+      const cleanE = rawE.toLowerCase();
+      // Always check pending email-change OTPs regardless of Bloom Filter result
+      if (isEmailPendingByOther(canonE, excludeId)) {
+        emailTaken = true;
+      } else if (emailBloom.mightContain(cleanE) || (canonE && emailBloom.mightContain(canonE))) {
+        const checkedIds = new Set<string>();
+        for (const key of [cleanE, canonE]) {
+          if (!key) continue;
+          const matchingIds = usersByEmail.get(key);
+          if (!matchingIds) continue;
+          for (const uid of matchingIds) {
+            if (checkedIds.has(uid)) continue;
+            checkedIds.add(uid);
+            if ((!excludeId || uid !== excludeId) && !isUserIdRevoked(uid)) {
+              emailTaken = true;
+              break;
+            }
+          }
+          if (emailTaken) break;
+        }
+      }
     }
     return { usernameTaken, emailTaken };
   }
@@ -2348,7 +2544,7 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
 
     pendingRegistrations.delete(canonEmail);
     clearThrottleKeys(throttleKeys);
-    retiredEmailsStore.delete(canonEmail);
+    deleteRetiredEmail(canonEmail);
 
     const newUser = {
       id: pending.userId,
@@ -2418,7 +2614,7 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     }
 
     // Reject retired/replaced old emails (401 generic anti-enumeration)
-    if (isEmail && retiredEmailsStore.has(canonIdent)) {
+    if (isEmail && isEmailRetired(canonIdent)) {
       const failState = recordThrottleFailureKeys(
         [accountLockKey, ipPairKey],
         THROTTLE_MAX_FAILURES,
@@ -2535,7 +2731,7 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
 
     // Check retired email status BEFORE clearing retired flag on legitimate owner login
     const canonLoginEmail = updatedUser.email ? canonicalizeEmail(updatedUser.email) : "";
-    const wasRetiredEmail = Boolean(canonLoginEmail && retiredEmailsStore.has(canonLoginEmail));
+    const wasRetiredEmail = Boolean(canonLoginEmail && isEmailRetired(canonLoginEmail));
     const isLiveBot = isAuthorizedLiveTestBot(req);
     const reqLangRaw = String(req.body?.lang || req.headers["accept-language"] || "ar").trim().toLowerCase();
     const alertLang: "ar" | "en" = reqLangRaw.startsWith("en") ? "en" : "ar";
@@ -2580,7 +2776,7 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     }
 
     // Clean retired flag if legitimate owner logs back in
-    if (canonLoginEmail) retiredEmailsStore.delete(canonLoginEmail);
+    if (canonLoginEmail) deleteRetiredEmail(canonLoginEmail);
     persistSecurityState();
 
     issueSession(req, res, updatedUser.id, users);
@@ -2695,7 +2891,7 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       if (!session.user) {
         return res.status(404).json({ success: false, message: "لم يتم العثور على الحساب." });
       }
-      if (retiredEmailsStore.has(canonEmailQ)) {
+      if (isEmailRetired(canonEmailQ)) {
         return res.status(404).json({ success: false, message: "لم يتم العثور على الحساب." });
       }
       if (!session.user.email || canonicalizeEmail(session.user.email) !== canonEmailQ) {
@@ -3372,8 +3568,8 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     clearThrottleKeys(throttleKeys);
 
     // Release old email immediately for 4-way/boomerang/multi-hop reuse; record retired email for login rejection
-    if (canonOld) retiredEmailsStore.set(canonOld, user.id);
-    retiredEmailsStore.delete(canonNew);
+    if (canonOld) setRetiredEmail(canonOld, user.id);
+    deleteRetiredEmail(canonNew);
 
     const idx = users.findIndex(u => u && u.id === user.id);
     if (idx < 0) return res.status(404).json({ success: false, message: "الحساب غير موجود." });
@@ -3538,8 +3734,8 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     const canon = canonicalizeEmail(rawEmail);
     // Anti-enumeration: identical 200 response for missing / unverified / retired emails!
     const users = readJsonFile<any[]>(USERS_FILE, []);
-    const user = !retiredEmailsStore.has(canon)
-      ? users.find(u => u && !revokedDeletedUserIds.has(u.id) && u.email && canonicalizeEmail(u.email) === canon)
+    const user = !isEmailRetired(canon)
+      ? users.find(u => u && !isUserIdRevoked(u.id) && u.email && canonicalizeEmail(u.email) === canon)
       : null;
 
     if (!user || !user.isEmailVerified) {
@@ -4032,11 +4228,11 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
 
       // Clear ALL retired email pointers belonging to this deleted user.id (including previously changed emails)
       const retiredEmailsForUser: string[] = [];
-      if (canonEmail) retiredEmailsStore.delete(canonEmail);
+      if (canonEmail) deleteRetiredEmail(canonEmail);
       for (const [retiredEmailKey, ownerId] of Array.from(retiredEmailsStore.entries())) {
         if (ownerId === targetUserId) {
           retiredEmailsForUser.push(retiredEmailKey.toLowerCase());
-          retiredEmailsStore.delete(retiredEmailKey);
+          deleteRetiredEmail(retiredEmailKey);
         }
       }
 
@@ -4495,7 +4691,7 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     } catch {
       return res.status(400).json({ error: "INVALID_IDENTIFIER", message: "صيغة المعرّف غير صالحة." });
     }
-    if (revokedDeletedUserIds.has(identifier) || revokedDeletedUserIds.has(decoded)) {
+    if (isUserIdRevoked(identifier) || isUserIdRevoked(decoded)) {
       return res.status(401).json({
         error: "ACCOUNT_DELETED",
         accountDeleted: true,
@@ -4516,14 +4712,30 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       }
     }
 
-    const user = users.find(u =>
-      u && !revokedDeletedUserIds.has(u.id) && (
-        u.id === identifier ||
-        u.id === decoded ||
-        (canonEmailId && u.email && canonicalizeEmail(u.email) === canonEmailId) ||
-        (cleanUsernameId && u.username && u.username.toLowerCase() === cleanUsernameId)
-      )
-    );
+    let user = usersById.get(identifier) || usersById.get(decoded);
+    if (user && isUserIdRevoked(user.id)) user = undefined;
+    if (!user && canonEmailId && emailBloom.mightContain(canonEmailId)) {
+      const ids = usersByEmail.get(canonEmailId);
+      if (ids) {
+        for (const uid of ids) {
+          if (!isUserIdRevoked(uid)) {
+            user = usersById.get(uid);
+            break;
+          }
+        }
+      }
+    }
+    if (!user && cleanUsernameId && usernameBloom.mightContain(cleanUsernameId)) {
+      const ids = usersByUsername.get(cleanUsernameId);
+      if (ids) {
+        for (const uid of ids) {
+          if (!isUserIdRevoked(uid)) {
+            user = usersById.get(uid);
+            break;
+          }
+        }
+      }
+    }
     if (!user) return res.status(404).json({ error: "User not found" });
     const isSelf = Boolean(session.user && session.user.id === user.id);
     return res.json(isSelf ? stripSensitiveUserFields(user) : stripPublicUserFields(user));
@@ -4679,6 +4891,9 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
   return {
     getAuthenticatedSession,
     stripSensitiveUserFields,
-    stripPublicUserFields
+    stripPublicUserFields,
+    isUserIdRevoked,
+    findUserById,
+    hasActiveUser
   };
 }

@@ -4,6 +4,8 @@
  * Escrow guarantee calculation, and Cloudflare status.
  */
 
+import { DANGEROUS_EXTENSIONS, SUSPICIOUS_DOMAINS, HIGH_RISK_TLDS } from './securityLists';
+
 // Known fake, dummy, and test card numbers to reject
 const KNOWN_DUMMY_CARDS = new Set([
   '4242424242424242',
@@ -148,18 +150,7 @@ export interface SecurityScanResult {
   protocol: 'https' | 'http' | 'blob' | 'unknown';
 }
 
-const DANGEROUS_EXTENSIONS = [
-  '.exe', '.bat', '.cmd', '.scr', '.vbs', '.js', '.jar', '.msi', '.pif', '.hta', '.reg',
-  '.ps1', '.sh', '.bin', '.com', '.cpl', '.gadget', '.inf', '.ins', '.inx', '.isu', '.job',
-  '.wsf', '.vbe', '.jse', '.dll', '.scr', '.py', '.php', '.asp', '.aspx', '.jsp'
-];
-
-const SUSPICIOUS_DOMAINS = [
-  'free-crypto', 'claim-gift', 'free-download-now', 'hack-', 'phish', 'login-verify-account',
-  'account-security-update', 'paypal-secure-login', 'apple-id-verify', 'steam-gift', 'discord-nitro-gift'
-];
-
-const HIGH_RISK_TLDS = ['.top', '.xyz', '.tk', '.ml', '.ga', '.cf', '.gq', '.buzz', '.fit', '.pw'];
+// Shared DANGEROUS_EXTENSIONS, SUSPICIOUS_DOMAINS, and HIGH_RISK_TLDS imported from ./securityLists
 
 function decodeMultiPass(input: string, maxPasses = 3): string {
   let out = input;
