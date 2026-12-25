@@ -2,12 +2,13 @@ import React from 'react';
 
 interface SkeletonProps {
   className?: string;
+  as?: 'div' | 'span';
 }
 
 const hasBgUtility = (cls: string): boolean => /(?:^|\s)(?:[a-z-]+:)*!?bg-/.test(cls);
 
-export const Skeleton: React.FC<SkeletonProps> = ({ className = '' }) => (
-  <div
+export const Skeleton: React.FC<SkeletonProps> = ({ className = '', as: Tag = 'div' }) => (
+  <Tag
     aria-hidden="true"
     className={`animate-pulse rounded-lg ${hasBgUtility(className) ? '' : 'bg-slate-200 dark:bg-slate-800'} ${className}`}
   />

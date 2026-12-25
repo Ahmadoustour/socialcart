@@ -1465,7 +1465,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 >
                   {usernameCheckStatus === 'checking' ? (
                     <>
-                      <Skeleton className="inline-block w-14 h-2.5 rounded-full" />
+                      <Skeleton as="span" className="inline-block w-14 h-2.5 rounded-full" />
                       <span>جاري فحص التوفر...</span>
                     </>
                   ) : usernameCheckStatus === 'available' ? (
