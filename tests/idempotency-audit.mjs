@@ -514,7 +514,18 @@ async function run() {
     };
     const testUserIds = new Set(createdUsers.map(u => u.user.id));
     cleanArrayFile(path.join(DATA_DIR, 'users.json'), u => !testUserIds.has(u?.id));
-    cleanArrayFile(path.join(DATA_DIR, 'sessions.json'), s => !testUserIds.has(s?.userId));
+    try {
+      const sessFile = path.join(DATA_DIR, 'sessions.json');
+      if (fs.existsSync(sessFile)) {
+        const parsed = JSON.parse(fs.readFileSync(sessFile, 'utf8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          for (const [k, v] of Object.entries(parsed)) {
+            if (testUserIds.has(v?.userId)) delete parsed[k];
+          }
+          fs.writeFileSync(sessFile, JSON.stringify(parsed, null, 2));
+        }
+      }
+    } catch {}
     cleanArrayFile(path.join(DATA_DIR, 'posts.json'), p => !createdPostIds.includes(p?.id));
     cleanArrayFile(path.join(DATA_DIR, 'products.json'), p => !createdProdIds.includes(p?.id));
     cleanArrayFile(path.join(DATA_DIR, 'orders.json'), o => !testUserIds.has(o?.buyerId) && !testUserIds.has(o?.sellerId));

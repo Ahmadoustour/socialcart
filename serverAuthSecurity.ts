@@ -4592,7 +4592,28 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       const pv = validatePatternFormat(req.body.patternPath);
       ok = Boolean(pv.valid && user.patternHash && verifyLiteralPasswordTimingSafe(pv.normalized, user.patternHash));
     } else if (req.body?.signature && req.body?.challenge) {
-      ok = Boolean(user.webauthnPublicKey && verifyEcdsaSignature(user.webauthnPublicKey, Buffer.from(String(req.body.challenge), "utf8"), String(req.body.signature)));
+      const idx = users.findIndex(u => u && u.id === user.id);
+      const expectedChallenge = typeof user.webauthnChallenge === "string" ? user.webauthnChallenge : "";
+      const challengeExp = Number(user.webauthnChallengeExpiresAt || 0);
+      // Consume challenge atomically BEFORE verifying signature to prevent replay
+      if (idx >= 0) {
+        users[idx] = { ...users[idx], webauthnChallenge: undefined, webauthnChallengeExpiresAt: undefined };
+        writeJsonFile(USERS_FILE, users);
+      }
+      const submittedChallenge = String(req.body.challenge || "");
+      const challengeFresh = Boolean(expectedChallenge && Date.now() <= challengeExp);
+      const expectedBuf = Buffer.from(expectedChallenge, "utf8");
+      const submittedBuf = Buffer.from(submittedChallenge, "utf8");
+      const challengeMatches = Boolean(
+        challengeFresh &&
+        expectedBuf.length === submittedBuf.length &&
+        crypto.timingSafeEqual(expectedBuf, submittedBuf)
+      );
+      ok = Boolean(
+        challengeMatches &&
+        user.webauthnPublicKey &&
+        verifyEcdsaSignature(user.webauthnPublicKey, Buffer.from(expectedChallenge, "utf8"), String(req.body.signature))
+      );
     } else {
       return res.status(400).json({ success: false, message: "يرجى تقديم رمز PIN أو النمط أو توقيع البصمة." });
     }
@@ -4675,6 +4696,8 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       .replace(/'/g, "&#39;");
 
   app.post("/api/auth/card-otp/request", async (req, res) => {
+    let rollbackUserId: string | null = null;
+    let rollbackPrevEntry: CardOtpEntry | undefined;
     try {
       const users = readJsonFile<any[]>(USERS_FILE, []);
       const session = getAuthenticatedSession(req, users);
@@ -4734,6 +4757,8 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
         attempts: 0,
         lastSentAt: now
       });
+      rollbackUserId = user.id;
+      rollbackPrevEntry = prev;
 
       const last4 = action === "save" ? pendingCard.last4 : String(user.savedCard?.last4 || "****");
       const cardType = action === "save" ? pendingCard.cardType : String(user.savedCard?.cardType || "بطاقة");
@@ -4775,12 +4800,17 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
         });
       }
 
+      rollbackUserId = null;
       return res.json({
         success: true,
         deliveryStatus: mailRes.deliveryStatus,
         message: "تم إرسال رمز التحقق الأمني إلى بريدك الإلكتروني بنجاح."
       });
     } catch {
+      if (rollbackUserId) {
+        if (rollbackPrevEntry) cardOtpStore.set(rollbackUserId, rollbackPrevEntry);
+        else cardOtpStore.delete(rollbackUserId);
+      }
       return res.status(500).json({ success: false, message: "تعذر إرسال رمز التحقق حالياً." });
     }
   });

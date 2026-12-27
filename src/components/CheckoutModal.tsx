@@ -137,7 +137,13 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       const data = await response.json();
 
       if (!response.ok || !data.success) {
-        if (response.status !== 409) {
+        const isDefinitiveClientReject =
+          response.status >= 400 &&
+          response.status < 500 &&
+          response.status !== 408 &&
+          response.status !== 409 &&
+          response.status !== 429;
+        if (isDefinitiveClientReject) {
           idempotencyKeyRef.current = '';
         }
         setCardError(data.message || `❌ رفض البنك المعاملة: رصيد البطاقة غير كافٍ أو البطاقة غير مقبولة.`);

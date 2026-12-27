@@ -229,6 +229,7 @@ app.use((req, res, next) => {
     "Access-Control-Allow-Headers",
     "Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Handshake-Token, X-Registration-Session-Token, X-Device-Id, X-Step-Up-Token, X-Bot-Token, X-Live-Test-Secret, X-Bypass-Cooldown, X-User-Id"
   );
+  res.header("Access-Control-Expose-Headers", "X-Cart-Version");
 
   // Baseline security headers on every response
   res.setHeader("X-Content-Type-Options", "nosniff");
@@ -1935,7 +1936,7 @@ app.post("/api/posts", (req, res) => {
       // Preserve existing server-authoritative comments and likes (comments are mutated only via /comments routes)
       const existingComments = sortCommentsDeterministic(Array.isArray(existing.comments) ? existing.comments : []);
       const existingLikes = (Array.isArray(existing.likedUserIds) ? existing.likedUserIds : []).filter((u: any) => u && u !== "guest");
-      posts[existingIndex] = {
+      const nextPost = {
         ...existing,
         title: post.title !== undefined ? post.title : existing.title,
         description: post.description !== undefined ? post.description : existing.description,
@@ -1954,6 +1955,10 @@ app.post("/api/posts", (req, res) => {
         likesCount: existingLikes.length,
         createdAt: existing.createdAt || new Date().toISOString() // STRICT IMMUTABILITY
       };
+      if (JSON.stringify(nextPost) === JSON.stringify(existing)) {
+        return res.json(existing);
+      }
+      posts[existingIndex] = nextPost;
     } else {
       // Server deduplication: compare against server clock so omitted/stale client createdAt cannot bypass dedup
       const nowMs = Date.now();
@@ -2127,6 +2132,7 @@ app.post("/api/posts/:id/like", (req, res) => {
       return String(uid).trim() === rawId;
     };
 
+    const rawLikesLen = Array.isArray(post.likedUserIds) ? post.likedUserIds.length : 0;
     const isAlreadyLiked = likedUserIds.some(matchesCurrentUser);
     const shouldLike = typeof desiredLiked === "boolean" ? desiredLiked : !isAlreadyLiked;
 
@@ -2137,6 +2143,15 @@ app.post("/api/posts/:id/like", (req, res) => {
     }
 
     likedUserIds = Array.from(new Set(likedUserIds.filter(uid => uid && String(uid).trim().toLowerCase() !== "guest")));
+
+    if (shouldLike === isAlreadyLiked && likedUserIds.length === rawLikesLen && post.likesCount === likedUserIds.length) {
+      return res.json({
+        success: true,
+        id: post.id,
+        likedUserIds,
+        likesCount: likedUserIds.length
+      });
+    }
 
     const updatedPost = {
       ...post,
@@ -2303,9 +2318,9 @@ app.post("/api/products", (req, res) => {
           }
           const nextRating = Math.max(1, Math.min(5, Number(r.rating || 5)));
           const nextComment = typeof r.comment === "string" ? r.comment.trim() : "";
-          // Dedup recent identical review from same buyer arriving with a new rev_<uuid>
+          // Dedup recent identical review from same buyer arriving with a new rev_<uuid> (including within same payload)
           if (!currentRev) {
-            const isRecentDup = existingReviews.some((er: any) =>
+            const isRecentDup = Array.from(reviewMap.values()).some((er: any) =>
               er &&
               String(er.buyerId || "").trim() === sessionUser.id &&
               Number(er.rating) === nextRating &&
@@ -2356,7 +2371,7 @@ app.post("/api/products", (req, res) => {
       }
 
       // Explicit allow-list protects server-owned salesCount, reviews, createdAt, and seller rating/counts
-      products[existingIndex] = {
+      const nextProduct = {
         ...existing,
         title: product.title !== undefined ? product.title : existing.title,
         description: product.description !== undefined ? product.description : existing.description,
@@ -2378,6 +2393,10 @@ app.post("/api/products", (req, res) => {
           avatar: sessionUser.avatar
         }
       };
+      if (JSON.stringify(nextProduct) === JSON.stringify(existing)) {
+        return res.json(existing);
+      }
+      products[existingIndex] = nextProduct;
     } else {
       // Server deduplication: compare against server clock so omitted/stale client createdAt cannot bypass dedup
       const nowMs = Date.now();
@@ -2659,6 +2678,29 @@ authHelpers = registerAuthSecurityRoutes(app, {
           }
         }
         if (otherCartsChanged) writeJsonFile(CARTS_FILE, carts);
+      }
+
+      // 4b. Clean deleted user's cartVersions entry (both in-memory Map and cart_versions.json)
+      const isStandardUuidDelId = /^usr_[0-9a-f-]+$/i.test(String(deletedId || ""));
+      const legacySafeDelId = isStandardUuidDelId ? String(deletedId).toLowerCase().replace(/[^a-z0-9_]/g, "_") : "";
+      const normDelUname = String(deletedUname || "").trim().toLowerCase().replace(/\s+/g, "");
+      const normDelEmail = String(deletedEmail || "").trim().toLowerCase();
+      let cartVersionsChanged = false;
+      for (const k of Array.from(cartVersions.keys())) {
+        const kl = k.toLowerCase();
+        if (
+          k === deletedId ||
+          (isStandardUuidDelId && kl === String(deletedId).toLowerCase()) ||
+          (legacySafeDelId && kl === legacySafeDelId) ||
+          (normDelUname && kl === normDelUname) ||
+          (normDelEmail && kl === normDelEmail)
+        ) {
+          cartVersions.delete(k);
+          cartVersionsChanged = true;
+        }
+      }
+      if (cartVersionsChanged) {
+        persistCartVersions();
       }
 
       // 5. Preserve orders for the other party with "الحساب محذوف" label; delete only if both parties deleted
@@ -2963,6 +3005,11 @@ app.get(["/api/cart", "/cart"], (req, res) => {
   try {
     const carts = readJsonFile<Record<string, any[]>>(CARTS_FILE, {});
     const items = Array.isArray(carts[sessionUser.id]) ? carts[sessionUser.id].filter(c => c && c.product && c.product.id) : [];
+    const currentVer = cartVersions.get(sessionUser.id) ?? 0;
+    res.setHeader("X-Cart-Version", String(currentVer));
+    if (req.query?.includeVersion === "true") {
+      return res.json({ items, version: currentVer });
+    }
     res.json(items);
   } catch (error: any) {
     res.status(500).json({ error: error.message || "Failed to read cart" });
@@ -3203,6 +3250,8 @@ app.post(["/api/conversations", "/conversations"], (req, res) => {
         return res.status(404).json({ error: "PARTICIPANT_NOT_FOUND", message: "المستخدم المستهدف غير موجود أو تم حذف حسابه." });
       }
       const sanitizedMessages: any[] = [];
+      const seenMsgIds = new Set<string>();
+      const newConvNowMs = Date.now();
       for (const m of (Array.isArray(conv.messages) ? conv.messages : [])) {
         if (!m || typeof m !== "object") continue;
         const msgIdRes = resolveEntityId(m.id, "msg", ["msg", "msg_init"]);
@@ -3213,12 +3262,33 @@ app.post(["/api/conversations", "/conversations"], (req, res) => {
         if (!msgMediaCheck.valid) {
           return res.status(400).json({ error: "INVALID_MEDIA", message: msgMediaCheck.reason });
         }
+        if (seenMsgIds.has(msgIdRes.id)) continue;
+        const msgText = typeof m.text === "string" ? m.text : "";
+        const hasMedia = Array.isArray(m.media) && m.media.length > 0;
+        const isRecentTextDup = !hasMedia && msgText.trim().length > 0 && sanitizedMessages.some((em: any) =>
+          em &&
+          em.senderId === sessionUser.id &&
+          (!Array.isArray(em.media) || em.media.length === 0) &&
+          String(em.text || "").trim() === msgText.trim() &&
+          Math.abs(newConvNowMs - new Date(em.createdAt || 0).getTime()) < 3000
+        );
+        const mediaSig = hasMedia ? m.media.map((mi: any) => `${mi?.type || ""}:${mi?.url || ""}`).join("|") : "";
+        const isRecentMediaDup = hasMedia && sanitizedMessages.some((em: any) =>
+          em &&
+          em.senderId === sessionUser.id &&
+          String(em.text || "").trim() === msgText.trim() &&
+          Array.isArray(em.media) && em.media.length > 0 &&
+          em.media.map((mi: any) => `${mi?.type || ""}:${mi?.url || ""}`).join("|") === mediaSig &&
+          Math.abs(newConvNowMs - new Date(em.createdAt || 0).getTime()) < 3000
+        );
+        if (isRecentTextDup || isRecentMediaDup) continue;
+        seenMsgIds.add(msgIdRes.id);
         sanitizedMessages.push({
           id: msgIdRes.id,
           senderId: sessionUser.id,
           senderUsername: sessionUser.username,
           senderAvatar: sessionUser.avatar,
-          text: typeof m.text === "string" ? m.text : "",
+          text: msgText,
           ...(Array.isArray(m.media) ? { media: m.media } : {}),
           createdAt: new Date().toISOString(),
           readByIds: [sessionUser.id]
@@ -3345,16 +3415,14 @@ app.post(["/api/conversations/:id/messages", "/conversations/:id/messages"], (re
       const lastMsg = conv.messages[conv.messages.length - 1];
       conv.lastMessage = lastMsg.text || (lastMsg.media?.length ? "ملف وسائط مرفق" : "");
       conv.lastMessageTime = lastMsg.createdAt || new Date().toISOString();
-      const allowedParticipants = new Set([conv.creatorId || conv.userId, conv.participantId].filter(Boolean));
-      if (unreadCountById && typeof unreadCountById === "object") {
-        const nextUnreadById = { ...(conv.unreadCountById || {}) };
-        for (const [uidKey, val] of Object.entries(unreadCountById)) {
-          if (allowedParticipants.has(uidKey)) {
-            nextUnreadById[uidKey] = Math.max(0, Number(val) || 0);
-          }
-        }
-        conv.unreadCountById = nextUnreadById;
+      const otherParticipantId = (conv.creatorId || conv.userId) === sessionUser.id
+        ? conv.participantId
+        : (conv.creatorId || conv.userId);
+      const nextUnreadById = { ...(conv.unreadCountById || {}) };
+      if (otherParticipantId && otherParticipantId !== sessionUser.id) {
+        nextUnreadById[otherParticipantId] = Math.max(0, Number(nextUnreadById[otherParticipantId] || 0)) + 1;
       }
+      conv.unreadCountById = nextUnreadById;
       convs[existingIndex] = conv;
       writeJsonFile(CONVERSATIONS_FILE, convs);
       return res.json(conv);
@@ -3571,17 +3639,20 @@ app.delete(["/api/conversations/:id", "/conversations/:id"], (req, res) => {
     if (!isConversationParticipant(conv, requesterUserId)) {
       return res.status(403).json({ error: "FORBIDDEN", message: "غير مصرح بحذف هذه المحادثة." });
     }
-    const hiddenFor = Array.from(new Set([...(Array.isArray(conv.hiddenForUserIds) ? conv.hiddenForUserIds : []), requesterUserId]));
+    const prevHiddenFor = Array.isArray(conv.hiddenForUserIds) ? conv.hiddenForUserIds : [];
+    const wasAlreadyHidden = prevHiddenFor.includes(requesterUserId);
+    const hiddenFor = Array.from(new Set([...prevHiddenFor, requesterUserId]));
     const deletedFor = Array.isArray(conv.deletedParticipantIds) ? conv.deletedParticipantIds : [];
     const creatorKey = conv.creatorId || conv.userId;
     const creatorRemoved = Boolean(conv.creatorDeleted || (creatorKey && (hiddenFor.includes(creatorKey) || deletedFor.includes(creatorKey))));
     const participantRemoved = Boolean(conv.participantDeleted || (conv.participantId && (hiddenFor.includes(conv.participantId) || deletedFor.includes(conv.participantId))));
     if (creatorRemoved && participantRemoved) {
       convs.splice(idx, 1);
-    } else {
+      writeJsonFile(CONVERSATIONS_FILE, convs);
+    } else if (!wasAlreadyHidden) {
       convs[idx] = { ...conv, hiddenForUserIds: hiddenFor };
+      writeJsonFile(CONVERSATIONS_FILE, convs);
     }
-    writeJsonFile(CONVERSATIONS_FILE, convs);
     res.json({ success: true, id, hiddenForUser: requesterUserId });
   } catch (error: any) {
     res.status(500).json({ error: error.message || "Failed to delete conversation" });

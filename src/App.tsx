@@ -593,8 +593,11 @@ export default function App() {
 
         setIsCartLoading(true);
         fetchRemoteCart(currentId, getActiveSyncSignal())
-          .then(({ items: remoteCart, authoritative }) => {
+          .then(({ items: remoteCart, authoritative, version: serverVersion }) => {
             if (cancelled || cartMutationEpochRef.current !== epochAtStart || sessionEpochRef.current !== syncEpochAtStart) return;
+            if (authoritative && typeof serverVersion === 'number' && serverVersion > cartMutationEpochRef.current) {
+              cartMutationEpochRef.current = serverVersion;
+            }
             const baseCart = authoritative ? remoteCart : localUserCart;
             const mergedCart = [...baseCart];
             guestCart.forEach(gItem => {
@@ -609,7 +612,6 @@ export default function App() {
               }
             });
             const mergedJson = JSON.stringify(mergedCart);
-            lastSyncedCartJsonRef.current = mergedJson;
             setCartItems(mergedCart);
             try {
               localStorage.setItem(getUserStorageKey('socialcart_cart', currentId), mergedJson);
@@ -617,8 +619,29 @@ export default function App() {
             } catch {}
             cartSyncedUserIdRef.current = currentId;
             if (guestCart.length > 0 || !authoritative) {
-              cartMutationEpochRef.current += 1;
-              saveRemoteCart(currentId, mergedCart, getActiveSyncSignal(), cartMutationEpochRef.current);
+              const saveVer = cartMutationEpochRef.current + 1;
+              cartMutationEpochRef.current = saveVer;
+              void saveRemoteCart(currentId, mergedCart, getActiveSyncSignal(), saveVer).then(async (res) => {
+                if (cancelled || sessionEpochRef.current !== syncEpochAtStart) return;
+                if (res.ok && res.stale && typeof res.version === 'number') {
+                  const retryVer = Math.max(cartMutationEpochRef.current, res.version) + 1;
+                  cartMutationEpochRef.current = retryVer;
+                  const retryRes = await saveRemoteCart(currentId, mergedCart, getActiveSyncSignal(), retryVer);
+                  if (retryRes.ok && !retryRes.stale) {
+                    lastSyncedCartJsonRef.current = mergedJson;
+                    if (typeof retryRes.version === 'number' && retryRes.version > cartMutationEpochRef.current) {
+                      cartMutationEpochRef.current = retryRes.version;
+                    }
+                  }
+                } else if (res.ok && !res.stale) {
+                  lastSyncedCartJsonRef.current = mergedJson;
+                  if (typeof res.version === 'number' && res.version > cartMutationEpochRef.current) {
+                    cartMutationEpochRef.current = res.version;
+                  }
+                }
+              });
+            } else {
+              lastSyncedCartJsonRef.current = mergedJson;
             }
           })
           .finally(() => {
@@ -627,6 +650,7 @@ export default function App() {
       } else {
         cartSyncedUserIdRef.current = null;
         lastSyncedCartJsonRef.current = '';
+        cartMutationEpochRef.current = 0;
         if (cartSaveTimerRef.current) {
           clearTimeout(cartSaveTimerRef.current);
           cartSaveTimerRef.current = null;
@@ -641,9 +665,12 @@ export default function App() {
           const syncEpochAtStart = sessionEpochRef.current;
           setIsCartLoading(true);
           fetchRemoteCart(currentId, getActiveSyncSignal())
-            .then(({ items: remoteCart, authoritative }) => {
+            .then(({ items: remoteCart, authoritative, version: serverVersion }) => {
               if (cancelled || cartMutationEpochRef.current !== epochAtStart || sessionEpochRef.current !== syncEpochAtStart) return;
               if (authoritative) {
+                if (typeof serverVersion === 'number' && serverVersion > cartMutationEpochRef.current) {
+                  cartMutationEpochRef.current = serverVersion;
+                }
                 const remoteJson = JSON.stringify(remoteCart);
                 lastSyncedCartJsonRef.current = remoteJson;
                 setCartItems(remoteCart);
@@ -684,9 +711,12 @@ export default function App() {
       const syncEpochAtStart = sessionEpochRef.current;
       setIsCartLoading(true);
       fetchRemoteCart(currentId, getActiveSyncSignal())
-        .then(({ items: remoteCart, authoritative }) => {
+        .then(({ items: remoteCart, authoritative, version: serverVersion }) => {
           if (cancelled || cartMutationEpochRef.current !== epochAtStart || sessionEpochRef.current !== syncEpochAtStart) return;
           if (authoritative) {
+            if (typeof serverVersion === 'number' && serverVersion > cartMutationEpochRef.current) {
+              cartMutationEpochRef.current = serverVersion;
+            }
             const remoteJson = JSON.stringify(remoteCart);
             lastSyncedCartJsonRef.current = remoteJson;
             setCartItems(remoteCart);
@@ -745,13 +775,33 @@ export default function App() {
           return;
         }
         activeSig.addEventListener('abort', onActiveAbort, { once: true });
-        lastSyncedCartJsonRef.current = snapshotJson;
-        saveRemoteCart(targetUserId, snapshotItems, ac.signal, versionAtSchedule).finally(() => {
-          activeSig.removeEventListener('abort', onActiveAbort);
-          if (cartSaveAbortRef.current === ac) {
-            cartSaveAbortRef.current = null;
-          }
-        });
+        saveRemoteCart(targetUserId, snapshotItems, ac.signal, versionAtSchedule)
+          .then(async (res) => {
+            if (ac.signal.aborted || activeSig.aborted || previousUserIdRef.current !== targetUserId) return;
+            if (res.ok && res.stale && typeof res.version === 'number') {
+              const retryVer = Math.max(cartMutationEpochRef.current, res.version) + 1;
+              cartMutationEpochRef.current = retryVer;
+              const retryRes = await saveRemoteCart(targetUserId, snapshotItems, ac.signal, retryVer);
+              if (ac.signal.aborted || activeSig.aborted || previousUserIdRef.current !== targetUserId) return;
+              if (retryRes.ok && !retryRes.stale) {
+                lastSyncedCartJsonRef.current = snapshotJson;
+                if (typeof retryRes.version === 'number' && retryRes.version > cartMutationEpochRef.current) {
+                  cartMutationEpochRef.current = retryRes.version;
+                }
+              }
+            } else if (res.ok && !res.stale) {
+              lastSyncedCartJsonRef.current = snapshotJson;
+              if (typeof res.version === 'number' && res.version > cartMutationEpochRef.current) {
+                cartMutationEpochRef.current = res.version;
+              }
+            }
+          })
+          .finally(() => {
+            activeSig.removeEventListener('abort', onActiveAbort);
+            if (cartSaveAbortRef.current === ac) {
+              cartSaveAbortRef.current = null;
+            }
+          });
       }, 300);
     }
     return () => {
@@ -1558,48 +1608,53 @@ export default function App() {
     isLoggingOutRef.current = true;
     const activeUserId = currentUser.id;
     setIsLoggingOut(true);
-    // Immediately abort any pending background sync/save requests so stale responses cannot overwrite state (3.7)
-    cancelPendingBackgroundSync();
     try {
-      await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
-      await signOut(auth);
-    } catch (err) {
-      console.warn('Firebase signout error:', err);
-    }
-    previousUserIdRef.current = 'guest';
-    cartSyncedUserIdRef.current = null;
-    lastSyncedCartJsonRef.current = '';
-    handledTransactionIdsRef.current.clear();
-    submittedReportKeysRef.current.clear();
-    deletingPostIdsRef.current.clear();
-    deletingProductIdsRef.current.clear();
-    deletingConvIdsRef.current.clear();
-    if (cartSaveTimerRef.current) {
-      clearTimeout(cartSaveTimerRef.current);
-      cartSaveTimerRef.current = null;
-    }
-    if (cartSaveAbortRef.current) {
-      try { cartSaveAbortRef.current.abort(); } catch {}
-      cartSaveAbortRef.current = null;
-    }
-    setIsLoggedIn(false);
-    setCurrentUser(GUEST_USER);
-    setSessionGatewayError(null);
-    // Clear ONLY active user's session & draft keys while keeping other accounts' data intact (3.3)
-    try {
-      localStorage.setItem('socialcart_logged_in', 'false');
-      localStorage.removeItem('socialcart_user');
-    } catch {}
-    if (activeUserId && activeUserId !== 'guest') {
+      // Immediately abort any pending background sync/save requests so stale responses cannot overwrite state (3.7)
+      cancelPendingBackgroundSync();
       try {
-        localStorage.removeItem(getUserStorageKey('socialcart_draft', activeUserId));
+        await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
+        await signOut(auth);
+      } catch (err) {
+        console.warn('Firebase signout error:', err);
+      }
+      previousUserIdRef.current = 'guest';
+      cartSyncedUserIdRef.current = null;
+      lastSyncedCartJsonRef.current = '';
+      cartMutationEpochRef.current = 0;
+      handledTransactionIdsRef.current.clear();
+      submittedReportKeysRef.current.clear();
+      deletingPostIdsRef.current.clear();
+      deletingProductIdsRef.current.clear();
+      deletingConvIdsRef.current.clear();
+      isUpdatingProfileRef.current = false;
+      if (cartSaveTimerRef.current) {
+        clearTimeout(cartSaveTimerRef.current);
+        cartSaveTimerRef.current = null;
+      }
+      if (cartSaveAbortRef.current) {
+        try { cartSaveAbortRef.current.abort(); } catch {}
+        cartSaveAbortRef.current = null;
+      }
+      setIsLoggedIn(false);
+      setCurrentUser(GUEST_USER);
+      setSessionGatewayError(null);
+      // Clear ONLY active user's session & draft keys while keeping other accounts' data intact (3.3)
+      try {
+        localStorage.setItem('socialcart_logged_in', 'false');
+        localStorage.removeItem('socialcart_user');
       } catch {}
+      if (activeUserId && activeUserId !== 'guest') {
+        try {
+          localStorage.removeItem(getUserStorageKey('socialcart_draft', activeUserId));
+        } catch {}
+      }
+      setActiveTab('feed');
+      setActiveSection('social');
+    } finally {
+      setIsLoggingOut(false);
+      setIsLogoutModalOpen(false);
+      isLoggingOutRef.current = false;
     }
-    setActiveTab('feed');
-    setActiveSection('social');
-    setIsLoggingOut(false);
-    setIsLogoutModalOpen(false);
-    isLoggingOutRef.current = false;
   };
 
   const forceClearLocalSession = (
@@ -1649,8 +1704,15 @@ export default function App() {
     previousUserIdRef.current = 'guest';
     cartSyncedUserIdRef.current = null;
     lastSyncedCartJsonRef.current = '';
+    cartMutationEpochRef.current = 0;
     handledTransactionIdsRef.current.clear();
     startingConvKeysRef.current.clear();
+    submittedReportKeysRef.current.clear();
+    deletingPostIdsRef.current.clear();
+    deletingProductIdsRef.current.clear();
+    deletingConvIdsRef.current.clear();
+    isLoggingOutRef.current = false;
+    isUpdatingProfileRef.current = false;
     if (cartSaveTimerRef.current) {
       clearTimeout(cartSaveTimerRef.current);
       cartSaveTimerRef.current = null;
@@ -3000,8 +3062,9 @@ export default function App() {
 
   const handleToggleConversationUnread = (conversationId: string) => {
     const target = conversationsRef.current.find(c => c.id === conversationId);
+    if (!target) return;
     const userKey = (currentUser.username || '').toLowerCase().trim().replace(/^@/, '');
-    const currentStoredUnread = target ? getConversationUnreadCount(target, currentUser.username, null, currentUser.id) : 0;
+    const currentStoredUnread = getConversationUnreadCount(target, currentUser.username, null, currentUser.id);
     const newUnread = currentStoredUnread > 0 ? 0 : 1;
 
     if (newUnread > 0) {
@@ -3329,26 +3392,22 @@ export default function App() {
     }
 
     // 3. Persist safe profile fields to server REST API and Firebase Firestore only when changed
+    // Rely on saveRemoteUser's payload-keyed in-flight deduplication so distinct rapid edits are never dropped
     const syncSignal = getActiveSyncSignal();
-    const saveUserPromise = hasServerProfileFields && !isUpdatingProfileRef.current
-      ? (() => {
-          isUpdatingProfileRef.current = true;
-          return saveRemoteUser({
-            id: nextUser.id,
-            displayName: nextUser.displayName,
-            username: nextUser.username,
-            avatar: nextUser.avatar,
-            bio: nextUser.bio,
-            joinedDate: nextUser.joinedDate,
-            isVerifiedSeller: nextUser.isVerifiedSeller,
-            sellerRating: nextUser.sellerRating,
-            sellerReviewsCount: nextUser.sellerReviewsCount,
-            totalSales: nextUser.totalSales,
-            trustScore: nextUser.trustScore
-          } as User, syncSignal).finally(() => {
-            isUpdatingProfileRef.current = false;
-          });
-        })()
+    const saveUserPromise = hasServerProfileFields
+      ? saveRemoteUser({
+          id: nextUser.id,
+          displayName: nextUser.displayName,
+          username: nextUser.username,
+          avatar: nextUser.avatar,
+          bio: nextUser.bio,
+          joinedDate: nextUser.joinedDate,
+          isVerifiedSeller: nextUser.isVerifiedSeller,
+          sellerRating: nextUser.sellerRating,
+          sellerReviewsCount: nextUser.sellerReviewsCount,
+          totalSales: nextUser.totalSales,
+          trustScore: nextUser.trustScore
+        } as User, syncSignal)
       : Promise.resolve(null);
 
     // 4. If logged into Firebase Auth, synchronize profile fields safely

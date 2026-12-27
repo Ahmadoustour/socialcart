@@ -33,7 +33,7 @@ interface SocialFeedProps {
   currentUser: User;
   onLikePost: (postId: string) => void;
   onAddComment: (postId: string, text: string) => void;
-  onDeleteComment?: (postId: string, commentId: string) => void;
+  onDeleteComment?: (postId: string, commentId: string) => void | Promise<void>;
   onOpenCreatePost: () => void;
   onOpenReportModal: (targetType: 'post' | 'product', targetId: string, targetName: string) => void;
   onOpenDirectChat: (username: string, displayName: string, avatar: string, productTitle?: string, targetUserId?: string) => void;
@@ -50,7 +50,7 @@ interface PostCardProps {
   onSelectTag: (tag: string | null) => void;
   onLikePost: (postId: string) => void;
   onAddComment: (postId: string, text: string) => void;
-  onDeleteComment?: (postId: string, commentId: string) => void;
+  onDeleteComment?: (postId: string, commentId: string) => void | Promise<void>;
   onOpenReportModal: (targetType: 'post' | 'product', targetId: string, targetName: string) => void;
   onOpenDirectChat: (username: string, displayName: string, avatar: string, productTitle?: string, targetUserId?: string) => void;
   onOpenLightbox: (
@@ -433,7 +433,14 @@ const PostCard: React.FC<PostCardProps> = React.memo(({
                                 next.add(comment.id);
                                 return next;
                               });
-                              onDeleteComment(post.id, comment.id);
+                              Promise.resolve(onDeleteComment(post.id, comment.id)).finally(() => {
+                                setDeletingCommentIds(prev => {
+                                  if (!prev.has(comment.id)) return prev;
+                                  const next = new Set(prev);
+                                  next.delete(comment.id);
+                                  return next;
+                                });
+                              });
                             }}
                             className="text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 p-1 rounded-md transition disabled:opacity-40 disabled:pointer-events-none"
                             title="حذف هذا التعليق"
@@ -495,7 +502,7 @@ export const SocialFeed: React.FC<SocialFeedProps> = ({
   const stableLikePost = React.useCallback((postId: string) => callbacksRef.current.onLikePost(postId), []);
   const stableAddComment = React.useCallback((postId: string, text: string) => callbacksRef.current.onAddComment(postId, text), []);
   const stableDeleteComment = React.useCallback((postId: string, commentId: string) => {
-    callbacksRef.current.onDeleteComment?.(postId, commentId);
+    return callbacksRef.current.onDeleteComment?.(postId, commentId);
   }, []);
   const stableOpenReportModal = React.useCallback(
     (targetType: 'post' | 'product', targetId: string, targetName: string) =>

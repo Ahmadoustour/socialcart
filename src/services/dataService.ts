@@ -194,18 +194,7 @@ export async function addRemoteComment(
 ): Promise<{ comment?: any; comments?: any[]; post?: Post } | null> {
   bumpPostMutationEpoch();
 
-  // 1. Write to Firestore if ready (avoid setDoc postFallback merge that could overwrite newer fields)
-  if (isFirebaseReady()) {
-    try {
-      await updateDoc(doc(db, 'posts', postId), {
-        comments: arrayUnion(comment)
-      });
-    } catch (fbErr) {
-      console.warn('Notice: Firestore add comment:', fbErr);
-    }
-  }
-
-  // 2. Write to Express Backend (with postFallback so post 404 races never drop comments)
+  // 1. Validate & deduplicate on Express Backend FIRST
   try {
     const res = await fetch(`/api/posts/${encodeURIComponent(postId)}/comments`, {
       method: 'POST',
@@ -216,6 +205,16 @@ export async function addRemoteComment(
     bumpPostMutationEpoch();
     if (res.ok) {
       const data = await res.json();
+      // 2. Mirror accepted non-duplicate comment to Firestore
+      if (isFirebaseReady() && !data?.duplicate && data?.comment) {
+        try {
+          await updateDoc(doc(db, 'posts', postId), {
+            comments: arrayUnion(data.comment)
+          });
+        } catch (fbErr) {
+          console.warn('Notice: Firestore add comment:', fbErr);
+        }
+      }
       return {
         comment: data.comment,
         comments: Array.isArray(data.comments) ? data.comments : undefined,
@@ -279,16 +278,7 @@ export async function deleteRemoteComment(
 export async function saveRemotePost(post: Post): Promise<Post | null> {
   bumpPostMutationEpoch();
 
-  // 1. Write to Firebase Firestore
-  if (isFirebaseReady()) {
-    try {
-      await setDoc(doc(db, 'posts', post.id), post, { merge: true });
-    } catch (err) {
-      console.warn('Notice: Firestore save post:', err);
-    }
-  }
-
-  // 2. Write to Express Backend
+  // 1. Validate & deduplicate on Express Backend FIRST
   try {
     const res = await fetch('/api/posts', {
       method: 'POST',
@@ -298,7 +288,16 @@ export async function saveRemotePost(post: Post): Promise<Post | null> {
     });
     bumpPostMutationEpoch();
     if (res.ok) {
-      return await res.json();
+      const savedPost: Post = await res.json();
+      // 2. Mirror accepted post to Firebase Firestore only if not collapsed into a different duplicate ID
+      if (isFirebaseReady() && savedPost && savedPost.id === post.id) {
+        try {
+          await setDoc(doc(db, 'posts', savedPost.id), savedPost, { merge: true });
+        } catch (err) {
+          console.warn('Notice: Firestore save post:', err);
+        }
+      }
+      return savedPost;
     }
     console.warn('Notice: Server save post returned status:', res.status);
   } catch (err) {
@@ -606,21 +605,22 @@ export async function fetchRemoteProducts(): Promise<Product[]> {
 }
 
 export async function saveRemoteProduct(product: Product): Promise<void> {
-  if (isFirebaseReady()) {
-    try {
-      await setDoc(doc(db, 'products', product.id), product, { merge: true });
-    } catch (err) {
-      console.warn('Notice: Firestore save product:', err);
-    }
-  }
-
   try {
-    await fetch('/api/products', {
+    const res = await fetch('/api/products', {
       method: 'POST',
       credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(product)
     });
+    if (!res.ok) return;
+    const saved = await res.json().catch(() => null);
+    if (isFirebaseReady() && saved && saved.id === product.id) {
+      try {
+        await setDoc(doc(db, 'products', saved.id), saved, { merge: true });
+      } catch (err) {
+        console.warn('Notice: Firestore save product:', err);
+      }
+    }
   } catch (err) {
     console.warn('Notice: Server save product:', err);
   }
@@ -1152,36 +1152,43 @@ export async function fetchRemoteOrders(userId: string, email?: string): Promise
 }
 
 export async function saveRemoteOrder(order: Order): Promise<void> {
-  if (isFirebaseReady()) {
-    try {
-      await setDoc(doc(db, 'orders', order.id), order, { merge: true });
-    } catch (err) {}
-  }
-
   try {
-    await fetch('/api/orders', {
+    const res = await fetch('/api/orders', {
       method: 'POST',
       credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(order)
     });
+    if (!res.ok) return;
+    if (isFirebaseReady()) {
+      try {
+        await setDoc(doc(db, 'orders', order.id), order, { merge: true });
+      } catch (err) {}
+    }
   } catch (err) {}
 }
 
 export async function saveRemoteOrdersBatch(orders: Order[]): Promise<void> {
   if (!Array.isArray(orders) || orders.length === 0) return;
-  if (isFirebaseReady()) {
-    await Promise.allSettled(
-      orders.map(o => setDoc(doc(db, 'orders', o.id), o, { merge: true }).catch(() => {}))
-    );
-  }
   try {
-    await fetch('/api/orders', {
+    const res = await fetch('/api/orders', {
       method: 'POST',
       credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(orders)
     });
+    if (!res.ok) return;
+    const saved = await res.json().catch(() => null);
+    const savedOrders: Order[] = Array.isArray(saved)
+      ? saved
+      : (Array.isArray(saved?.orders) ? saved.orders : orders);
+    if (isFirebaseReady() && savedOrders.length > 0) {
+      await Promise.allSettled(
+        savedOrders
+          .filter(o => o && o.id)
+          .map(o => setDoc(doc(db, 'orders', o.id), o, { merge: true }).catch(() => {}))
+      );
+    }
   } catch (err) {}
 }
 
@@ -1290,18 +1297,31 @@ export async function deleteRemoteUser(userId: string): Promise<void> {
 // 6. CART PERSISTENCE (PER-USER)
 // ==========================================
 
-export async function fetchRemoteCart(userId: string, signal?: AbortSignal): Promise<{ items: CartItem[]; authoritative: boolean }> {
+export async function fetchRemoteCart(
+  userId: string,
+  signal?: AbortSignal
+): Promise<{ items: CartItem[]; authoritative: boolean; version: number }> {
   if (!userId || userId === 'guest' || signal?.aborted) {
-    return { items: [], authoritative: false };
+    return { items: [], authoritative: false, version: 0 };
   }
 
   try {
-    const { ok, data } = await dedupedGetJson(`/api/cart?userId=${encodeURIComponent(userId)}`, { signal, credentials: 'include' });
-    if (ok && Array.isArray(data)) {
-      return {
-        items: data.filter(c => c && c.product && c.product.id && Number(c.quantity) > 0),
-        authoritative: true
-      };
+    const { ok, data } = await dedupedGetJson(
+      `/api/cart?userId=${encodeURIComponent(userId)}&includeVersion=true`,
+      { signal, credentials: 'include' }
+    );
+    if (ok && data) {
+      const rawItems = Array.isArray(data) ? data : (Array.isArray(data.items) ? data.items : null);
+      if (rawItems) {
+        const version = typeof data?.version === 'number' && Number.isFinite(data.version) && data.version >= 0
+          ? data.version
+          : 0;
+        return {
+          items: rawItems.filter(c => c && c.product && c.product.id && Number(c.quantity) > 0),
+          authoritative: true,
+          version
+        };
+      }
     }
   } catch (err: any) {
     if (err?.name !== 'AbortError') {
@@ -1309,7 +1329,15 @@ export async function fetchRemoteCart(userId: string, signal?: AbortSignal): Pro
     }
   }
 
-  return { items: [], authoritative: false };
+  return { items: [], authoritative: false, version: 0 };
+}
+
+export interface SaveCartResult {
+  ok: boolean;
+  stale?: boolean;
+  unchanged?: boolean;
+  version?: number;
+  items?: CartItem[];
 }
 
 export async function saveRemoteCart(
@@ -1317,22 +1345,33 @@ export async function saveRemoteCart(
   items: CartItem[],
   signal?: AbortSignal,
   version?: number
-): Promise<void> {
-  if (!userId || userId === 'guest' || signal?.aborted) return;
+): Promise<SaveCartResult> {
+  if (!userId || userId === 'guest' || signal?.aborted) return { ok: false };
 
   try {
     const payload: { userId: string; items: CartItem[]; version?: number } = { userId, items };
     if (typeof version === 'number') payload.version = version;
-    await fetch('/api/cart', {
+    const res = await fetch('/api/cart', {
       method: 'POST',
       credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
       signal
     });
+    if (!res.ok) return { ok: false };
+    const data = await res.json().catch(() => null);
+    if (!data || typeof data !== 'object') return { ok: true };
+    return {
+      ok: true,
+      stale: Boolean(data.stale),
+      unchanged: Boolean(data.unchanged),
+      version: typeof data.version === 'number' && Number.isFinite(data.version) ? data.version : undefined,
+      items: Array.isArray(data.items) ? data.items : undefined
+    };
   } catch (err: any) {
     if (err?.name !== 'AbortError') {
       console.warn('Notice: Server cart save:', err);
     }
+    return { ok: false };
   }
 }
