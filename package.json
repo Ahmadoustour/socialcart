@@ -10,14 +10,10 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test:e2e": "node tests/social-e2e.mjs",
-    "test:auth-audit": "node tests/auth-audit-e2e.mjs",
-    "test:auth-full": "node tests/auth-security-full.mjs",
-    "test:account-deletion": "node tests/account-deletion-full-e2e.mjs",
-    "test:images": "node tests/image-webp-avif.mjs",
-    "test:images:e2e": "node tests/image-webp-avif-e2e.mjs",
-    "test:idempotency": "node tests/idempotency-audit.mjs",
-    "test:unicode": "node tests/unicode-security.mjs"
+    "test:mock": "node tests/mock-and-unit.mjs",
+    "test:api": "node tests/real-api.mjs",
+    "test:e2e": "node tests/playwright-e2e.mjs",
+    "test": "npm run test:mock && npm run test:api && npm run test:e2e"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.1.14",

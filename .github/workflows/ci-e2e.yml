@@ -7,13 +7,42 @@ on:
 
 jobs:
   e2e:
-    name: Typecheck, Build & Social Sync E2E
+    name: Policy Guard, Typecheck, Build & 3 Test Suites
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Enforce strict 3-file test policy (AGENTS.md)
+        run: |
+          node -e "
+            const fs = require('fs');
+            const path = require('path');
+            const allowed = ['mock-and-unit.mjs', 'playwright-e2e.mjs', 'real-api.mjs'];
+            const actual = fs.readdirSync('tests').sort();
+            if (JSON.stringify(actual) !== JSON.stringify(allowed)) {
+              console.error('POLICY VIOLATION (AGENTS.md): tests/ must contain ONLY:', allowed);
+              console.error('Found:', actual);
+              process.exit(1);
+            }
+            const extra = [];
+            const walk = (dir) => {
+              for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+                if (['node_modules', '.git', 'dist', 'tests'].includes(ent.name)) continue;
+                const full = path.join(dir, ent.name);
+                if (ent.isDirectory()) walk(full);
+                else if (/\.(test|spec)\.(mjs|cjs|js|ts|tsx|jsx)$/i.test(ent.name)) extra.push(full);
+              }
+            };
+            walk('.');
+            if (extra.length > 0) {
+              console.error('POLICY VIOLATION (AGENTS.md): Test files outside tests/ are forbidden:', extra);
+              process.exit(1);
+            }
+            console.log('Policy OK: strictly 3 test files present.');
+          "
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -34,50 +63,14 @@ jobs:
       - name: Build application & server
         run: npm run build
 
-      - name: Run comprehensive Auth & Account Security suite (auto-cleans test data)
-        run: npm run test:auth-full
+      - name: Run 1/3 — Mock, Unit, Static Wiring & Emulated Integrations
+        run: npm run test:mock
 
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium
 
-      - name: Run full Playwright E2E suite (auto-cleans test data)
-        env:
-          START_SERVER: "1"
-          PORT: "3100"
-          GLOBAL_RATE_LIMIT_MAX_REQUESTS: "5000"
+      - name: Run 2/3 — Real HTTP API, Restart, Rate-Limit & Production Tests
+        run: npm run test:api
+
+      - name: Run 3/3 — Full Playwright Real-Browser E2E Suites
         run: npm run test:e2e
-
-      - name: Run Auth & Account Security Audit E2E suite (auto-cleans test data)
-        env:
-          START_SERVER: "1"
-          PORT: "3100"
-        run: npm run test:auth-audit
-
-      - name: Run Full Account Deletion & Anti-Relinking E2E suite (isolated temp data dir)
-        env:
-          DEL_E2E_PORT: "3250"
-          GLOBAL_RATE_LIMIT_MAX_REQUESTS: "5000"
-        run: npm run test:account-deletion
-
-      - name: Run Image WebP/AVIF Unit & API Security suite (isolated temp data dir)
-        run: npm run test:images
-
-      - name: Run Image WebP/AVIF Playwright E2E suite (isolated temp data dir)
-        env:
-          IMAGE_E2E_PORT: "3205"
-          DEV_VITE_URL: "http://127.0.0.1:3999"
-        run: npm run test:images:e2e
-
-      - name: Run API & Playwright Idempotency Audit suite (isolated temp data dir)
-        env:
-          START_SERVER: "1"
-          PORT: "3105"
-          GLOBAL_RATE_LIMIT_MAX_REQUESTS: "5000"
-        run: npm run test:idempotency
-
-      - name: Run Unicode, Email/Username & Playwright Security suite (isolated temp data dirs)
-        env:
-          UNICODE_TEST_PORT: "3291"
-          UNICODE_PROD_PORT: "3292"
-        run: npm run test:unicode
-

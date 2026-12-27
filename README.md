@@ -4,6 +4,14 @@
 
 # Run and deploy your AI Studio app
 
+> **⚠️ سياسة اختبارات إلزامية (Mandatory Test Policy — see `AGENTS.md`):**
+> **يُمنع منعاً باتاً** إنشاء أي ملف اختبار خارج الملفات الثلاثة التالية داخل `tests/`:
+> 1. `tests/mock-and-unit.mjs` — الاختبارات التجريبية والوحدات والمحاكيات (`npm run test:mock`)
+> 2. `tests/real-api.mjs` — اختبارات الـ API والخادم الحقيقية (`npm run test:api`)
+> 3. `tests/playwright-e2e.mjs` — اختبارات Playwright في المتصفح الحقيقي (`npm run test:e2e`)
+>
+> يفشل GitHub Actions تلقائياً عند كل `push` إذا وُجد أي ملف اختبار إضافي خارج هذه الملفات الثلاثة.
+
 This contains everything you need to run your app locally.
 
 View your app in AI Studio: https://ai.studio/apps/a5f2c5af-6e75-48d4-80c2-28ea8157985b

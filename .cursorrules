@@ -1,0 +1,11 @@
+# Mandatory Repository Rules (Read AGENTS.md first)
+
+STRICTLY FORBIDDEN to create any test file outside these exact 3 files inside tests/:
+1. tests/mock-and-unit.mjs   (Unit, Static Wiring, Preload Spies & Emulated Integrations)
+2. tests/real-api.mjs        (Real HTTP/API, Restart, Rate-Limit & Production Server Tests)
+3. tests/playwright-e2e.mjs  (Real Chromium Playwright E2E Tests)
+
+- Never create *.test.*, *.spec.*, or extra files in tests/.
+- Never add skip() calls or production mock/backdoor headers.
+- Always add new tests inside the matching file among the 3 above.
+- CI fails automatically on every push if any extra test file exists.
