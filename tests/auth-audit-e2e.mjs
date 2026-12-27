@@ -575,12 +575,28 @@ async function main() {
 
     // 1.13-ui: CooldownStorage anti-spam lockout (6 taken allowed, 7th locks 900s, persists after reopen)
     // Note: 1.52-debounce already performed failed lookup #1 against u1.username on this same handshake.
+    // Use 6 distinct taken usernames so the client-side availabilityCacheRef stays intact without duplicate requests.
+    const takenProbeUsernames = [uEt.username, uFp.username];
+    for (let k = 4; k <= 7; k++) {
+      const uname = `audit_${runId}_sp${k}`;
+      await probeEndpoint('POST', '/api/users', {
+        displayName: `سبام ${runId}_${k}`,
+        username: uname,
+        email: `audit.sp${k}.${runId}@gmail.com`,
+        password: 'SpamProbe#Password1'
+      });
+      takenProbeUsernames.push(uname);
+    }
     const lockStatuses = [await page.locator('[data-testid="anti-spam-cooldown"]').isVisible().catch(() => false)];
     for (let i = 2; i <= 7; i++) {
+      const targetUname = takenProbeUsernames[i - 2];
       await page.locator('[data-testid="register-username-input"]').fill('');
       await page.waitForTimeout(80);
-      const respPromise = page.waitForResponse(r => r.url().includes('/api/auth/check-availability'), { timeout: 6000 });
-      await page.locator('[data-testid="register-username-input"]').fill(`${u1.username}`);
+      const respPromise = page.waitForResponse(
+        r => r.url().includes('/api/auth/check-availability') && r.url().includes(encodeURIComponent(targetUname)),
+        { timeout: 6000 }
+      );
+      await page.locator('[data-testid="register-username-input"]').fill(targetUname);
       await respPromise;
       await page.waitForTimeout(150);
       const lockedVisible = await page.locator('[data-testid="anti-spam-cooldown"]').isVisible().catch(() => false);
