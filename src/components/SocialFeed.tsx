@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { getSafeMediaUrl } from '../utils/urlUtils';
 import { 
   Heart, 
@@ -79,7 +79,13 @@ const PostCard: React.FC<PostCardProps> = React.memo(({
   onShare
 }) => {
   const [commentText, setCommentText] = useState('');
+  const [deletingCommentIds, setDeletingCommentIds] = useState<Set<string>>(new Set());
+  const lastCommentSubmitRef = useRef<{ text: string; at: number } | null>(null);
   const currentMedia = post.media?.[activeMediaIdx];
+
+  React.useEffect(() => {
+    setDeletingCommentIds(new Set());
+  }, [post.id, post.comments?.length]);
   const isGuest = !currentUser || !currentUser.id || currentUser.id === 'guest' || !currentUser.email;
   const isLiked = !isGuest && isPostLikedByUser(post, currentUser);
   const displayLikesCount = Array.isArray(post.likedUserIds)
@@ -89,6 +95,11 @@ const PostCard: React.FC<PostCardProps> = React.memo(({
   const handleSubmit = () => {
     const trimmed = commentText.trim();
     if (!trimmed) return;
+    const now = Date.now();
+    if (lastCommentSubmitRef.current && lastCommentSubmitRef.current.text === trimmed && now - lastCommentSubmitRef.current.at < 1000) {
+      return;
+    }
+    lastCommentSubmitRef.current = { text: trimmed, at: now };
     onAddComment(post.id, trimmed);
     if (!isGuest) {
       setCommentText('');
@@ -414,8 +425,17 @@ const PostCard: React.FC<PostCardProps> = React.memo(({
                         {canDelete && onDeleteComment && (
                           <button
                             type="button"
-                            onClick={() => onDeleteComment(post.id, comment.id)}
-                            className="text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 p-1 rounded-md transition"
+                            disabled={deletingCommentIds.has(comment.id)}
+                            onClick={() => {
+                              if (deletingCommentIds.has(comment.id)) return;
+                              setDeletingCommentIds(prev => {
+                                const next = new Set(prev);
+                                next.add(comment.id);
+                                return next;
+                              });
+                              onDeleteComment(post.id, comment.id);
+                            }}
+                            className="text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 p-1 rounded-md transition disabled:opacity-40 disabled:pointer-events-none"
                             title="حذف هذا التعليق"
                           >
                             <Trash2 className="w-3.5 h-3.5" />

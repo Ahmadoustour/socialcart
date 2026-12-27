@@ -274,6 +274,12 @@ export function scanUrlOrFile(url: string): SecurityScanResult {
   return { isSafe, score, threats, protocol };
 }
 
+const CLIENT_SCAN_CACHE_TTL_MS = 5 * 60 * 1000;
+const urlScanCache = new Map<string, { result: SecurityScanResult & { scannedBy?: string }; expiresAt: number }>();
+const urlScanInFlight = new Map<string, Promise<SecurityScanResult & { scannedBy?: string }>>();
+const contentScanCache = new Map<string, { result: { isSafe: boolean; threats: string[]; score: number }; expiresAt: number }>();
+const contentScanInFlight = new Map<string, Promise<{ isSafe: boolean; threats: string[]; score: number }>>();
+
 /**
  * Live URL & Media scanning using server-side VirusTotal & Deep Antivirus Engine
  */
@@ -283,63 +289,97 @@ export async function scanUrlLive(url: string, type?: 'image' | 'video' | 'link'
     return { ...localResult, scannedBy: 'Local Security Heuristics & Content Filter' };
   }
 
-  try {
-    const res = await fetch('/api/security/scan-url', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url, type })
-    });
-    if (res.ok) {
-      const data = await res.json();
-      return {
-        isSafe: data.isSafe ?? true,
-        score: data.score ?? (data.isSafe ? 100 : 20),
-        threats: data.threats || [],
-        protocol: url.startsWith('https://') ? 'https' : (url.startsWith('http://') ? 'http' : 'blob'),
-        scannedBy: data.scannedBy || 'VirusTotal Cloud Antivirus'
-      };
-    }
-  } catch (e) {
-    console.warn('Live URL scan query note:', e);
+  const cacheKey = `${type || 'any'}:${String(url).trim()}`;
+  const cached = urlScanCache.get(cacheKey);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.result;
   }
+  const pending = urlScanInFlight.get(cacheKey);
+  if (pending) return pending;
 
-  return { ...localResult, scannedBy: 'Local Deep Heuristics' };
+  const reqPromise = (async (): Promise<SecurityScanResult & { scannedBy?: string }> => {
+    try {
+      const res = await fetch('/api/security/scan-url', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url, type })
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const result: SecurityScanResult & { scannedBy?: string } = {
+          isSafe: data.isSafe ?? true,
+          score: data.score ?? (data.isSafe ? 100 : 20),
+          threats: data.threats || [],
+          protocol: url.startsWith('https://') ? 'https' : (url.startsWith('http://') ? 'http' : 'blob'),
+          scannedBy: data.scannedBy || 'VirusTotal Cloud Antivirus'
+        };
+        urlScanCache.set(cacheKey, { result, expiresAt: Date.now() + CLIENT_SCAN_CACHE_TTL_MS });
+        return result;
+      }
+    } catch (e) {
+      console.warn('Live URL scan query note:', e);
+    }
+    return { ...localResult, scannedBy: 'Local Deep Heuristics' };
+  })().finally(() => {
+    urlScanInFlight.delete(cacheKey);
+  });
+
+  urlScanInFlight.set(cacheKey, reqPromise);
+  return reqPromise;
 }
 
 /**
  * Scans whole text description and multiple media URLs for malicious links
  */
 export async function scanContentLive(text: string, mediaUrls: string[] = []): Promise<{ isSafe: boolean; threats: string[]; score: number }> {
-  try {
-    const res = await fetch('/api/security/scan-content', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, mediaUrls })
-    });
-    if (res.ok) {
-      return await res.json();
-    }
-  } catch (err) {
-    console.warn('Scan content error:', err);
+  const uniqueUrls = Array.from(new Set(mediaUrls.filter(Boolean)));
+  const cacheKey = `${text.trim()}||${uniqueUrls.join('|')}`;
+  const cached = contentScanCache.get(cacheKey);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.result;
   }
+  const pending = contentScanInFlight.get(cacheKey);
+  if (pending) return pending;
 
-  // Fallback client check
-  const threats: string[] = [];
-  const urlRegex = /(https?:\/\/[^\s]+)/gi;
-  const matches = text.match(urlRegex) || [];
-  for (const u of matches) {
-    const s = scanUrlOrFile(u);
-    if (!s.isSafe) threats.push(`رابط مشبوه في النص [${u}]: ${s.threats.join(' - ')}`);
-  }
-  for (const m of mediaUrls) {
-    const s = scanUrlOrFile(m);
-    if (!s.isSafe) threats.push(`ملف وسائط مشبوه: ${s.threats.join(' - ')}`);
-  }
-  return {
-    isSafe: threats.length === 0,
-    threats,
-    score: threats.length === 0 ? 100 : Math.max(10, 100 - threats.length * 30)
-  };
+  const reqPromise = (async (): Promise<{ isSafe: boolean; threats: string[]; score: number }> => {
+    try {
+      const res = await fetch('/api/security/scan-content', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, mediaUrls: uniqueUrls })
+      });
+      if (res.ok) {
+        const data = await res.json();
+        contentScanCache.set(cacheKey, { result: data, expiresAt: Date.now() + CLIENT_SCAN_CACHE_TTL_MS });
+        return data;
+      }
+    } catch (err) {
+      console.warn('Scan content error:', err);
+    }
+
+    // Fallback client check
+    const threats: string[] = [];
+    const urlRegex = /(https?:\/\/[^\s]+)/gi;
+    const matches = text.match(urlRegex) || [];
+    for (const u of matches) {
+      const s = scanUrlOrFile(u);
+      if (!s.isSafe) threats.push(`رابط مشبوه في النص [${u}]: ${s.threats.join(' - ')}`);
+    }
+    for (const m of uniqueUrls) {
+      const s = scanUrlOrFile(m);
+      if (!s.isSafe) threats.push(`ملف وسائط مشبوه: ${s.threats.join(' - ')}`);
+    }
+    return {
+      isSafe: threats.length === 0,
+      threats,
+      score: threats.length === 0 ? 100 : Math.max(10, 100 - threats.length * 30)
+    };
+  })().finally(() => {
+    contentScanInFlight.delete(cacheKey);
+  });
+
+  contentScanInFlight.set(cacheKey, reqPromise);
+  return reqPromise;
 }
 
 /**

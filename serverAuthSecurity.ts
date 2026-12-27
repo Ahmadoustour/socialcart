@@ -1187,7 +1187,7 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
   }
 
   // --- Shared OTP Rate Limit Engine (Daily 8 -> Hourly 5 -> Progressive 60/60/180/300s) ---
-  function checkAndSetOtpRateLimit(keys: string[], commit = true): { allowed: boolean; remainingSeconds: number; reason?: string; cooldownSeconds: number } {
+  function checkAndSetOtpRateLimit(keys: string[], commit = true): { allowed: boolean; remainingSeconds: number; reason?: string; cooldownSeconds: number; committedAt?: number } {
     const now = Date.now();
     const oneHourAgo = now - 60 * 60 * 1000;
     const oneDayAgo = now - 24 * 60 * 60 * 1000;
@@ -1236,9 +1236,36 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
         otpRateStore.set(key, rec);
       }
       persistSecurityState(true);
+      return { allowed: true, remainingSeconds: 0, cooldownSeconds: nextCooldown, committedAt: now };
     }
     return { allowed: true, remainingSeconds: 0, cooldownSeconds: nextCooldown };
   }
+
+  function rollbackOtpRateLimit(keys: string[], committedAt?: number) {
+    if (!committedAt) return;
+    let changed = false;
+    for (const key of keys) {
+      if (!key) continue;
+      const rec = otpRateStore.get(key);
+      if (!rec) continue;
+      const nextTs = rec.timestamps.filter(ts => ts !== committedAt);
+      if (nextTs.length !== rec.timestamps.length || rec.lastSentAt === committedAt) {
+        rec.timestamps = nextTs;
+        rec.lastSentAt = nextTs.length > 0 ? nextTs[nextTs.length - 1] : 0;
+        if (rec.timestamps.length === 0 && rec.lastSentAt === 0) {
+          otpRateStore.delete(key);
+        } else {
+          otpRateStore.set(key, rec);
+        }
+        changed = true;
+      }
+    }
+    if (changed) persistSecurityState(true);
+  }
+
+  const backupCodesIdemCache = new Map<string, { body: any; expiresAt: number }>();
+  const webauthnChallengeRates = new Map<string, number[]>();
+  const BACKUP_CODES_IDEM_TTL_MS = 5 * 60 * 1000;
 
   // --- Sliding Window Helper ---
   function checkSlidingWindow(store: Map<string, number[]>, key: string, windowMs: number, max: number, record = true): { allowed: boolean; retryAfter: number; count: number } {
@@ -2507,6 +2534,9 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
         code,
         extraResponse: { cooldownSeconds: rate.cooldownSeconds, pendingEmail: cleanEmail }
       });
+      if (sent.status >= 500 && sent.body?.smtpError) {
+        rollbackOtpRateLimit(rateKeys, rate.committedAt);
+      }
       return res.status(sent.status).json(sent.body);
     } finally {
       activeRegisterLocks.delete(lockU);
@@ -2540,15 +2570,17 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       return res.status(429).json({ success: false, rateLimitExceeded: true, remainingSeconds: 300, message: "تم الوصول للحد الأقصى لإعادة إرسال الرمز (5 مرات)." });
     }
 
-    const rate = checkAndSetOtpRateLimit([`reg:${cleanEmail}`, `reg:${canonEmail}`], true);
+    const resendRateKeys = [`reg:${cleanEmail}`, `reg:${canonEmail}`];
+    const rate = checkAndSetOtpRateLimit(resendRateKeys, true);
     if (!rate.allowed) {
       res.setHeader("Retry-After", String(rate.remainingSeconds));
       return res.status(429).json({ success: false, rateLimitExceeded: true, reason: rate.reason, remainingSeconds: rate.remainingSeconds, message: "يرجى الانتظار قبل إعادة إرسال الرمز." });
     }
 
+    const prevResends = pending.resends || 0;
     const code = String(crypto.randomInt(100000, 1000000));
     pending.code = code;
-    pending.resends = (pending.resends || 0) + 1;
+    pending.resends = prevResends + 1;
     pending.expiresAt = Date.now() + OTP_TTL_MS;
     pending.attempts = 0;
     pendingRegistrations.set(canonEmail, pending);
@@ -2564,6 +2596,11 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       code,
       extraResponse: { cooldownSeconds: rate.cooldownSeconds }
     });
+    if (sent.status >= 500 && sent.body?.smtpError) {
+      pending.resends = prevResends;
+      pendingRegistrations.set(canonEmail, pending);
+      rollbackOtpRateLimit(resendRateKeys, rate.committedAt);
+    }
     return res.status(sent.status).json(sent.body);
   });
 
@@ -3327,6 +3364,16 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     if (!session.user) return res.status(401).json({ success: false, message: "يرجى تسجيل الدخول أولاً." });
     const idx = users.findIndex(u => u && u.id === session.user.id);
     if (idx < 0) return res.status(404).json({ success: false, message: "الحساب غير موجود." });
+
+    const idemRaw = String(req.headers["idempotency-key"] || req.headers["x-idempotency-key"] || req.body?.idempotencyKey || "").trim();
+    const idemKey = idemRaw ? `${session.user.id}:${idemRaw.slice(0, 120)}` : "";
+    if (idemKey) {
+      const cached = backupCodesIdemCache.get(idemKey);
+      if (cached && Date.now() < cached.expiresAt) {
+        return res.json(cached.body);
+      }
+    }
+
     const user = users[idx];
     if (!user.twoFactorEnabled || !user.twoFactorSecret) {
       return res.status(400).json({ success: false, message: "التحقق الثنائي غير مفعّل." });
@@ -3341,7 +3388,11 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     const { plainCodes, hashedCodes } = generateBackupCodes();
     users[idx] = { ...user, lastUsedTotpStep: totpRes.matchedStep, twoFactorBackupCodes: hashedCodes, updatedAt: new Date().toISOString() };
     writeJsonFile(USERS_FILE, users);
-    return res.json({ success: true, backupCodes: plainCodes, message: "تم توليد رموز استرداد جديدة وإبطال الرموز القديمة." });
+    const body = { success: true, backupCodes: plainCodes, message: "تم توليد رموز استرداد جديدة وإبطال الرموز القديمة." };
+    if (idemKey) {
+      backupCodesIdemCache.set(idemKey, { body, expiresAt: Date.now() + BACKUP_CODES_IDEM_TTL_MS });
+    }
+    return res.json(body);
   });
 
   // =======================================================
@@ -3366,7 +3417,8 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     }
 
     const canon = canonicalizeEmail(targetEmail);
-    const rate = checkAndSetOtpRateLimit([`verify:${user.id}`, `verify:${canon}`, `global:${canon}`], true);
+    const verifyRateKeys = [`verify:${user.id}`, `verify:${canon}`, `global:${canon}`];
+    const rate = checkAndSetOtpRateLimit(verifyRateKeys, true);
     if (!rate.allowed) {
       res.setHeader("Retry-After", String(rate.remainingSeconds));
       return res.status(429).json({
@@ -3394,6 +3446,9 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       code,
       extraResponse: { cooldownSeconds: rate.cooldownSeconds, alreadyVerified: Boolean(user.isEmailVerified) }
     });
+    if (sent.status >= 500 && sent.body?.smtpError) {
+      rollbackOtpRateLimit(verifyRateKeys, rate.committedAt);
+    }
     return res.status(sent.status).json(sent.body);
   };
   app.post(["/api/auth/email/send-verify-otp", "/api/auth/send-verify-email-otp"], handleSendVerifyEmailOtp);
@@ -3576,6 +3631,9 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
         isUnverified
       }
     });
+    if (sent.status >= 500 && sent.body?.smtpError && !skipCooldownForTest) {
+      rollbackOtpRateLimit(rateKeys, (rate as any).committedAt);
+    }
     return res.status(sent.status).json(sent.body);
   };
   app.post(["/api/auth/change-email/request-otp", "/api/auth/send-email-change-otp"], handleRequestEmailChange);
@@ -3822,7 +3880,8 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       });
     }
 
-    const rate = checkAndSetOtpRateLimit([`reset:${user.id}`, `reset:${canon}`, `global:${canon}`], true);
+    const resetRateKeys = [`reset:${user.id}`, `reset:${canon}`, `global:${canon}`];
+    const rate = checkAndSetOtpRateLimit(resetRateKeys, true);
     if (!rate.allowed) {
       res.setHeader("Retry-After", String(rate.remainingSeconds));
       return res.status(429).json({
@@ -3850,6 +3909,9 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       code,
       extraResponse: { emailSent: true, cooldownSeconds: rate.cooldownSeconds }
     });
+    if (sent.status >= 500 && sent.body?.smtpError) {
+      rollbackOtpRateLimit(resetRateKeys, rate.committedAt);
+    }
     return res.status(sent.status).json(sent.body);
   });
 
@@ -4095,7 +4157,8 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     }
 
     const canon = canonicalizeEmail(targetEmail);
-    const rate = checkAndSetOtpRateLimit([`del:${user.id}`, `del:${canon}`, `global:${canon}`], true);
+    const delRateKeys = [`del:${user.id}`, `del:${canon}`, `global:${canon}`];
+    const rate = checkAndSetOtpRateLimit(delRateKeys, true);
     if (!rate.allowed) {
       res.setHeader("Retry-After", String(rate.remainingSeconds));
       return res.status(429).json({
@@ -4123,6 +4186,9 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       code,
       extraResponse: { cooldownSeconds: rate.cooldownSeconds }
     });
+    if (sent.status >= 500 && sent.body?.smtpError) {
+      rollbackOtpRateLimit(delRateKeys, rate.committedAt);
+    }
     return res.status(sent.status).json(sent.body);
   });
 
@@ -4181,6 +4247,17 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
           return res.status(401).json({ success: false, requires2FA: true, invalidOtp: true, message: "رمز التحقق الثنائي مطلوب وصحيح لإتمام حذف الحساب." });
         }
         clearThrottleKeys(tfaKeys);
+        // Persist consumed TOTP step or backup code immediately so a subsequent Email OTP failure cannot allow replay
+        const uIdx = users.findIndex(u => u && u.id === user.id);
+        if (uIdx >= 0) {
+          if (totpRes.valid && totpRes.matchedStep !== undefined) {
+            users[uIdx] = { ...users[uIdx], lastUsedTotpStep: totpRes.matchedStep, updatedAt: new Date().toISOString() };
+            writeJsonFile(USERS_FILE, users);
+          } else if (bRes.valid) {
+            users[uIdx] = { ...users[uIdx], twoFactorBackupCodes: bRes.remainingHashes, updatedAt: new Date().toISOString() };
+            writeJsonFile(USERS_FILE, users);
+          }
+        }
       }
 
       // 3. Email OTP check (required if email verified OR deletion OTP is pending)
@@ -4407,8 +4484,18 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     const users = readJsonFile<any[]>(USERS_FILE, []);
     const session = getAuthenticatedSession(req, users);
     if (!session.user) return res.status(401).json({ success: false, message: "يرجى تسجيل الدخول أولاً." });
+    const rl = checkSlidingWindow(webauthnChallengeRates, session.user.id, 60 * 1000, 10);
+    if (!rl.allowed) {
+      res.setHeader("Retry-After", String(rl.retryAfter));
+      return res.status(429).json({ success: false, rateLimitExceeded: true, retryAfter: rl.retryAfter, message: "تم تجاوز حد طلبات التحقق الحيوي مؤقتاً." });
+    }
     const idx = users.findIndex(u => u && u.id === session.user.id);
     if (idx < 0) return res.status(404).json({ success: false, message: "الحساب غير موجود." });
+    const existingExp = Number(users[idx].webauthnChallengeExpiresAt || 0);
+    const existingChallenge = users[idx].webauthnChallenge;
+    if (existingChallenge && existingExp - Date.now() > WEBAUTHN_CHALLENGE_TTL_MS - 5000) {
+      return res.json({ success: true, challenge: existingChallenge, expiresInSeconds: Math.max(1, Math.ceil((existingExp - Date.now()) / 1000)), reused: true });
+    }
     const challenge = crypto.randomBytes(32).toString("base64url");
     users[idx] = { ...users[idx], webauthnChallenge: challenge, webauthnChallengeExpiresAt: Date.now() + WEBAUTHN_CHALLENGE_TTL_MS };
     writeJsonFile(USERS_FILE, users);
@@ -4568,6 +4655,15 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
   const cardOtpStore = new Map<string, CardOtpEntry>();
   const CARD_OTP_TTL_MS = 10 * 60 * 1000;
   const CARD_OTP_COOLDOWN_MS = 60 * 1000;
+  setInterval(() => {
+    const now = Date.now();
+    for (const [uid, entry] of cardOtpStore.entries()) {
+      if (!entry || now > entry.expiresAt) cardOtpStore.delete(uid);
+    }
+    for (const [k, rec] of backupCodesIdemCache.entries()) {
+      if (!rec || now >= rec.expiresAt) backupCodesIdemCache.delete(k);
+    }
+  }, 2 * 60 * 1000).unref();
   const CARD_OTP_MAX_ATTEMPTS = 5;
 
   const escCardHtml = (raw: unknown): string =>
@@ -4668,6 +4764,10 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       });
 
       if (!mailRes.success) {
+        if (mailRes.deliveryStatus === "error") {
+          if (prev) cardOtpStore.set(user.id, prev);
+          else cardOtpStore.delete(user.id);
+        }
         return res.status(502).json({
           success: false,
           deliveryStatus: mailRes.deliveryStatus || "error",
@@ -4724,14 +4824,19 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
         return res.status(404).json({ success: false, error: "USER_NOT_FOUND", message: "الحساب غير موجود." });
       }
 
+      // Reserve/consume OTP entry BEFORE persisting user card change to prevent any replay
+      cardOtpStore.delete(userId);
       const nextCard = entry.action === "save" ? entry.pendingCard : null;
       users[idx] = {
         ...users[idx],
         savedCard: nextCard,
         updatedAt: new Date().toISOString()
       };
-      writeJsonFile(USERS_FILE, users);
-      cardOtpStore.delete(userId);
+      const savedOk = writeJsonFile(USERS_FILE, users);
+      if (!savedOk) {
+        cardOtpStore.set(userId, entry);
+        return res.status(500).json({ success: false, message: "تعذر حفظ بيانات البطاقة حالياً." });
+      }
 
       return res.json({
         success: true,

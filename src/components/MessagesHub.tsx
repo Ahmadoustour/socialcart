@@ -288,13 +288,24 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
     }
   };
 
+  const lastSendRef = useRef<{ key: string; at: number } | null>(null);
+
   const handleSend = () => {
     if (isCompressingMedia) return;
-    if (!messageInput.trim() && attachedMedia.length === 0) return;
+    const trimmed = messageInput.trim();
+    if (!trimmed && attachedMedia.length === 0) return;
     if (!activeConversation) return;
     if (isConversationDeleted(activeConversation)) return;
 
-    onSendMessage(activeConversation.id, messageInput.trim(), attachedMedia.length > 0 ? attachedMedia : undefined);
+    const mediaSig = attachedMedia.map(m => `${m.id || ''}:${m.type}:${(m.url || '').slice(0, 64)}:${(m.url || '').length}`).join('|');
+    const sendKey = `${activeConversation.id}:${trimmed}:${mediaSig}`;
+    const now = Date.now();
+    if (lastSendRef.current && lastSendRef.current.key === sendKey && now - lastSendRef.current.at < 800) {
+      return;
+    }
+    lastSendRef.current = { key: sendKey, at: now };
+
+    onSendMessage(activeConversation.id, trimmed, attachedMedia.length > 0 ? attachedMedia : undefined);
     setMessageInput('');
     setAttachedMedia([]);
   };

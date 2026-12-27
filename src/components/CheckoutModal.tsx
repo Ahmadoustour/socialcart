@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { 
   X, 
   Lock, 
@@ -50,6 +50,20 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   // 3D-Secure SMS/OTP confirmation code
   const [otpCode, setOtpCode] = useState('');
   const [isProcessing, setIsProcessing] = useState(false);
+  const isSubmittingRef = useRef(false);
+  const idempotencyKeyRef = useRef<string>('');
+  const itemsSignature = items.map(it => `${it.product.id}:${it.quantity}:${it.product.price}`).join('|');
+
+  useEffect(() => {
+    if (!isOpen) {
+      idempotencyKeyRef.current = '';
+      isSubmittingRef.current = false;
+    }
+  }, [isOpen]);
+
+  useEffect(() => {
+    idempotencyKeyRef.current = '';
+  }, [itemsSignature]);
 
   if (!isOpen) return null;
 
@@ -86,18 +100,30 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
 
   // Step 3 to Step 4 (Confirm OTP and execute purchase via Stripe Gateway)
   const handleConfirm3DSecure = async () => {
+    if (isProcessing || isSubmittingRef.current) return;
     if (otpCode.length < 4) {
       alert('يرجى إدخال رمز التحقق المصرفي المكون من 6 أرقام (أو اكتب 1234)');
       return;
     }
 
+    isSubmittingRef.current = true;
     setIsProcessing(true);
+
+    if (!idempotencyKeyRef.current) {
+      const rand = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
+      idempotencyKeyRef.current = `chk_${rand}`;
+    }
 
     try {
       const response = await fetch('/api/payment/verify-and-charge', {
         method: 'POST',
         credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': idempotencyKeyRef.current
+        },
         body: JSON.stringify({
           amount: totalAmount,
           items: items.map(it => ({ productId: it.product.id, quantity: it.quantity })),
@@ -111,13 +137,14 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       const data = await response.json();
 
       if (!response.ok || !data.success) {
-        setIsProcessing(false);
+        if (response.status !== 409) {
+          idempotencyKeyRef.current = '';
+        }
         setCardError(data.message || `❌ رفض البنك المعاملة: رصيد البطاقة غير كافٍ أو البطاقة غير مقبولة.`);
         setStep(2);
         return;
       }
 
-      setIsProcessing(false);
       setStep(4);
 
       onCheckoutComplete({
@@ -127,10 +154,12 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         transactionId: data.transactionId
       });
     } catch (err: any) {
-      setIsProcessing(false);
-      // Fallback in case offline or server issue
+      // Fallback in case offline or server issue — preserve idempotency key for safe retry on transient failure
       setCardError(`❌ تعذر إتمام المعالجة البنكية: ${err.message || 'خطأ في الاتصال'}`);
       setStep(2);
+    } finally {
+      setIsProcessing(false);
+      isSubmittingRef.current = false;
     }
   };
 

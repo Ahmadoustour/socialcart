@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { getSafeMediaUrl, getSafeVideoPreviewUrl } from '../utils/urlUtils';
 import { 
   X, 
@@ -42,6 +42,8 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({ isOpen, onClos
   const [isScanning, setIsScanning] = useState(false);
   const [isCompressing, setIsCompressing] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const isSubmittingRef = useRef(false);
+  const addMediaInFlightRef = useRef(false);
 
   useEffect(() => {
     if (isOpen) {
@@ -54,6 +56,8 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({ isOpen, onClos
       setSecurityError(null);
       setIsScanning(false);
       setIsSubmitting(false);
+      isSubmittingRef.current = false;
+      addMediaInFlightRef.current = false;
     }
   }, [isOpen]);
 
@@ -75,20 +79,24 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({ isOpen, onClos
     const type = typeToAdd || (isVideoUrl(url) ? 'video' : 'image');
     const caption = captionToAdd || mediaCaptionInput.trim();
 
-    if (!url) return;
+    if (!url || addMediaInFlightRef.current) return;
 
     const isInlineVideo = type === 'video' && /^data:video\/(mp4|webm|ogg);base64,[a-z0-9+/=]+$/i.test(url);
     setSecurityError(null);
 
     if (!(skipRemoteScan && type === 'image' && isSafeClientDataImageUrl(url)) && !isInlineVideo) {
+      addMediaInFlightRef.current = true;
       setIsScanning(true);
-      // Run deep security scan on external URLs or manually pasted data URIs
-      const scan = await scanUrlLive(url, type);
-      setIsScanning(false);
-
-      if (!scan.isSafe) {
-        setSecurityError(scan.threats.join(' - '));
-        return;
+      try {
+        // Run deep security scan on external URLs or manually pasted data URIs
+        const scan = await scanUrlLive(url, type);
+        if (!scan.isSafe) {
+          setSecurityError(scan.threats.join(' - '));
+          return;
+        }
+      } finally {
+        setIsScanning(false);
+        addMediaInFlightRef.current = false;
       }
     }
 
@@ -148,13 +156,14 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({ isOpen, onClos
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isSubmitting || isScanning || isCompressing) return;
+    if (isSubmitting || isSubmittingRef.current || isScanning || isCompressing) return;
 
     if (!title.trim() || !description.trim()) {
       alert('يرجى كتابة عنوان وتفاصيل للمنشور');
       return;
     }
 
+    isSubmittingRef.current = true;
     try {
       setIsSubmitting(true);
       setIsScanning(true);
@@ -192,6 +201,7 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({ isOpen, onClos
     } finally {
       setIsScanning(false);
       setIsSubmitting(false);
+      isSubmittingRef.current = false;
     }
   };
 

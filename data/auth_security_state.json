@@ -1,16 +1,582 @@
 {
-  "throttles": {},
-  "otpRates": {},
+  "throttles": {
+    "login_acct:idem_a_0bdc": {
+      "failures": 2,
+      "lockLevel": 0,
+      "lockedUntil": 0,
+      "lastAttemptAt": 1798372674142
+    },
+    "login_pair:idem_a_0bdc:127.0.0.1": {
+      "failures": 2,
+      "lockLevel": 0,
+      "lockedUntil": 0,
+      "lastAttemptAt": 1798372674142
+    },
+    "del_otp_user:usr_1e36ee0c-5a00-45cb-be4c-94cf09999e39": {
+      "failures": 1,
+      "lockLevel": 0,
+      "lockedUntil": 0,
+      "lastAttemptAt": 1798372673748
+    },
+    "del_otp_email:idem.a.6683360bdc@example.com": {
+      "failures": 1,
+      "lockLevel": 0,
+      "lockedUntil": 0,
+      "lastAttemptAt": 1798372673748
+    },
+    "login_acct:idem_a_61fc": {
+      "failures": 2,
+      "lockLevel": 0,
+      "lockedUntil": 0,
+      "lastAttemptAt": 1798372694077
+    },
+    "login_pair:idem_a_61fc:127.0.0.1": {
+      "failures": 2,
+      "lockLevel": 0,
+      "lockedUntil": 0,
+      "lastAttemptAt": 1798372694077
+    },
+    "del_otp_user:usr_17439a11-973e-449f-b3a0-4bf02a9acff4": {
+      "failures": 1,
+      "lockLevel": 0,
+      "lockedUntil": 0,
+      "lastAttemptAt": 1798372693730
+    },
+    "del_otp_email:idem.a.68852561fc@example.com": {
+      "failures": 1,
+      "lockLevel": 0,
+      "lockedUntil": 0,
+      "lastAttemptAt": 1798372693730
+    },
+    "login_acct:idem_a_9d10": {
+      "failures": 2,
+      "lockLevel": 0,
+      "lockedUntil": 0,
+      "lastAttemptAt": 1798372747172
+    },
+    "login_pair:idem_a_9d10:127.0.0.1": {
+      "failures": 2,
+      "lockLevel": 0,
+      "lockedUntil": 0,
+      "lastAttemptAt": 1798372747172
+    },
+    "del_otp_user:usr_257eb4c3-aa4c-424d-ad14-c1228e5518d6": {
+      "failures": 1,
+      "lockLevel": 0,
+      "lockedUntil": 0,
+      "lastAttemptAt": 1798372746823
+    },
+    "del_otp_email:idem.a.7416259d10@example.com": {
+      "failures": 1,
+      "lockLevel": 0,
+      "lockedUntil": 0,
+      "lastAttemptAt": 1798372746823
+    },
+    "login_acct:idem_a_eb31": {
+      "failures": 2,
+      "lockLevel": 0,
+      "lockedUntil": 0,
+      "lastAttemptAt": 1798372867440
+    },
+    "login_pair:idem_a_eb31:127.0.0.1": {
+      "failures": 2,
+      "lockLevel": 0,
+      "lockedUntil": 0,
+      "lastAttemptAt": 1798372867440
+    },
+    "del_otp_user:usr_4394d95c-c32f-4918-8051-c231ad57ba8b": {
+      "failures": 1,
+      "lockLevel": 0,
+      "lockedUntil": 0,
+      "lastAttemptAt": 1798372867048
+    },
+    "del_otp_email:idem.a.861817eb31@example.com": {
+      "failures": 1,
+      "lockLevel": 0,
+      "lockedUntil": 0,
+      "lastAttemptAt": 1798372867048
+    }
+  },
+  "otpRates": {
+    "reg:idem.a.6683360bdc@example.com": {
+      "timestamps": [
+        1798372669778,
+        1798372669778
+      ],
+      "lastSentAt": 1798372669778
+    },
+    "reg:idem.b.6683360bdc@example.com": {
+      "timestamps": [
+        1798372670559,
+        1798372670559
+      ],
+      "lastSentAt": 1798372670559
+    },
+    "reg:idem.lock.6683360bdc@example.com": {
+      "timestamps": [
+        1798372672007,
+        1798372672007
+      ],
+      "lastSentAt": 1798372672007
+    },
+    "del:usr_1e36ee0c-5a00-45cb-be4c-94cf09999e39": {
+      "timestamps": [
+        1798372673645
+      ],
+      "lastSentAt": 1798372673645
+    },
+    "del:idem.a.6683360bdc@example.com": {
+      "timestamps": [
+        1798372673645
+      ],
+      "lastSentAt": 1798372673645
+    },
+    "global:idem.a.6683360bdc@example.com": {
+      "timestamps": [
+        1798372673645
+      ],
+      "lastSentAt": 1798372673645
+    },
+    "reg:idem.a.68852561fc@example.com": {
+      "timestamps": [
+        1798372689940,
+        1798372689940
+      ],
+      "lastSentAt": 1798372689940
+    },
+    "reg:idem.b.68852561fc@example.com": {
+      "timestamps": [
+        1798372690682,
+        1798372690682
+      ],
+      "lastSentAt": 1798372690682
+    },
+    "reg:idem.lock.68852561fc@example.com": {
+      "timestamps": [
+        1798372692117,
+        1798372692117
+      ],
+      "lastSentAt": 1798372692117
+    },
+    "del:usr_17439a11-973e-449f-b3a0-4bf02a9acff4": {
+      "timestamps": [
+        1798372693634
+      ],
+      "lastSentAt": 1798372693634
+    },
+    "del:idem.a.68852561fc@example.com": {
+      "timestamps": [
+        1798372693634
+      ],
+      "lastSentAt": 1798372693634
+    },
+    "global:idem.a.68852561fc@example.com": {
+      "timestamps": [
+        1798372693634
+      ],
+      "lastSentAt": 1798372693634
+    },
+    "reg:idem.a.7416259d10@example.com": {
+      "timestamps": [
+        1798372743048,
+        1798372743048
+      ],
+      "lastSentAt": 1798372743048
+    },
+    "reg:idem.b.7416259d10@example.com": {
+      "timestamps": [
+        1798372743796,
+        1798372743796
+      ],
+      "lastSentAt": 1798372743796
+    },
+    "reg:idem.lock.7416259d10@example.com": {
+      "timestamps": [
+        1798372745235,
+        1798372745235
+      ],
+      "lastSentAt": 1798372745235
+    },
+    "del:usr_257eb4c3-aa4c-424d-ad14-c1228e5518d6": {
+      "timestamps": [
+        1798372746730
+      ],
+      "lastSentAt": 1798372746730
+    },
+    "del:idem.a.7416259d10@example.com": {
+      "timestamps": [
+        1798372746730
+      ],
+      "lastSentAt": 1798372746730
+    },
+    "global:idem.a.7416259d10@example.com": {
+      "timestamps": [
+        1798372746730
+      ],
+      "lastSentAt": 1798372746730
+    },
+    "reg:idem.a.861817eb31@example.com": {
+      "timestamps": [
+        1798372863243,
+        1798372863243
+      ],
+      "lastSentAt": 1798372863243
+    },
+    "reg:idem.b.861817eb31@example.com": {
+      "timestamps": [
+        1798372864000,
+        1798372864000
+      ],
+      "lastSentAt": 1798372864000
+    },
+    "reg:idem.lock.861817eb31@example.com": {
+      "timestamps": [
+        1798372865443,
+        1798372865443
+      ],
+      "lastSentAt": 1798372865443
+    },
+    "del:usr_4394d95c-c32f-4918-8051-c231ad57ba8b": {
+      "timestamps": [
+        1798372866953
+      ],
+      "lastSentAt": 1798372866953
+    },
+    "del:idem.a.861817eb31@example.com": {
+      "timestamps": [
+        1798372866953
+      ],
+      "lastSentAt": 1798372866953
+    },
+    "global:idem.a.861817eb31@example.com": {
+      "timestamps": [
+        1798372866953
+      ],
+      "lastSentAt": 1798372866953
+    }
+  },
   "pendingEmailChanges": {},
   "pendingVerifyOtps": {},
   "pendingResetOtps": {},
-  "pendingDeleteOtps": {},
-  "pendingRegistrations": {},
+  "pendingDeleteOtps": {
+    "del_uid:usr_1e36ee0c-5a00-45cb-be4c-94cf09999e39": {
+      "code": "497191",
+      "userId": "usr_1e36ee0c-5a00-45cb-be4c-94cf09999e39",
+      "email": "idem.a.6683360bdc@example.com",
+      "canonicalEmail": "idem.a.6683360bdc@example.com",
+      "createdAt": 1798372673645,
+      "expiresAt": 1798373573645,
+      "attempts": 1
+    },
+    "del_uname:idem_a_0bdc": {
+      "code": "497191",
+      "userId": "usr_1e36ee0c-5a00-45cb-be4c-94cf09999e39",
+      "email": "idem.a.6683360bdc@example.com",
+      "canonicalEmail": "idem.a.6683360bdc@example.com",
+      "createdAt": 1798372673645,
+      "expiresAt": 1798373573645,
+      "attempts": 1
+    },
+    "del_email:idem.a.6683360bdc@example.com": {
+      "code": "497191",
+      "userId": "usr_1e36ee0c-5a00-45cb-be4c-94cf09999e39",
+      "email": "idem.a.6683360bdc@example.com",
+      "canonicalEmail": "idem.a.6683360bdc@example.com",
+      "createdAt": 1798372673645,
+      "expiresAt": 1798373573645,
+      "attempts": 1
+    },
+    "del_cemail:idem.a.6683360bdc@example.com": {
+      "code": "497191",
+      "userId": "usr_1e36ee0c-5a00-45cb-be4c-94cf09999e39",
+      "email": "idem.a.6683360bdc@example.com",
+      "canonicalEmail": "idem.a.6683360bdc@example.com",
+      "createdAt": 1798372673645,
+      "expiresAt": 1798373573645,
+      "attempts": 1
+    },
+    "del_uid:usr_17439a11-973e-449f-b3a0-4bf02a9acff4": {
+      "code": "771397",
+      "userId": "usr_17439a11-973e-449f-b3a0-4bf02a9acff4",
+      "email": "idem.a.68852561fc@example.com",
+      "canonicalEmail": "idem.a.68852561fc@example.com",
+      "createdAt": 1798372693635,
+      "expiresAt": 1798373593635,
+      "attempts": 1
+    },
+    "del_uname:idem_a_61fc": {
+      "code": "771397",
+      "userId": "usr_17439a11-973e-449f-b3a0-4bf02a9acff4",
+      "email": "idem.a.68852561fc@example.com",
+      "canonicalEmail": "idem.a.68852561fc@example.com",
+      "createdAt": 1798372693635,
+      "expiresAt": 1798373593635,
+      "attempts": 1
+    },
+    "del_email:idem.a.68852561fc@example.com": {
+      "code": "771397",
+      "userId": "usr_17439a11-973e-449f-b3a0-4bf02a9acff4",
+      "email": "idem.a.68852561fc@example.com",
+      "canonicalEmail": "idem.a.68852561fc@example.com",
+      "createdAt": 1798372693635,
+      "expiresAt": 1798373593635,
+      "attempts": 1
+    },
+    "del_cemail:idem.a.68852561fc@example.com": {
+      "code": "771397",
+      "userId": "usr_17439a11-973e-449f-b3a0-4bf02a9acff4",
+      "email": "idem.a.68852561fc@example.com",
+      "canonicalEmail": "idem.a.68852561fc@example.com",
+      "createdAt": 1798372693635,
+      "expiresAt": 1798373593635,
+      "attempts": 1
+    },
+    "del_uid:usr_257eb4c3-aa4c-424d-ad14-c1228e5518d6": {
+      "code": "870705",
+      "userId": "usr_257eb4c3-aa4c-424d-ad14-c1228e5518d6",
+      "email": "idem.a.7416259d10@example.com",
+      "canonicalEmail": "idem.a.7416259d10@example.com",
+      "createdAt": 1798372746730,
+      "expiresAt": 1798373646730,
+      "attempts": 1
+    },
+    "del_uname:idem_a_9d10": {
+      "code": "870705",
+      "userId": "usr_257eb4c3-aa4c-424d-ad14-c1228e5518d6",
+      "email": "idem.a.7416259d10@example.com",
+      "canonicalEmail": "idem.a.7416259d10@example.com",
+      "createdAt": 1798372746730,
+      "expiresAt": 1798373646730,
+      "attempts": 1
+    },
+    "del_email:idem.a.7416259d10@example.com": {
+      "code": "870705",
+      "userId": "usr_257eb4c3-aa4c-424d-ad14-c1228e5518d6",
+      "email": "idem.a.7416259d10@example.com",
+      "canonicalEmail": "idem.a.7416259d10@example.com",
+      "createdAt": 1798372746730,
+      "expiresAt": 1798373646730,
+      "attempts": 1
+    },
+    "del_cemail:idem.a.7416259d10@example.com": {
+      "code": "870705",
+      "userId": "usr_257eb4c3-aa4c-424d-ad14-c1228e5518d6",
+      "email": "idem.a.7416259d10@example.com",
+      "canonicalEmail": "idem.a.7416259d10@example.com",
+      "createdAt": 1798372746730,
+      "expiresAt": 1798373646730,
+      "attempts": 1
+    },
+    "del_uid:usr_4394d95c-c32f-4918-8051-c231ad57ba8b": {
+      "code": "260126",
+      "userId": "usr_4394d95c-c32f-4918-8051-c231ad57ba8b",
+      "email": "idem.a.861817eb31@example.com",
+      "canonicalEmail": "idem.a.861817eb31@example.com",
+      "createdAt": 1798372866954,
+      "expiresAt": 1798373766954,
+      "attempts": 1
+    },
+    "del_uname:idem_a_eb31": {
+      "code": "260126",
+      "userId": "usr_4394d95c-c32f-4918-8051-c231ad57ba8b",
+      "email": "idem.a.861817eb31@example.com",
+      "canonicalEmail": "idem.a.861817eb31@example.com",
+      "createdAt": 1798372866954,
+      "expiresAt": 1798373766954,
+      "attempts": 1
+    },
+    "del_email:idem.a.861817eb31@example.com": {
+      "code": "260126",
+      "userId": "usr_4394d95c-c32f-4918-8051-c231ad57ba8b",
+      "email": "idem.a.861817eb31@example.com",
+      "canonicalEmail": "idem.a.861817eb31@example.com",
+      "createdAt": 1798372866954,
+      "expiresAt": 1798373766954,
+      "attempts": 1
+    },
+    "del_cemail:idem.a.861817eb31@example.com": {
+      "code": "260126",
+      "userId": "usr_4394d95c-c32f-4918-8051-c231ad57ba8b",
+      "email": "idem.a.861817eb31@example.com",
+      "canonicalEmail": "idem.a.861817eb31@example.com",
+      "createdAt": 1798372866954,
+      "expiresAt": 1798373766954,
+      "attempts": 1
+    }
+  },
+  "pendingRegistrations": {
+    "idem.lock.6683360bdc@example.com": {
+      "code": "714220",
+      "userId": "usr_21869bb1-3d3a-4397-8795-2ecbe81e31e8",
+      "email": "idem.lock.6683360bdc@example.com",
+      "canonicalEmail": "idem.lock.6683360bdc@example.com",
+      "displayName": "Lock",
+      "username": "idem_lk_0bdc",
+      "passwordHash": "scrypt$0653aa85e9e81a5bdb699f5299e3df0c$4af97f230230787d7c67eff5a52beb081d5dcdaedba6ba179aa5e7ed3891339b",
+      "originDevice": "127.0.0.1::unknown::SocialCartIdemAudit/1.0",
+      "createdAt": 1798372672052,
+      "expiresAt": 1798373572052,
+      "attempts": 0,
+      "resends": 0
+    },
+    "idem.lock.68852561fc@example.com": {
+      "code": "445883",
+      "userId": "usr_7a29cc65-8882-4598-a7df-5923b474b884",
+      "email": "idem.lock.68852561fc@example.com",
+      "canonicalEmail": "idem.lock.68852561fc@example.com",
+      "displayName": "Lock",
+      "username": "idem_lk_61fc",
+      "passwordHash": "scrypt$bd142cdb4aec674848292eba848b8f92$a20a72e6acab73106cf813273c80b91652357d5650f79d976698e9ad0ca976e2",
+      "originDevice": "127.0.0.1::unknown::SocialCartIdemAudit/1.0",
+      "createdAt": 1798372692168,
+      "expiresAt": 1798373592168,
+      "attempts": 0,
+      "resends": 0
+    },
+    "idem.lock.7416259d10@example.com": {
+      "code": "367588",
+      "userId": "usr_bbdc1564-c96f-4357-b755-db89c20716cd",
+      "email": "idem.lock.7416259d10@example.com",
+      "canonicalEmail": "idem.lock.7416259d10@example.com",
+      "displayName": "Lock",
+      "username": "idem_lk_9d10",
+      "passwordHash": "scrypt$3e50b16e8260062f68345a5e1f871642$a324f6a26dac6ebe7edf78594eabb81d1683c07ec7465f1e0db2046c2d48f3ed",
+      "originDevice": "127.0.0.1::unknown::SocialCartIdemAudit/1.0",
+      "createdAt": 1798372745283,
+      "expiresAt": 1798373645283,
+      "attempts": 0,
+      "resends": 0
+    },
+    "idem.lock.861817eb31@example.com": {
+      "code": "543003",
+      "userId": "usr_dfebdbed-87ca-49ad-b6c7-a1747e13bef1",
+      "email": "idem.lock.861817eb31@example.com",
+      "canonicalEmail": "idem.lock.861817eb31@example.com",
+      "displayName": "Lock",
+      "username": "idem_lk_eb31",
+      "passwordHash": "scrypt$821cb70448fd52bb792e8167a86afc58$c5ebda33c17553089598bd802c2cc251ff7ac43979ae50f9adb08429947ef580",
+      "originDevice": "127.0.0.1::unknown::SocialCartIdemAudit/1.0",
+      "createdAt": 1798372865487,
+      "expiresAt": 1798373765487,
+      "attempts": 0,
+      "resends": 0
+    }
+  },
   "retiredEmails": {},
   "botQuarantine": {},
   "botStrikes": {},
   "botVerifyFails": {},
-  "handshakes": {},
-  "botChallenges": {},
-  "botTokens": {}
+  "handshakes": {
+    "sc_hs_UDLTdzbGqPCmzXu9uZXhAfLhH76QqZq8": {
+      "token": "sc_hs_UDLTdzbGqPCmzXu9uZXhAfLhH76QqZq8",
+      "ip": "127.0.0.1",
+      "userAgent": "SocialCartIdemAudit/1.0",
+      "createdAt": 1798372669080,
+      "expiresAt": 1798373269080,
+      "usedChecks": 0,
+      "maxChecks": 25
+    },
+    "sc_hs_HkUH3JRuH-LUkSWF5JXAaB7Dgj1F94ZC": {
+      "token": "sc_hs_HkUH3JRuH-LUkSWF5JXAaB7Dgj1F94ZC",
+      "ip": "127.0.0.1",
+      "userAgent": "SocialCartIdemAudit/1.0",
+      "createdAt": 1798372689245,
+      "expiresAt": 1798373289245,
+      "usedChecks": 0,
+      "maxChecks": 25
+    },
+    "sc_hs_KBn1csx1biDg666Ot4C0P0YxiW3_VzON": {
+      "token": "sc_hs_KBn1csx1biDg666Ot4C0P0YxiW3_VzON",
+      "ip": "127.0.0.1",
+      "userAgent": "SocialCartIdemAudit/1.0",
+      "createdAt": 1798372742352,
+      "expiresAt": 1798373342352,
+      "usedChecks": 0,
+      "maxChecks": 25
+    },
+    "sc_hs_OpY1Q-4keyvpeCinxY-yfZYb21iwGS2U": {
+      "token": "sc_hs_OpY1Q-4keyvpeCinxY-yfZYb21iwGS2U",
+      "ip": "127.0.0.1",
+      "userAgent": "SocialCartIdemAudit/1.0",
+      "createdAt": 1798372862543,
+      "expiresAt": 1798373462543,
+      "usedChecks": 0,
+      "maxChecks": 25
+    },
+    "sc_hs_ZlITODgl3W69sTZrthqVI1qa2iKxvbFU": {
+      "token": "sc_hs_ZlITODgl3W69sTZrthqVI1qa2iKxvbFU",
+      "ip": "127.0.0.1",
+      "userAgent": "SocialCartIdemAudit/1.0",
+      "createdAt": 1798372876447,
+      "expiresAt": 1798373476447,
+      "usedChecks": 0,
+      "maxChecks": 25
+    }
+  },
+  "botChallenges": {
+    "sc_ch_4d015988-1402-4508-ad5d-dedea5dc75b6": {
+      "id": "sc_ch_4d015988-1402-4508-ad5d-dedea5dc75b6",
+      "answer": 61,
+      "ip": "127.0.0.1",
+      "userAgent": "SocialCartIdemAudit/1.0",
+      "createdAt": 1798372790701,
+      "expiresAt": 1798372970701
+    },
+    "sc_ch_efab38bd-d94b-4e69-b328-0f51ee927d3f": {
+      "id": "sc_ch_efab38bd-d94b-4e69-b328-0f51ee927d3f",
+      "answer": 32,
+      "ip": "127.0.0.1",
+      "userAgent": "SocialCartIdemAudit/1.0",
+      "createdAt": 1798372790703,
+      "expiresAt": 1798372970703
+    },
+    "sc_ch_5db7a3b1-336c-42b6-a761-50048f8fa160": {
+      "id": "sc_ch_5db7a3b1-336c-42b6-a761-50048f8fa160",
+      "answer": 36,
+      "ip": "127.0.0.1",
+      "userAgent": "SocialCartIdemAudit/1.0",
+      "createdAt": 1798372875949,
+      "expiresAt": 1798373055949
+    },
+    "sc_ch_3c5c6aaf-3556-4133-b232-a1dd83985a06": {
+      "id": "sc_ch_3c5c6aaf-3556-4133-b232-a1dd83985a06",
+      "answer": 72,
+      "ip": "127.0.0.1",
+      "userAgent": "SocialCartIdemAudit/1.0",
+      "createdAt": 1798372875950,
+      "expiresAt": 1798373055950
+    },
+    "sc_ch_e6794945-2edb-42cd-8c09-c13c02f88fd8": {
+      "id": "sc_ch_e6794945-2edb-42cd-8c09-c13c02f88fd8",
+      "answer": 51,
+      "ip": "127.0.0.1",
+      "userAgent": "SocialCartIdemAudit/1.0",
+      "createdAt": 1798372876445,
+      "expiresAt": 1798373056445
+    },
+    "sc_ch_fcf09fcb-4960-4300-b156-c8866c3fd121": {
+      "id": "sc_ch_fcf09fcb-4960-4300-b156-c8866c3fd121",
+      "answer": 22,
+      "ip": "127.0.0.1",
+      "userAgent": "SocialCartIdemAudit/1.0",
+      "createdAt": 1798372876448,
+      "expiresAt": 1798373056448
+    }
+  },
+  "botTokens": {
+    "sc_bt_vUyEN3Qad_id9ueDJdfUsWYhfZmM5K6o": {
+      "token": "sc_bt_vUyEN3Qad_id9ueDJdfUsWYhfZmM5K6o",
+      "ip": "127.0.0.1",
+      "userAgent": "SocialCartIdemAudit/1.0",
+      "createdAt": 1798372742341,
+      "expiresAt": 1798372922341
+    },
+    "sc_bt_7_wIN9Hd04Pk7sTUYqzKGwef_9l-VEGt": {
+      "token": "sc_bt_7_wIN9Hd04Pk7sTUYqzKGwef_9l-VEGt",
+      "ip": "127.0.0.1",
+      "userAgent": "SocialCartIdemAudit/1.0",
+      "createdAt": 1798372862534,
+      "expiresAt": 1798373042534
+    }
+  }
 }

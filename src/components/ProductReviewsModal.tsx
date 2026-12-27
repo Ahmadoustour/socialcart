@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState, useEffect } from 'react';
 import { getSafeMediaUrl } from '../utils/urlUtils';
 import { X, Star, BadgeCheck, ShieldCheck, MessageSquare, Trash2 } from 'lucide-react';
 import { Product, User } from '../types';
@@ -25,6 +25,12 @@ export const ProductReviewsModal: React.FC<ProductReviewsModalProps> = ({
   onDeleteReview,
   isLoading = false
 }) => {
+  const [deletingIds, setDeletingIds] = useState<Set<string>>(new Set());
+
+  useEffect(() => {
+    setDeletingIds(new Set());
+  }, [product?.id, product?.reviews?.length]);
+
   if (!isOpen || !product) return null;
 
   const reviews = product.reviews || [];
@@ -178,8 +184,17 @@ export const ProductReviewsModal: React.FC<ProductReviewsModalProps> = ({
                         <button
                           type="button"
                           data-testid={`delete-review-${rev.id}`}
-                          onClick={() => onDeleteReview(product.id, rev.id)}
-                          className="text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 p-1 rounded-md transition"
+                          disabled={deletingIds.has(rev.id)}
+                          onClick={() => {
+                            if (deletingIds.has(rev.id)) return;
+                            setDeletingIds(prev => {
+                              const next = new Set(prev);
+                              next.add(rev.id);
+                              return next;
+                            });
+                            onDeleteReview(product.id, rev.id);
+                          }}
+                          className="text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 p-1 rounded-md transition disabled:opacity-40 disabled:pointer-events-none"
                           title="حذف هذا التقييم"
                         >
                           <Trash2 className="w-3.5 h-3.5" />

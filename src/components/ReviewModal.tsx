@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { X, Star, Sparkles, Check } from 'lucide-react';
 import { Order } from '../types';
 
@@ -19,20 +19,31 @@ export const ReviewModal: React.FC<ReviewModalProps> = ({
   const [hoverRating, setHoverRating] = useState(0);
   const [comment, setComment] = useState('');
   const [isSubmitted, setIsSubmitted] = useState(false);
+  const isSubmittingRef = useRef(false);
+
+  useEffect(() => {
+    if (!isOpen) {
+      isSubmittingRef.current = false;
+      setIsSubmitted(false);
+    }
+  }, [isOpen, order?.id]);
 
   if (!isOpen || !order) return null;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitted || isSubmittingRef.current) return;
     if (!comment.trim()) {
       alert('يرجى كتابة تعليق أو تقييم لتجربتك مع هذا البائع');
       return;
     }
 
+    isSubmittingRef.current = true;
     onSubmitReview(order.id, rating, comment.trim());
     setIsSubmitted(true);
     setTimeout(() => {
       setIsSubmitted(false);
+      isSubmittingRef.current = false;
       onClose();
     }, 1200);
   };

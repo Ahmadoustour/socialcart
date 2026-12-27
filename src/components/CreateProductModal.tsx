@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { getSafeMediaUrl, getSafeVideoPreviewUrl } from '../utils/urlUtils';
 import { 
   X, 
@@ -57,6 +57,16 @@ export const CreateProductModal: React.FC<CreateProductModalProps> = ({ isOpen, 
   const [securityError, setSecurityError] = useState<string | null>(null);
   const [isCompressing, setIsCompressing] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const isSubmittingRef = useRef(false);
+  const addMediaInFlightRef = useRef(false);
+
+  useEffect(() => {
+    if (!isOpen) {
+      isSubmittingRef.current = false;
+      addMediaInFlightRef.current = false;
+      setIsSubmitting(false);
+    }
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
@@ -67,16 +77,21 @@ export const CreateProductModal: React.FC<CreateProductModalProps> = ({ isOpen, 
     const type = typeToAdd || mediaType;
     const caption = captionToAdd || mediaCaptionInput.trim();
 
-    if (!url) return;
+    if (!url || addMediaInFlightRef.current) return;
 
     const isInlineVideo = type === 'video' && /^data:video\/(mp4|webm|ogg);base64,[a-z0-9+/=]+$/i.test(url);
 
     if (!(skipRemoteScan && type === 'image' && isSafeClientDataImageUrl(url)) && !isInlineVideo) {
-      // Deep Security check on external URLs or manually pasted data URIs
-      const scan = await scanUrlLive(url, type);
-      if (!scan.isSafe) {
-        setSecurityError(scan.threats.join(' - '));
-        return;
+      addMediaInFlightRef.current = true;
+      try {
+        // Deep Security check on external URLs or manually pasted data URIs
+        const scan = await scanUrlLive(url, type);
+        if (!scan.isSafe) {
+          setSecurityError(scan.threats.join(' - '));
+          return;
+        }
+      } finally {
+        addMediaInFlightRef.current = false;
       }
     }
 
@@ -133,13 +148,14 @@ export const CreateProductModal: React.FC<CreateProductModalProps> = ({ isOpen, 
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isSubmitting || isCompressing) return;
+    if (isSubmitting || isSubmittingRef.current || isCompressing) return;
 
     if (!title.trim() || !description.trim() || !price || !fileUrl.trim()) {
       alert('يرجى ملء جميع الحقول الإلزامية وتوفير رابط الملف الرقمي');
       return;
     }
 
+    isSubmittingRef.current = true;
     try {
       setIsSubmitting(true);
 
@@ -150,13 +166,13 @@ export const CreateProductModal: React.FC<CreateProductModalProps> = ({ isOpen, 
         return;
       }
 
-      // 2. Scan description and non-verified media URLs (avoid re-uploading safe base64 images)
+      // 2. Scan description and non-verified media URLs (fileUrl already scanned above; skip safe base64 images)
       const mediaToScan = mediaList
         .map(m => m.url)
         .filter(u => !isSafeClientDataImageUrl(u) && !/^data:video\/(mp4|webm|ogg);base64,[a-z0-9+/=]+$/i.test(u));
       const contentCheck = await scanContentLive(
         `${title} ${description}`,
-        [fileUrl, ...mediaToScan]
+        mediaToScan
       );
       if (!contentCheck.isSafe) {
         alert(`تم رفض نشر المنتج بسبب محتوى غير آمن:\n${contentCheck.threats.join('\n')}`);
@@ -188,6 +204,7 @@ export const CreateProductModal: React.FC<CreateProductModalProps> = ({ isOpen, 
       console.warn('Notice: Submit product error:', err);
     } finally {
       setIsSubmitting(false);
+      isSubmittingRef.current = false;
     }
   };
 

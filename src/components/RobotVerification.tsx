@@ -26,6 +26,7 @@ export const RobotVerification: React.FC<RobotVerificationProps> = ({
   const [interacted, setInteracted] = useState(false);
   const loadedAtRef = useRef<number>(0);
   const loadReqIdRef = useRef<number>(0);
+  const isVerifyingRef = useRef(false);
 
   const loadChallenge = useCallback(async (preserveError = false) => {
     const reqId = ++loadReqIdRef.current;
@@ -64,6 +65,7 @@ export const RobotVerification: React.FC<RobotVerificationProps> = ({
 
   useEffect(() => {
     if (!isVerified) {
+      isVerifyingRef.current = false;
       setIsVerifying(false);
       setTokenTime(null);
       setVerifyError(null);
@@ -76,7 +78,7 @@ export const RobotVerification: React.FC<RobotVerificationProps> = ({
       e.preventDefault();
       e.stopPropagation();
     }
-    if (isVerified || isVerifying || isLoading) return;
+    if (isVerified || isVerifying || isVerifyingRef.current || isLoading) return;
 
     // Reject synthetic automated events or webdriver browsers locally
     if (e && 'nativeEvent' in e && e.nativeEvent && (e.nativeEvent as Event).isTrusted === false) {
@@ -104,6 +106,7 @@ export const RobotVerification: React.FC<RobotVerificationProps> = ({
       return;
     }
 
+    isVerifyingRef.current = true;
     setIsVerifying(true);
     setVerifyError(null);
 
@@ -136,11 +139,13 @@ export const RobotVerification: React.FC<RobotVerificationProps> = ({
     } catch {
       setVerifyError('تعذر الاتصال بالخادم لإتمام التحقق الأمني.');
     } finally {
+      isVerifyingRef.current = false;
       setIsVerifying(false);
     }
   };
 
   const handleResetClick = () => {
+    if (isLoading || isVerifying || isVerifyingRef.current) return;
     setVerifyError(null);
     if (onReset) onReset();
     loadChallenge(false);

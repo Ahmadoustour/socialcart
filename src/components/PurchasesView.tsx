@@ -262,15 +262,20 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
                   </button>
                 </div>
 
-                {/* Report Scammer / Request Refund button (Fixes requirement) */}
+                {/* Report Scammer / Request Refund button (disabled once refunded) */}
                 <button
                   onClick={() => onRequestRefund(order)}
+                  disabled={order.status === 'refunded'}
                   data-testid={`order-refund-${order.id}`}
-                  className="text-xs text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 px-3 py-1.5 rounded-xl font-bold flex items-center gap-1 transition"
-                  title="إبلاغ عن بائع محتال أو طلب استرجاع الأموال من محفظة الضمان"
+                  className={`text-xs px-3 py-1.5 rounded-xl font-bold flex items-center gap-1 transition ${
+                    order.status === 'refunded'
+                      ? 'text-slate-400 bg-slate-100 dark:bg-slate-800 cursor-not-allowed'
+                      : 'text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40'
+                  }`}
+                  title={order.status === 'refunded' ? 'تم استرجاع أموال هذا الطلب مسبقاً' : 'إبلاغ عن بائع محتال أو طلب استرجاع الأموال من محفظة الضمان'}
                 >
                   <ShieldAlert className="w-4 h-4" />
-                  <span>إبلاغ عن بائع محتال / طلب استرجاع الأموال</span>
+                  <span>{order.status === 'refunded' ? 'تم استرجاع الأموال' : 'إبلاغ عن بائع محتال / طلب استرجاع الأموال'}</span>
                 </button>
 
               </div>

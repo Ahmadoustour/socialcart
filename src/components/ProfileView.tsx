@@ -272,6 +272,20 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [isSessionsLoading, setIsSessionsLoading] = useState(false);
   const [sessionsMsg, setSessionsMsg] = useState<string | null>(null);
   const sessionsReqIdRef = useRef<number>(0);
+  const requestDeleteOtpRef = useRef(false);
+  const confirmDeleteAccountRef = useRef(false);
+  const emailChangeRequestRef = useRef(false);
+  const emailChangeConfirmRef = useRef(false);
+  const saveSecurityRef = useRef(false);
+  const sendPwResetOtpRef = useRef(false);
+  const confirmPwResetRef = useRef(false);
+  const logoutAllRef = useRef(false);
+  const twoFactorOpRef = useRef(false);
+  const lockSaveRef = useRef(false);
+  const sendEmailVerifyOtpRef = useRef(false);
+  const confirmEmailVerifyOtpRef = useRef(false);
+  const cardOtpRequestRef = useRef(false);
+  const cardOtpConfirmRef = useRef(false);
 
   // Email Verification State
   const [showEmailVerifyModal, setShowEmailVerifyModal] = useState(false);
@@ -511,6 +525,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   };
 
   const handleRequestDeleteOtp = async () => {
+    if (isRequestingDeleteOtp || requestDeleteOtpRef.current) return;
     setDeleteError(null);
     setDeleteNotice(null);
 
@@ -530,6 +545,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       return;
     }
 
+    requestDeleteOtpRef.current = true;
     setIsRequestingDeleteOtp(true);
     try {
       const res = await fetch('/api/auth/delete-account/request-otp', {
@@ -561,11 +577,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       setDeleteError('تعذر الاتصال بالخادم لإرسال رمز التحقق. يرجى المحاولة مرة أخرى.');
     } finally {
       setIsRequestingDeleteOtp(false);
+      requestDeleteOtpRef.current = false;
     }
   };
 
   const handleConfirmDeleteAccount = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
+    if (isDeletingAccount || confirmDeleteAccountRef.current) return;
     setDeleteError(null);
 
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -585,6 +603,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       return;
     }
 
+    confirmDeleteAccountRef.current = true;
     setIsDeletingAccount(true);
     try {
       const res = await fetch('/api/auth/delete-account', {
@@ -625,6 +644,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       setDeleteError('حدث خطأ في الاتصال بالخادم أثناء حذف الحساب. لم يتم حذف حسابك، يرجى المحاولة مرة أخرى.');
     } finally {
       setIsDeletingAccount(false);
+      confirmDeleteAccountRef.current = false;
     }
   };
 
@@ -756,6 +776,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
     // Check if email has changed: Request server-side OTP sent to CURRENT (OLD) email!
     if (canonEmail !== currentEmailCanon) {
+      if (isSendingEmailChangeOtp || emailChangeRequestRef.current) return;
+      emailChangeRequestRef.current = true;
       setPendingNewEmail(cleanEmail);
       setIsSendingEmailChangeOtp(true);
       setEmailChangeOtp('');
@@ -793,6 +815,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         })
         .finally(() => {
           setIsSendingEmailChangeOtp(false);
+          emailChangeRequestRef.current = false;
         });
 
       return;
@@ -811,6 +834,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
   // Confirm email change via server OTP verification
   const handleConfirmEmailChange = async () => {
+    if (emailChangeConfirmRef.current) return;
     setEmailChangeOtpError(null);
     const trimmed = emailChangeOtp.trim();
     if (!trimmed) {
@@ -818,6 +842,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       return;
     }
 
+    emailChangeConfirmRef.current = true;
     try {
       const res = await fetch('/api/auth/change-email/confirm', {
         method: 'POST',
@@ -873,15 +898,18 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       setTimeout(() => setInfoSuccess(false), 3500);
     } catch {
       setEmailChangeOtpError('تعذر الاتصال بالخادم لتأكيد تغيير البريد الإلكتروني.');
+    } finally {
+      emailChangeConfirmRef.current = false;
     }
   };
 
   const handleResendEmailChangeOtp = async () => {
-    if (!pendingNewEmail) return;
+    if (!pendingNewEmail || isSendingEmailChangeOtp || emailChangeRequestRef.current) return;
     if (emailChangeOtpCooldown > 0) {
       setEmailChangeOtpNotice(`يرجى الانتظار ${emailChangeOtpCooldown} ثانية قبل إعادة إرسال رمز جديد.`);
       return;
     }
+    emailChangeRequestRef.current = true;
     setIsSendingEmailChangeOtp(true);
     setEmailChangeOtpError(null);
     try {
@@ -911,12 +939,14 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       setEmailChangeOtpNotice(null);
     } finally {
       setIsSendingEmailChangeOtp(false);
+      emailChangeRequestRef.current = false;
     }
   };
 
   // Save Security & Password via server-side scrypt verification & session rotation
   const handleSaveSecurity = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saveSecurityRef.current) return;
     setSecurityError(null);
     setSecuritySuccess(false);
 
@@ -943,6 +973,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       return;
     }
 
+    saveSecurityRef.current = true;
     try {
       const payload: Record<string, string> = {
         userId: currentUser.id,
@@ -983,10 +1014,14 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       setTimeout(() => setSecuritySuccess(false), 3500);
     } catch {
       setSecurityError('تعذر الاتصال بالخادم لتحديث كلمة المرور.');
+    } finally {
+      saveSecurityRef.current = false;
     }
   };
 
   const handleSendPwChangeEmailOtp = async () => {
+    if (isSendingPwResetOtp || sendPwResetOtpRef.current) return;
+    sendPwResetOtpRef.current = true;
     setSecurityError(null);
     setPwResetNotice(null);
     setIsSendingPwResetOtp(true);
@@ -1009,11 +1044,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       setSecurityError('تعذر الاتصال بالخادم لإرسال الرمز.');
     } finally {
       setIsSendingPwResetOtp(false);
+      sendPwResetOtpRef.current = false;
     }
   };
 
   const handleConfirmPwChangeEmailOtp = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (confirmPwResetRef.current) return;
     setSecurityError(null);
     setSecuritySuccess(false);
     const otpNorm = normalizeOtpDigits(pwResetOtp);
@@ -1030,6 +1067,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       setSecurityError('كلمة المرور وتأكيدها غير متطابقين.');
       return;
     }
+    confirmPwResetRef.current = true;
     try {
       const payload: Record<string, string> = {
         email: currentUser.email,
@@ -1066,6 +1104,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       setTimeout(() => setSecuritySuccess(false), 3500);
     } catch {
       setSecurityError('تعذر الاتصال بالخادم لتحديث كلمة المرور.');
+    } finally {
+      confirmPwResetRef.current = false;
     }
   };
 
@@ -1097,6 +1137,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   }, [activeTab]);
 
   const handleLogoutAllDevices = async () => {
+    if (logoutAllRef.current) return;
+    logoutAllRef.current = true;
     setSessionsMsg(null);
     try {
       const res = await fetch('/api/auth/logout-all', {
@@ -1110,10 +1152,14 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       }
     } catch {
       setSessionsMsg('تعذر تسجيل الخروج من جميع الأجهزة حالياً.');
+    } finally {
+      logoutAllRef.current = false;
     }
   };
 
   const handle2FASetup = async () => {
+    if (is2FALoading || twoFactorOpRef.current) return;
+    twoFactorOpRef.current = true;
     setTwoFactorErr(null);
     setTwoFactorMsg(null);
     setTwoFactorBackupCodes(null);
@@ -1136,10 +1182,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       setTwoFactorErr('تعذر الاتصال بالخادم.');
     } finally {
       setIs2FALoading(false);
+      twoFactorOpRef.current = false;
     }
   };
 
   const handle2FAEnable = async () => {
+    if (is2FALoading || twoFactorOpRef.current) return;
+    twoFactorOpRef.current = true;
     setTwoFactorErr(null);
     setTwoFactorMsg(null);
     setIs2FALoading(true);
@@ -1169,10 +1218,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       setTwoFactorErr('تعذر الاتصال بالخادم.');
     } finally {
       setIs2FALoading(false);
+      twoFactorOpRef.current = false;
     }
   };
 
   const handle2FADisable = async () => {
+    if (is2FALoading || twoFactorOpRef.current) return;
+    twoFactorOpRef.current = true;
     setTwoFactorErr(null);
     setTwoFactorMsg(null);
     setIs2FALoading(true);
@@ -1201,17 +1253,20 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       setTwoFactorErr('تعذر الاتصال بالخادم.');
     } finally {
       setIs2FALoading(false);
+      twoFactorOpRef.current = false;
     }
   };
 
   const handleSaveSecurityLock = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isLockSaving || lockSaveRef.current) return;
     setLockErr(null);
     setLockMsg(null);
     if (!lockPin && !lockPattern) {
       setLockErr('يرجى إدخال رمز PIN (4-8 أرقام) أو نمط أمان (4 نقاط على الأقل).');
       return;
     }
+    lockSaveRef.current = true;
     setIsLockSaving(true);
     try {
       const payload: Record<string, string> = { password: lockPassword };
@@ -1237,15 +1292,18 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       setLockErr('تعذر الاتصال بالخادم.');
     } finally {
       setIsLockSaving(false);
+      lockSaveRef.current = false;
     }
   };
 
   const handleSendEmailOtp = async () => {
+    if (isSendingOtp || sendEmailVerifyOtpRef.current) return;
     if (emailVerifyOtpCooldown > 0) {
       setOtpServerMsg(`يرجى الانتظار ${emailVerifyOtpCooldown} ثانية قبل إعادة إرسال رمز جديد.`);
       setShowEmailVerifyModal(true);
       return;
     }
+    sendEmailVerifyOtpRef.current = true;
     setIsSendingOtp(true);
     setEmailOtpError(null);
     setOtpServerMsg(null);
@@ -1276,17 +1334,20 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       setOtpServerMsg(null);
     } finally {
       setIsSendingOtp(false);
+      sendEmailVerifyOtpRef.current = false;
       setShowEmailVerifyModal(true);
     }
   };
 
   const handleVerifyEmailOtp = async () => {
+    if (confirmEmailVerifyOtpRef.current) return;
     setEmailOtpError(null);
     const trimmed = emailOtp.trim();
     if (!trimmed) {
       setEmailOtpError('يرجى إدخال رمز التحقق المكون من 6 أرقام.');
       return;
     }
+    confirmEmailVerifyOtpRef.current = true;
     try {
       const res = await fetch('/api/auth/email/confirm-verify-otp', {
         method: 'POST',
@@ -1315,6 +1376,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       }, 1500);
     } catch {
       setEmailOtpError('تعذر الاتصال بالخادم لتأكيد رمز التحقق.');
+    } finally {
+      confirmEmailVerifyOtpRef.current = false;
     }
   };
 
@@ -1369,13 +1432,14 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     }
 
     // Request server-generated CSPRNG Email OTP before saving/updating the card
+    if (isSendingCardOtp || cardOtpRequestRef.current) return;
+    cardOtpRequestRef.current = true;
     setPendingCardData(newCard);
     setCardOtpAction('save');
     setCardOtpInput('');
     setCardOtpError(null);
     setCardOtpNotice(null);
     setIsSendingCardOtp(true);
-    setCardOtpCooldown(60);
     setIsCardOtpModalOpen(true);
 
     fetch('/api/auth/card-otp/request', {
@@ -1386,19 +1450,23 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     })
       .then(async r => {
         const res = await r.json().catch(() => ({}));
-        setIsSendingCardOtp(false);
         if (!r.ok || !res.success) {
+          if (res.remainingSeconds) setCardOtpCooldown(Number(res.remainingSeconds) || 60);
           setCardOtpError(res.message || 'تعذر إرسال رمز الأمان إلى بريدك الإلكتروني. لحماية أموالك، لا يمكن اعتماد البطاقة دون التحقق من البريد.');
           setCardOtpNotice(null);
         } else {
+          setCardOtpCooldown(Number(res.cooldownSeconds) || 60);
           setCardOtpNotice(res.message);
           setCardOtpError(null);
         }
       })
       .catch(() => {
-        setIsSendingCardOtp(false);
         setCardOtpError('تعذر الاتصال بخادم إرسال البريد الإلكتروني. يرجى التأكد من اتصالك بالإنترنت والمحاولة لاحقاً.');
         setCardOtpNotice(null);
+      })
+      .finally(() => {
+        setIsSendingCardOtp(false);
+        cardOtpRequestRef.current = false;
       });
   };
 
@@ -1412,13 +1480,14 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     }
 
     // Request server-generated CSPRNG Email OTP before deleting the card
+    if (isSendingCardOtp || cardOtpRequestRef.current) return;
+    cardOtpRequestRef.current = true;
     setPendingCardData(null);
     setCardOtpAction('remove');
     setCardOtpInput('');
     setCardOtpError(null);
     setCardOtpNotice(null);
     setIsSendingCardOtp(true);
-    setCardOtpCooldown(60);
     setIsCardOtpModalOpen(true);
 
     fetch('/api/auth/card-otp/request', {
@@ -1429,23 +1498,28 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     })
       .then(async r => {
         const res = await r.json().catch(() => ({}));
-        setIsSendingCardOtp(false);
         if (!r.ok || !res.success) {
+          if (res.remainingSeconds) setCardOtpCooldown(Number(res.remainingSeconds) || 60);
           setCardOtpError(res.message || 'تعذر إرسال رمز الأمان إلى بريدك الإلكتروني. لحماية حسابك، لا يمكن حذف البطاقة دون التحقق من البريد.');
           setCardOtpNotice(null);
         } else {
+          setCardOtpCooldown(Number(res.cooldownSeconds) || 60);
           setCardOtpNotice(res.message);
           setCardOtpError(null);
         }
       })
       .catch(() => {
-        setIsSendingCardOtp(false);
         setCardOtpError('تعذر الاتصال بخادم إرسال البريد الإلكتروني. يرجى التأكد من اتصالك بالإنترنت والمحاولة لاحقاً.');
         setCardOtpNotice(null);
+      })
+      .finally(() => {
+        setIsSendingCardOtp(false);
+        cardOtpRequestRef.current = false;
       });
   };
 
   const handleConfirmCardOtp = async () => {
+    if (cardOtpConfirmRef.current) return;
     setCardOtpError(null);
     const trimmed = cardOtpInput.trim();
     if (!/^\d{6}$/.test(trimmed)) {
@@ -1453,6 +1527,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       return;
     }
 
+    cardOtpConfirmRef.current = true;
     try {
       const r = await fetch('/api/auth/card-otp/verify', {
         method: 'POST',
@@ -1517,18 +1592,21 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       setIsCardOtpModalOpen(false);
     } catch {
       setCardOtpError('تعذر الاتصال بالخادم للتحقق من الرمز. يرجى المحاولة لاحقاً.');
+    } finally {
+      cardOtpConfirmRef.current = false;
     }
   };
 
   const handleResendCardOtp = () => {
+    if (isSendingCardOtp || cardOtpRequestRef.current) return;
     if (cardOtpCooldown > 0) {
       setCardOtpNotice(`يرجى الانتظار ${cardOtpCooldown} ثانية قبل إعادة إرسال رمز جديد.`);
       return;
     }
+    cardOtpRequestRef.current = true;
     setIsSendingCardOtp(true);
     setCardOtpNotice(null);
     setCardOtpError(null);
-    setCardOtpCooldown(60);
 
     const payload = cardOtpAction === 'save' && pendingCardData
       ? { action: 'save', card: pendingCardData }
@@ -1542,19 +1620,23 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     })
       .then(async r => {
         const res = await r.json().catch(() => ({}));
-        setIsSendingCardOtp(false);
         if (!r.ok || !res.success) {
+          if (res.remainingSeconds) setCardOtpCooldown(Number(res.remainingSeconds) || 60);
           setCardOtpError(res.message || 'تعذر إعادة إرسال رمز الأمان إلى بريدك الإلكتروني.');
           setCardOtpNotice(null);
         } else {
+          setCardOtpCooldown(Number(res.cooldownSeconds) || 60);
           setCardOtpNotice('تمت إعادة إرسال رمز التحقق الأمني إلى بريدك الإلكتروني بنجاح.');
           setCardOtpError(null);
         }
       })
       .catch(() => {
-        setIsSendingCardOtp(false);
         setCardOtpError('تعذر الاتصال بخادم إرسال البريد الإلكتروني.');
         setCardOtpNotice(null);
+      })
+      .finally(() => {
+        setIsSendingCardOtp(false);
+        cardOtpRequestRef.current = false;
       });
   };
 

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { X, ShieldAlert, CheckCircle2, AlertTriangle, ArrowRight } from 'lucide-react';
 
 interface ReportModalProps {
@@ -28,6 +28,14 @@ export const ReportModal: React.FC<ReportModalProps> = ({
   const [details, setDetails] = useState('');
   const [requestRefund, setRequestRefund] = useState(true);
   const [isSuccess, setIsSuccess] = useState(false);
+  const isSubmittingRef = useRef(false);
+
+  useEffect(() => {
+    if (!isOpen) {
+      isSubmittingRef.current = false;
+      setIsSuccess(false);
+    }
+  }, [isOpen, targetId]);
 
   if (!isOpen) return null;
 
@@ -42,11 +50,13 @@ export const ReportModal: React.FC<ReportModalProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSuccess || isSubmittingRef.current) return;
     if (!details.trim()) {
       alert('يرجى توضيح سبب الإبلاغ أو تفاصيل طلب الاسترجاع لمراجعة فريق الأمان');
       return;
     }
 
+    isSubmittingRef.current = true;
     onSubmitReport({
       targetType,
       targetId,
@@ -58,6 +68,7 @@ export const ReportModal: React.FC<ReportModalProps> = ({
     setIsSuccess(true);
     setTimeout(() => {
       setIsSuccess(false);
+      isSubmittingRef.current = false;
       onClose();
     }, 2000);
   };

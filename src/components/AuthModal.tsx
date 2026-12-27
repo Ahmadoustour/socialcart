@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   X, 
   LogIn, 
@@ -72,6 +72,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [botToken, setBotToken] = useState<string | null>(null);
   const [honeypot, setHoneypot] = useState('');
   const [handshakeToken, setHandshakeToken] = useState<string | null>(null);
+  const isSubmittingRef = useRef(false);
+  const googleSignInRef = useRef(false);
+  const handshakeCacheRef = useRef<{ token: string; fetchedAt: number } | null>(null);
+  const availabilityCacheRef = useRef<Map<string, boolean>>(new Map());
 
   // OTP-verified registration state
   const [regStep, setRegStep] = useState<'form' | 'otp'>('form');
@@ -142,6 +146,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setErrorMsg(null);
       setSuccessMsg(null);
       setIsSubmitting(false);
+      isSubmittingRef.current = false;
+      googleSignInRef.current = false;
+      availabilityCacheRef.current.clear();
       setIsRobotVerified(false);
       setBotToken(null);
       setHoneypot('');
@@ -162,22 +169,31 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   useEffect(() => {
     if (!isOpen || mode !== 'register') return;
     setAntiSpamRemaining(CooldownStorage.getRemainingSeconds('anti_spam_reg_lookup'));
+    const cached = handshakeCacheRef.current;
+    if (cached && cached.token && Date.now() - cached.fetchedAt < 2 * 60 * 1000) {
+      setHandshakeToken(cached.token);
+      return;
+    }
     let cancelled = false;
+    const ac = new AbortController();
     fetch('/api/auth/handshake', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      credentials: 'include'
+      credentials: 'include',
+      signal: ac.signal
     })
       .then(async (res) => {
         if (!res.ok) return;
         const data = await res.json().catch(() => ({}));
         if (!cancelled && typeof data?.handshakeToken === 'string') {
+          handshakeCacheRef.current = { token: data.handshakeToken, fetchedAt: Date.now() };
           setHandshakeToken(data.handshakeToken);
         }
       })
       .catch(() => {});
     return () => {
       cancelled = true;
+      ac.abort();
     };
   }, [isOpen, mode]);
 
@@ -194,15 +210,21 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setAntiSpamRemaining(CooldownStorage.getRemainingSeconds('anti_spam_reg_lookup'));
       return;
     }
+    if (availabilityCacheRef.current.has(cleanUsername)) {
+      setUsernameCheckStatus(availabilityCacheRef.current.get(cleanUsername) ? 'taken' : 'available');
+      return;
+    }
     if (!handshakeToken || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
 
     let cancelled = false;
+    let ac: AbortController | null = null;
     const timer = setTimeout(async () => {
+      ac = new AbortController();
       setUsernameCheckStatus('checking');
       try {
         const res = await fetch(
           `/api/auth/check-availability?username=${encodeURIComponent(cleanUsername)}`,
-          { headers: { 'x-handshake-token': handshakeToken }, credentials: 'include' }
+          { headers: { 'x-handshake-token': handshakeToken }, credentials: 'include', signal: ac.signal }
         );
         if (cancelled) return;
         if (!res.ok) {
@@ -211,6 +233,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         }
         const data = await res.json().catch(() => ({}));
         if (data?.usernameTaken) {
+          availabilityCacheRef.current.set(cleanUsername, true);
           setUsernameCheckStatus('taken');
           const spam = CooldownStorage.recordFailedUsernameAttempt('reg_lookup');
           if (spam.locked) {
@@ -218,6 +241,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             setErrorMsg(`تم تفعيل قفل مكافحة السبام مؤقتاً بعد 7 محاولات متكررة. يرجى الانتظار ${formatCooldown(spam.remainingSeconds)}.`);
           }
         } else {
+          availabilityCacheRef.current.set(cleanUsername, false);
           setUsernameCheckStatus('available');
         }
       } catch {
@@ -228,6 +252,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     return () => {
       cancelled = true;
       clearTimeout(timer);
+      if (ac) ac.abort();
     };
   }, [regUsername, isOpen, mode, regStep, handshakeToken]);
 
@@ -235,6 +260,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting || isSubmittingRef.current) return;
     setErrorMsg(null);
     setSuccessMsg(null);
 
@@ -267,6 +293,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       return;
     }
 
+    isSubmittingRef.current = true;
     setIsSubmitting(true);
 
     const stripClientPassword = (u: User): User => {
@@ -438,10 +465,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setErrorMsg('تعذر الاتصال بالخادم للتحقق من بيانات الدخول. يرجى المحاولة مرة أخرى.');
     } finally {
       setIsSubmitting(false);
+      isSubmittingRef.current = false;
     }
   };
 
   const handleGoogleSignIn = async () => {
+    if (googleSignInRef.current || isSubmittingRef.current) return;
+    googleSignInRef.current = true;
     setErrorMsg(null);
     setSuccessMsg(null);
     try {
@@ -513,6 +543,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       } else {
         setErrorMsg(`تنبيه مصادقة Firebase: ${err.message || 'يرجى التأكد من تفعيل موفر Google في لوحة تحكم Firebase.'}`);
       }
+    } finally {
+      googleSignInRef.current = false;
     }
   };
 
@@ -532,6 +564,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
   const handleSendResetOtp = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting || isSubmittingRef.current) return;
     setErrorMsg(null);
     setSuccessMsg(null);
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -548,6 +581,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       return;
     }
     const email = canonicalizeEmail(resetEmail);
+    isSubmittingRef.current = true;
     setIsSubmitting(true);
     try {
       const res = await fetch('/api/auth/send-reset-otp', {
@@ -568,11 +602,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setErrorMsg('تعذر الاتصال بالخادم. يرجى المحاولة مرة أخرى.');
     } finally {
       setIsSubmitting(false);
+      isSubmittingRef.current = false;
     }
   };
 
   const handleConfirmResetPassword = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting || isSubmittingRef.current) return;
     setErrorMsg(null);
     setSuccessMsg(null);
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -593,6 +629,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setErrorMsg('كلمتا المرور غير متطابقتين.');
       return;
     }
+    isSubmittingRef.current = true;
     setIsSubmitting(true);
     try {
       const payload: Record<string, string> = {
@@ -630,11 +667,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setErrorMsg('تعذر الاتصال بالخادم لتأكيد إعادة تعيين كلمة المرور.');
     } finally {
       setIsSubmitting(false);
+      isSubmittingRef.current = false;
     }
   };
 
   const handleRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting || isSubmittingRef.current) return;
     setErrorMsg(null);
     setSuccessMsg(null);
 
@@ -716,10 +755,18 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       return;
     }
 
+    isSubmittingRef.current = true;
     setIsSubmitting(true);
 
     const ensureHandshakeToken = async (forceRefresh = false): Promise<string | null> => {
-      if (!forceRefresh && handshakeToken) return handshakeToken;
+      if (!forceRefresh) {
+        if (handshakeToken) return handshakeToken;
+        const cached = handshakeCacheRef.current;
+        if (cached && cached.token && Date.now() - cached.fetchedAt < 2 * 60 * 1000) {
+          setHandshakeToken(cached.token);
+          return cached.token;
+        }
+      }
       try {
         const hsRes = await fetch('/api/auth/handshake', {
           method: 'POST',
@@ -729,6 +776,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         if (!hsRes.ok) return null;
         const hsData = await hsRes.json().catch(() => ({}));
         if (typeof hsData?.handshakeToken === 'string') {
+          handshakeCacheRef.current = { token: hsData.handshakeToken, fetchedAt: Date.now() };
           setHandshakeToken(hsData.handshakeToken);
           return hsData.handshakeToken;
         }
@@ -765,6 +813,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             const spam = CooldownStorage.recordFailedUsernameAttempt('reg_lookup');
             if (spam.locked) setAntiSpamRemaining(spam.remainingSeconds);
             setErrorMsg(`⚠️ البريد الإلكتروني (${cleanEmail}) مسجل مسبقاً بحساب آخر. لا يمكن تكرار البريد.`);
+            isSubmittingRef.current = false;
             setIsSubmitting(false);
             return;
           }
@@ -772,12 +821,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             const spam = CooldownStorage.recordFailedUsernameAttempt('reg_lookup');
             if (spam.locked) setAntiSpamRemaining(spam.remainingSeconds);
             setErrorMsg(`⚠️ اسم المستخدم (@${cleanUsername}) محجوز بالفعل لمستخدم آخر. يرجى اختيار اسم مستخدم متاح.`);
+            isSubmittingRef.current = false;
             setIsSubmitting(false);
             return;
           }
         } else if (checkRes.status === 429) {
           const errData = await checkRes.json().catch(() => ({}));
           setErrorMsg(errData?.message || 'تم تجاوز حد فحص التوفر مؤقتاً. يرجى الانتظار قليلاً.');
+          isSubmittingRef.current = false;
           setIsSubmitting(false);
           return;
         }
@@ -839,11 +890,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setErrorMsg('تعذر الاتصال بالخادم لإتمام إنشاء الحساب. يرجى المحاولة مرة أخرى.');
     } finally {
       setIsSubmitting(false);
+      isSubmittingRef.current = false;
     }
   };
 
   const handleVerifyRegisterOtp = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting || isSubmittingRef.current) return;
     setErrorMsg(null);
     setSuccessMsg(null);
 
@@ -858,6 +911,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       return;
     }
 
+    isSubmittingRef.current = true;
     setIsSubmitting(true);
     try {
       const targetEmail = (regPendingEmail || regEmail).trim().toLowerCase();
@@ -928,13 +982,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setErrorMsg('تعذر الاتصال بالخادم لتأكيد رمز التحقق.');
     } finally {
       setIsSubmitting(false);
+      isSubmittingRef.current = false;
     }
   };
 
   const handleResendRegisterOtp = async () => {
-    if (regResendCooldown > 0 || isSubmitting) return;
+    if (regResendCooldown > 0 || isSubmitting || isSubmittingRef.current) return;
     setErrorMsg(null);
     setSuccessMsg(null);
+    isSubmittingRef.current = true;
     setIsSubmitting(true);
     try {
       const targetEmail = (regPendingEmail || regEmail).trim().toLowerCase();
@@ -963,6 +1019,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setErrorMsg('تعذر الاتصال بالخادم لإعادة إرسال الرمز.');
     } finally {
       setIsSubmitting(false);
+      isSubmittingRef.current = false;
     }
   };
 

@@ -118,6 +118,7 @@ export interface CartItem {
 
 export interface Order {
   id: string;
+  paymentTransactionId?: string;
   productId: string;
   productTitle: string;
   productImage: string;

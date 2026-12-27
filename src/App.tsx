@@ -54,6 +54,7 @@ import {
   subscribeToRemoteConversations,
   fetchRemoteOrders,
   saveRemoteOrder,
+  saveRemoteOrdersBatch,
   fetchRemoteUser,
   saveRemoteUser,
   deleteRemoteUser,
@@ -431,9 +432,22 @@ export default function App() {
     currentUserRef.current = currentUser;
   }, [currentUser]);
 
-  // Anti-duplicate creation locks (prevent accidental double/multi clicking)
+  // Anti-duplicate creation & action locks (prevent accidental double/multi clicking)
   const isCreatingPostRef = useRef(false);
   const isCreatingProductRef = useRef(false);
+  const checkoutCompleteInFlightRef = useRef(false);
+  const handledTransactionIdsRef = useRef<Set<string>>(new Set());
+  const ratingOrderIdsRef = useRef<Set<string>>(new Set());
+  const refundingOrderIdsRef = useRef<Set<string>>(new Set());
+  const deletingReviewIdsRef = useRef<Set<string>>(new Set());
+  const startingConvKeysRef = useRef<Set<string>>(new Set());
+  const lastSentMsgRef = useRef<{ key: string; at: number } | null>(null);
+  const isLoggingOutRef = useRef(false);
+  const deletingPostIdsRef = useRef<Set<string>>(new Set());
+  const deletingProductIdsRef = useRef<Set<string>>(new Set());
+  const deletingConvIdsRef = useRef<Set<string>>(new Set());
+  const submittedReportKeysRef = useRef<Set<string>>(new Set());
+  const isUpdatingProfileRef = useRef(false);
 
   const [posts, setPosts] = useState<Post[]>(() => {
     const saved = localStorage.getItem('socialcart_posts');
@@ -548,6 +562,9 @@ export default function App() {
   const previousUserIdRef = useRef<string>(currentUser.id);
   const cartSyncedUserIdRef = useRef<string | null>(null);
   const cartMutationEpochRef = useRef<number>(0);
+  const cartSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cartSaveAbortRef = useRef<AbortController | null>(null);
+  const lastSyncedCartJsonRef = useRef<string>('');
   const ordersRef = useRef<Order[]>(orders);
   useEffect(() => {
     ordersRef.current = orders;
@@ -556,6 +573,10 @@ export default function App() {
   useEffect(() => {
     productsRef.current = products;
   }, [products]);
+  const conversationsRef = useRef<Conversation[]>(conversations);
+  useEffect(() => {
+    conversationsRef.current = conversations;
+  }, [conversations]);
 
   useEffect(() => {
     const prevId = previousUserIdRef.current;
@@ -587,14 +608,17 @@ export default function App() {
                 mergedCart.push(gItem);
               }
             });
+            const mergedJson = JSON.stringify(mergedCart);
+            lastSyncedCartJsonRef.current = mergedJson;
             setCartItems(mergedCart);
             try {
-              localStorage.setItem(getUserStorageKey('socialcart_cart', currentId), JSON.stringify(mergedCart));
+              localStorage.setItem(getUserStorageKey('socialcart_cart', currentId), mergedJson);
               localStorage.removeItem(getUserStorageKey('socialcart_cart', 'guest'));
             } catch {}
             cartSyncedUserIdRef.current = currentId;
             if (guestCart.length > 0 || !authoritative) {
-              saveRemoteCart(currentId, mergedCart, getActiveSyncSignal());
+              cartMutationEpochRef.current += 1;
+              saveRemoteCart(currentId, mergedCart, getActiveSyncSignal(), cartMutationEpochRef.current);
             }
           })
           .finally(() => {
@@ -602,6 +626,15 @@ export default function App() {
           });
       } else {
         cartSyncedUserIdRef.current = null;
+        lastSyncedCartJsonRef.current = '';
+        if (cartSaveTimerRef.current) {
+          clearTimeout(cartSaveTimerRef.current);
+          cartSaveTimerRef.current = null;
+        }
+        if (cartSaveAbortRef.current) {
+          try { cartSaveAbortRef.current.abort(); } catch {}
+          cartSaveAbortRef.current = null;
+        }
         setCartItems(loadUserCart(currentId));
         if (currentId !== 'guest') {
           const epochAtStart = cartMutationEpochRef.current;
@@ -611,9 +644,11 @@ export default function App() {
             .then(({ items: remoteCart, authoritative }) => {
               if (cancelled || cartMutationEpochRef.current !== epochAtStart || sessionEpochRef.current !== syncEpochAtStart) return;
               if (authoritative) {
+                const remoteJson = JSON.stringify(remoteCart);
+                lastSyncedCartJsonRef.current = remoteJson;
                 setCartItems(remoteCart);
                 try {
-                  localStorage.setItem(getUserStorageKey('socialcart_cart', currentId), JSON.stringify(remoteCart));
+                  localStorage.setItem(getUserStorageKey('socialcart_cart', currentId), remoteJson);
                 } catch {}
               }
               cartSyncedUserIdRef.current = currentId;
@@ -652,9 +687,11 @@ export default function App() {
         .then(({ items: remoteCart, authoritative }) => {
           if (cancelled || cartMutationEpochRef.current !== epochAtStart || sessionEpochRef.current !== syncEpochAtStart) return;
           if (authoritative) {
+            const remoteJson = JSON.stringify(remoteCart);
+            lastSyncedCartJsonRef.current = remoteJson;
             setCartItems(remoteCart);
             try {
-              localStorage.setItem(getUserStorageKey('socialcart_cart', currentId), JSON.stringify(remoteCart));
+              localStorage.setItem(getUserStorageKey('socialcart_cart', currentId), remoteJson);
             } catch {}
           }
           cartSyncedUserIdRef.current = currentId;
@@ -670,18 +707,59 @@ export default function App() {
     };
   }, [currentUser.id]);
 
-  // Save per-user changes to storage (strictly scoped to current user ID)
+  // Save per-user changes to storage (strictly scoped to current user ID, debounced & versioned remotely)
   useEffect(() => {
     if (previousUserIdRef.current !== currentUser.id) return;
     const key = getUserStorageKey('socialcart_cart', currentUser.id);
+    const currentJson = JSON.stringify(cartItems);
     try {
-      localStorage.setItem(key, JSON.stringify(cartItems));
+      localStorage.setItem(key, currentJson);
     } catch (err) {
       console.warn('Notice: localStorage cart save:', err);
     }
-    if (currentUser.id !== 'guest' && (cartSyncedUserIdRef.current === currentUser.id || cartMutationEpochRef.current > 0)) {
-      saveRemoteCart(currentUser.id, cartItems, getActiveSyncSignal());
+    if (
+      currentUser.id !== 'guest' &&
+      (cartSyncedUserIdRef.current === currentUser.id || cartMutationEpochRef.current > 0) &&
+      currentJson !== lastSyncedCartJsonRef.current
+    ) {
+      if (cartSaveTimerRef.current) {
+        clearTimeout(cartSaveTimerRef.current);
+      }
+      const targetUserId = currentUser.id;
+      const snapshotItems = cartItems;
+      const snapshotJson = currentJson;
+      const versionAtSchedule = cartMutationEpochRef.current;
+      cartSaveTimerRef.current = setTimeout(() => {
+        cartSaveTimerRef.current = null;
+        if (cartSaveAbortRef.current) {
+          try { cartSaveAbortRef.current.abort(); } catch {}
+        }
+        const ac = new AbortController();
+        cartSaveAbortRef.current = ac;
+        const activeSig = getActiveSyncSignal();
+        const onActiveAbort = () => {
+          try { ac.abort(); } catch {}
+        };
+        if (activeSig.aborted) {
+          onActiveAbort();
+          return;
+        }
+        activeSig.addEventListener('abort', onActiveAbort, { once: true });
+        lastSyncedCartJsonRef.current = snapshotJson;
+        saveRemoteCart(targetUserId, snapshotItems, ac.signal, versionAtSchedule).finally(() => {
+          activeSig.removeEventListener('abort', onActiveAbort);
+          if (cartSaveAbortRef.current === ac) {
+            cartSaveAbortRef.current = null;
+          }
+        });
+      }, 300);
     }
+    return () => {
+      if (cartSaveTimerRef.current) {
+        clearTimeout(cartSaveTimerRef.current);
+        cartSaveTimerRef.current = null;
+      }
+    };
   }, [cartItems, currentUser.id]);
 
   useEffect(() => {
@@ -1138,15 +1216,15 @@ export default function App() {
         }
         const matchedReg = registeredUsers.find(u => u.id && u.id === fbUser.uid);
 
-        // Also check if server has saved profile for this specific user
+        // Also check if server has saved profile for this specific user (deduplicated)
         let serverUser: Partial<User> = {};
         try {
-          const res = await fetch(`/api/users/${encodeURIComponent(fbUser.uid)}`, { credentials: 'include' });
-          if (res.ok) {
-            serverUser = await res.json();
+          const fetchedByUid = await fetchRemoteUser(fbUser.uid);
+          if (fetchedByUid) {
+            serverUser = fetchedByUid;
           } else if (fbUser.email) {
-            const res3 = await fetch(`/api/users/${encodeURIComponent(fbUser.email)}`, { credentials: 'include' });
-            if (res3.ok) serverUser = await res3.json();
+            const fetchedByEmail = await fetchRemoteUser(fbUser.email);
+            if (fetchedByEmail) serverUser = fetchedByEmail;
           }
         } catch {}
 
@@ -1219,8 +1297,20 @@ export default function App() {
           console.warn('Notice: localStorage registered_users save:', err);
         }
 
-        // Persist to server and Firebase Firestore
-        saveRemoteUser(safeMerged, getActiveSyncSignal());
+        // Persist to server only when server record is missing or mutable non-security profile fields changed
+        const serverHasSameProfile = Boolean(
+          serverUser &&
+          serverUser.id &&
+          serverUser.id === safeMerged.id &&
+          (serverUser.displayName || '') === (safeMerged.displayName || '') &&
+          (serverUser.username || '') === (safeMerged.username || '') &&
+          (serverUser.email || '') === (safeMerged.email || '') &&
+          (serverUser.avatar || '') === (safeMerged.avatar || '') &&
+          (serverUser.bio || '') === (safeMerged.bio || '')
+        );
+        if (!serverHasSameProfile) {
+          saveRemoteUser(safeMerged, getActiveSyncSignal());
+        }
       }
     });
     return () => unsubscribe();
@@ -1241,7 +1331,7 @@ export default function App() {
           sessionCheckInFlightRef.current = true;
           const epochAtStart = sessionEpochRef.current;
           // Enforce server-side session revocation (e.g. logout-all from another device) via /api/auth/me
-          fetch('/api/auth/me', {
+          const mePromise = fetch('/api/auth/me', {
             credentials: 'include',
             signal: getActiveSyncSignal()
           })
@@ -1255,7 +1345,7 @@ export default function App() {
               }
             })
             .catch(() => {});
-          fetchWith502Retry(`/api/users/${encodeURIComponent(u.id)}`, {
+          const userPromise = fetchWith502Retry(`/api/users/${encodeURIComponent(u.id)}`, {
             credentials: 'include',
             signal: getActiveSyncSignal()
           })
@@ -1305,11 +1395,11 @@ export default function App() {
               if (err?.name !== 'AbortError') {
                 // ignore transient network check failures
               }
-            })
-            .finally(() => {
-              sessionCheckInFlightRef.current = false;
-              setIsAuthLoading(false);
             });
+          Promise.allSettled([mePromise, userPromise]).finally(() => {
+            sessionCheckInFlightRef.current = false;
+            setIsAuthLoading(false);
+          });
         } else {
           setIsAuthLoading(false);
         }
@@ -1464,6 +1554,8 @@ export default function App() {
   };
 
   const performConfirmedLogout = async () => {
+    if (isLoggingOutRef.current) return;
+    isLoggingOutRef.current = true;
     const activeUserId = currentUser.id;
     setIsLoggingOut(true);
     // Immediately abort any pending background sync/save requests so stale responses cannot overwrite state (3.7)
@@ -1476,6 +1568,20 @@ export default function App() {
     }
     previousUserIdRef.current = 'guest';
     cartSyncedUserIdRef.current = null;
+    lastSyncedCartJsonRef.current = '';
+    handledTransactionIdsRef.current.clear();
+    submittedReportKeysRef.current.clear();
+    deletingPostIdsRef.current.clear();
+    deletingProductIdsRef.current.clear();
+    deletingConvIdsRef.current.clear();
+    if (cartSaveTimerRef.current) {
+      clearTimeout(cartSaveTimerRef.current);
+      cartSaveTimerRef.current = null;
+    }
+    if (cartSaveAbortRef.current) {
+      try { cartSaveAbortRef.current.abort(); } catch {}
+      cartSaveAbortRef.current = null;
+    }
     setIsLoggedIn(false);
     setCurrentUser(GUEST_USER);
     setSessionGatewayError(null);
@@ -1493,6 +1599,7 @@ export default function App() {
     setActiveSection('social');
     setIsLoggingOut(false);
     setIsLogoutModalOpen(false);
+    isLoggingOutRef.current = false;
   };
 
   const forceClearLocalSession = (
@@ -1540,6 +1647,18 @@ export default function App() {
 
     // Reset session & ALL per-user localStorage keys cleanly (including draft, pool entries, and cooldown keys)
     previousUserIdRef.current = 'guest';
+    cartSyncedUserIdRef.current = null;
+    lastSyncedCartJsonRef.current = '';
+    handledTransactionIdsRef.current.clear();
+    startingConvKeysRef.current.clear();
+    if (cartSaveTimerRef.current) {
+      clearTimeout(cartSaveTimerRef.current);
+      cartSaveTimerRef.current = null;
+    }
+    if (cartSaveAbortRef.current) {
+      try { cartSaveAbortRef.current.abort(); } catch {}
+      cartSaveAbortRef.current = null;
+    }
     try {
       localStorage.setItem('socialcart_logged_in', 'false');
       localStorage.removeItem('socialcart_user');
@@ -1823,61 +1942,84 @@ export default function App() {
   }, []);
 
   // Handlers for marking conversations as read (immutable userId-keyed + legacy non-deleted compatibility)
+  const needsConversationReadSync = useCallback((c: Conversation, myId: string, userKey: string): boolean => {
+    const hasDeleted = isConversationDeleted(c);
+    if ((c.unreadCount || 0) > 0) return true;
+    if (myId && ((c.unreadCountById && (c.unreadCountById[myId] || 0) > 0))) return true;
+    if (userKey && !hasDeleted && ((c.unreadCountBy && (c.unreadCountBy[userKey] || 0) > 0))) return true;
+    const msgs = Array.isArray(c.messages) ? c.messages : [];
+    for (const m of msgs) {
+      if (myId) {
+        const ids = Array.isArray(m.readByIds) ? m.readByIds : [];
+        if (!ids.includes(myId)) return true;
+      }
+      if (userKey && !hasDeleted) {
+        const readList = Array.isArray(m.readBy) ? m.readBy.map(normalizeUsername) : [];
+        if (!readList.includes(userKey)) return true;
+      }
+    }
+    return false;
+  }, []);
+
   const handleMarkConversationRead = useCallback((convId: string) => {
     if (!convId) return;
     const myId = currentUser.id && currentUser.id !== 'guest' ? currentUser.id : '';
     const userKey = normalizeUsername(currentUser.username);
+    const existingConv = conversationsRef.current.find(c => c.id === convId);
+    if (existingConv && !needsConversationReadSync(existingConv, myId, userKey)) {
+      return;
+    }
     const nowIso = new Date().toISOString();
+    const applyRead = (list: Conversation[]) => list.map(c => {
+      if (c.id !== convId) return c;
+      const hasDeleted = isConversationDeleted(c);
+      const nextUnreadById = { ...(c.unreadCountById || {}) };
+      const nextLastReadById = { ...(c.lastReadAtById || {}) };
+      const nextUnreadBy = { ...(c.unreadCountBy || {}) };
+      const nextLastReadBy = { ...(c.lastReadAtBy || {}) };
+      if (myId) {
+        nextUnreadById[myId] = 0;
+        nextLastReadById[myId] = nowIso;
+      }
+      if (userKey && !hasDeleted) {
+        nextUnreadBy[userKey] = 0;
+        nextLastReadBy[userKey] = nowIso;
+      }
+      const updatedMsgs = Array.isArray(c.messages)
+        ? c.messages.map(m => {
+            let nextMsg = m;
+            if (myId) {
+              const ids = Array.isArray(m.readByIds) ? m.readByIds : [];
+              if (!ids.includes(myId)) nextMsg = { ...nextMsg, readByIds: [...ids, myId] };
+            }
+            if (userKey && !hasDeleted) {
+              const readList = Array.isArray(nextMsg.readBy) ? nextMsg.readBy.map(normalizeUsername) : [];
+              if (!readList.includes(userKey)) nextMsg = { ...nextMsg, readBy: [...readList, userKey] };
+            }
+            return nextMsg;
+          })
+        : [];
+      return {
+        ...c,
+        unreadCount: 0,
+        unreadCountBy: nextUnreadBy,
+        unreadCountById: nextUnreadById,
+        lastReadAtBy: nextLastReadBy,
+        lastReadAtById: nextLastReadById,
+        messages: updatedMsgs
+      };
+    });
+    // Update ref synchronously so rapid duplicate calls skip redundant PUT /read requests
+    conversationsRef.current = applyRead(conversationsRef.current);
     markRemoteConversationRead(convId, currentUser.username, myId);
 
     setConversations(prev => {
-      const next = prev.map(c => {
-        if (c.id === convId) {
-          const hasDeleted = isConversationDeleted(c);
-          const nextUnreadById = { ...(c.unreadCountById || {}) };
-          const nextLastReadById = { ...(c.lastReadAtById || {}) };
-          const nextUnreadBy = { ...(c.unreadCountBy || {}) };
-          const nextLastReadBy = { ...(c.lastReadAtBy || {}) };
-          if (myId) {
-            nextUnreadById[myId] = 0;
-            nextLastReadById[myId] = nowIso;
-          }
-          if (userKey && !hasDeleted) {
-            nextUnreadBy[userKey] = 0;
-            nextLastReadBy[userKey] = nowIso;
-          }
-          const updatedMsgs = Array.isArray(c.messages)
-            ? c.messages.map(m => {
-                let nextMsg = m;
-                if (myId) {
-                  const ids = Array.isArray(m.readByIds) ? m.readByIds : [];
-                  if (!ids.includes(myId)) nextMsg = { ...nextMsg, readByIds: [...ids, myId] };
-                }
-                if (userKey && !hasDeleted) {
-                  const readList = Array.isArray(nextMsg.readBy) ? nextMsg.readBy.map(normalizeUsername) : [];
-                  if (!readList.includes(userKey)) nextMsg = { ...nextMsg, readBy: [...readList, userKey] };
-                }
-                return nextMsg;
-              })
-            : [];
-
-          return {
-            ...c,
-            unreadCount: 0,
-            unreadCountBy: nextUnreadBy,
-            unreadCountById: nextUnreadById,
-            lastReadAtBy: nextLastReadBy,
-            lastReadAtById: nextLastReadById,
-            messages: updatedMsgs
-          };
-        }
-        return c;
-      });
+      const next = applyRead(prev);
       const key = getUserStorageKey('socialcart_conversations', currentUser.id);
       try { localStorage.setItem(key, JSON.stringify(next)); } catch {}
       return next;
     });
-  }, [currentUser.id, currentUser.username]);
+  }, [currentUser.id, currentUser.username, needsConversationReadSync]);
 
   const handleMarkAllConversationsRead = useCallback((type?: 'social' | 'market') => {
     const targetType = type || activeSection;
@@ -1885,55 +2027,65 @@ export default function App() {
     const userKey = normalizeUsername(currentUser.username);
     const nowIso = new Date().toISOString();
 
-    setConversations(prev => {
-      const next = prev.map(c => {
-        if (c.type === targetType) {
-          const hasDeleted = isConversationDeleted(c);
-          markRemoteConversationRead(c.id, currentUser.username, myId);
-          const nextUnreadById = { ...(c.unreadCountById || {}) };
-          const nextLastReadById = { ...(c.lastReadAtById || {}) };
-          const nextUnreadBy = { ...(c.unreadCountBy || {}) };
-          const nextLastReadBy = { ...(c.lastReadAtBy || {}) };
-          if (myId) {
-            nextUnreadById[myId] = 0;
-            nextLastReadById[myId] = nowIso;
-          }
-          if (userKey && !hasDeleted) {
-            nextUnreadBy[userKey] = 0;
-            nextLastReadBy[userKey] = nowIso;
-          }
-          const updatedMsgs = Array.isArray(c.messages)
-            ? c.messages.map(m => {
-                let nextMsg = m;
-                if (myId) {
-                  const ids = Array.isArray(m.readByIds) ? m.readByIds : [];
-                  if (!ids.includes(myId)) nextMsg = { ...nextMsg, readByIds: [...ids, myId] };
-                }
-                if (userKey && !hasDeleted) {
-                  const readList = Array.isArray(nextMsg.readBy) ? nextMsg.readBy.map(normalizeUsername) : [];
-                  if (!readList.includes(userKey)) nextMsg = { ...nextMsg, readBy: [...readList, userKey] };
-                }
-                return nextMsg;
-              })
-            : [];
+    const unreadConvIds = conversationsRef.current
+      .filter(c => c.type === targetType && needsConversationReadSync(c, myId, userKey))
+      .map(c => c.id);
 
-          return {
-            ...c,
-            unreadCount: 0,
-            unreadCountBy: nextUnreadBy,
-            unreadCountById: nextUnreadById,
-            lastReadAtBy: nextLastReadBy,
-            lastReadAtById: nextLastReadById,
-            messages: updatedMsgs
-          };
-        }
-        return c;
-      });
+    if (unreadConvIds.length === 0) return;
+
+    const unreadSet = new Set(unreadConvIds);
+    const applyReadAll = (list: Conversation[]) => list.map(c => {
+      if (!unreadSet.has(c.id)) return c;
+      const hasDeleted = isConversationDeleted(c);
+      const nextUnreadById = { ...(c.unreadCountById || {}) };
+      const nextLastReadById = { ...(c.lastReadAtById || {}) };
+      const nextUnreadBy = { ...(c.unreadCountBy || {}) };
+      const nextLastReadBy = { ...(c.lastReadAtBy || {}) };
+      if (myId) {
+        nextUnreadById[myId] = 0;
+        nextLastReadById[myId] = nowIso;
+      }
+      if (userKey && !hasDeleted) {
+        nextUnreadBy[userKey] = 0;
+        nextLastReadBy[userKey] = nowIso;
+      }
+      const updatedMsgs = Array.isArray(c.messages)
+        ? c.messages.map(m => {
+            let nextMsg = m;
+            if (myId) {
+              const ids = Array.isArray(m.readByIds) ? m.readByIds : [];
+              if (!ids.includes(myId)) nextMsg = { ...nextMsg, readByIds: [...ids, myId] };
+            }
+            if (userKey && !hasDeleted) {
+              const readList = Array.isArray(nextMsg.readBy) ? nextMsg.readBy.map(normalizeUsername) : [];
+              if (!readList.includes(userKey)) nextMsg = { ...nextMsg, readBy: [...readList, userKey] };
+            }
+            return nextMsg;
+          })
+        : [];
+      return {
+        ...c,
+        unreadCount: 0,
+        unreadCountBy: nextUnreadBy,
+        unreadCountById: nextUnreadById,
+        lastReadAtBy: nextLastReadBy,
+        lastReadAtById: nextLastReadById,
+        messages: updatedMsgs
+      };
+    });
+    // Update ref synchronously so rapid duplicate clicks don't re-send PUT /read
+    conversationsRef.current = applyReadAll(conversationsRef.current);
+    setConversations(prev => {
+      const next = applyReadAll(prev);
       const key = getUserStorageKey('socialcart_conversations', currentUser.id);
       try { localStorage.setItem(key, JSON.stringify(next)); } catch {}
       return next;
     });
-  }, [activeSection, currentUser.id, currentUser.username]);
+
+    unreadConvIds.forEach(convId => {
+      markRemoteConversationRead(convId, currentUser.username, myId);
+    });
+  }, [activeSection, currentUser.id, currentUser.username, needsConversationReadSync]);
 
   // 1. Social Interactions Handlers
   const handleLikePost = async (postId: string) => {
@@ -2229,10 +2381,16 @@ export default function App() {
   };
 
   const handleDeletePost = async (postId: string) => {
-    bumpPostMutationEpoch();
-    postsRef.current = postsRef.current.filter(p => p.id !== postId);
-    setPosts(prev => prev.filter(p => p.id !== postId));
-    await deleteRemotePost(postId, currentUser?.id && currentUser.id !== 'guest' ? currentUser.id : undefined);
+    if (!postId || deletingPostIdsRef.current.has(postId)) return;
+    deletingPostIdsRef.current.add(postId);
+    try {
+      bumpPostMutationEpoch();
+      postsRef.current = postsRef.current.filter(p => p.id !== postId);
+      setPosts(prev => prev.filter(p => p.id !== postId));
+      await deleteRemotePost(postId, currentUser?.id && currentUser.id !== 'guest' ? currentUser.id : undefined);
+    } finally {
+      deletingPostIdsRef.current.delete(postId);
+    }
   };
 
   // 2. Marketplace Handlers
@@ -2312,7 +2470,6 @@ export default function App() {
     // Guard against multi-click duplicate submissions
     if (isCreatingProductRef.current) return;
     isCreatingProductRef.current = true;
-    setTimeout(() => { isCreatingProductRef.current = false; }, 1500);
 
     const hasExistingSellerReviews = Boolean(currentUser.sellerReviewsCount && currentUser.sellerReviewsCount > 0);
     const initialRating = hasExistingSellerReviews ? (currentUser.sellerRating || 0) : 0;
@@ -2360,13 +2517,21 @@ export default function App() {
       await saveRemoteProduct(newProduct);
     } finally {
       pendingCreateProductIdsRef.current.delete(newProduct.id);
+      isCreatingProductRef.current = false;
     }
   };
 
   const handleDeleteProduct = async (productId: string) => {
-    bumpProductMutationEpoch();
-    setProducts(prev => prev.filter(p => p.id !== productId));
-    await deleteRemoteProduct(productId, currentUser?.id && currentUser.id !== 'guest' ? currentUser.id : undefined);
+    if (!productId || deletingProductIdsRef.current.has(productId)) return;
+    deletingProductIdsRef.current.add(productId);
+    try {
+      bumpProductMutationEpoch();
+      productsRef.current = productsRef.current.filter(p => p.id !== productId);
+      setProducts(prev => prev.filter(p => p.id !== productId));
+      await deleteRemoteProduct(productId, currentUser?.id && currentUser.id !== 'guest' ? currentUser.id : undefined);
+    } finally {
+      deletingProductIdsRef.current.delete(productId);
+    }
   };
 
   // Cart quantity update
@@ -2393,8 +2558,30 @@ export default function App() {
     paymentMethod: string;
     transactionId?: string;
   }) => {
-    const newOrders: Order[] = ordersData.items.map(item => ({
-      ...(ordersData.transactionId ? { paymentTransactionId: ordersData.transactionId } : {}),
+    const txId = (ordersData.transactionId || '').trim();
+    if (checkoutCompleteInFlightRef.current) return;
+    if (txId) {
+      if (handledTransactionIdsRef.current.has(txId)) return;
+      if (ordersRef.current.some(o => o.paymentTransactionId === txId)) return;
+      handledTransactionIdsRef.current.add(txId);
+    }
+    checkoutCompleteInFlightRef.current = true;
+
+    // Deduplicate cart items by product.id (summing quantities) to prevent duplicate orders even without transactionId
+    const dedupItemsMap = new Map<string, CartItem>();
+    for (const item of ordersData.items) {
+      if (!item?.product?.id) continue;
+      const prev = dedupItemsMap.get(item.product.id);
+      if (prev) {
+        dedupItemsMap.set(item.product.id, { ...prev, quantity: prev.quantity + item.quantity });
+      } else {
+        dedupItemsMap.set(item.product.id, { ...item });
+      }
+    }
+    const uniqueItems = Array.from(dedupItemsMap.values());
+
+    const newOrders: Order[] = uniqueItems.map(item => ({
+      ...(txId ? { paymentTransactionId: txId } : {}),
       id: generateEntityId('ord'),
       productId: item.product.id,
       productTitle: item.product.title,
@@ -2419,11 +2606,12 @@ export default function App() {
     }));
 
     // Prepend to orders
+    ordersRef.current = [...newOrders, ...ordersRef.current];
     setOrders(prev => [...newOrders, ...prev]);
 
-    // Persist each new order to Firebase & server
-    newOrders.forEach(o => {
-      saveRemoteOrder(o);
+    // Persist all new orders in a single batch request to Express & Firebase
+    saveRemoteOrdersBatch(newOrders).finally(() => {
+      checkoutCompleteInFlightRef.current = false;
     });
 
     // ACCURATE SALES COUNT & REVENUE UPDATE FOR PURCHASED PRODUCTS
@@ -2520,97 +2708,110 @@ export default function App() {
   // 5. Rate seller handler
   const handleRateSellerSubmit = async (orderId: string, rating: number, comment: string) => {
     const targetOrder = ordersRef.current.find(o => o.id === orderId) || orders.find(o => o.id === orderId);
-    if (!targetOrder) return;
+    if (!targetOrder || targetOrder.hasRatedSeller || ratingOrderIdsRef.current.has(orderId)) return;
+    ratingOrderIdsRef.current.add(orderId);
 
-    const updatedOrder: Order = { ...targetOrder, hasRatedSeller: true };
-    ordersRef.current = ordersRef.current.map(o => (o.id === orderId ? updatedOrder : o));
-    setOrders(prev => prev.map(o => (o.id === orderId ? updatedOrder : o)));
-    await saveRemoteOrder(updatedOrder);
+    try {
+      const updatedOrder: Order = { ...targetOrder, hasRatedSeller: true };
+      ordersRef.current = ordersRef.current.map(o => (o.id === orderId ? updatedOrder : o));
+      setOrders(prev => prev.map(o => (o.id === orderId ? updatedOrder : o)));
+      await saveRemoteOrder(updatedOrder);
 
-    const newReview: SellerReview = {
-      id: generateEntityId('rev'),
-      buyerId: currentUser.id,
-      buyerUsername: currentUser.username,
-      buyerAvatar: currentUser.avatar,
-      rating,
-      comment,
-      date: new Date().toISOString(),
-      productTitle: targetOrder.productTitle
-    };
+      const newReview: SellerReview = {
+        id: generateEntityId('rev'),
+        buyerId: currentUser.id,
+        buyerUsername: currentUser.username,
+        buyerAvatar: currentUser.avatar,
+        rating,
+        comment,
+        date: new Date().toISOString(),
+        productTitle: targetOrder.productTitle
+      };
 
-    bumpProductMutationEpoch();
+      bumpProductMutationEpoch();
 
-    // Attach review strictly to the purchased product so each rev_<uuid> is unique across all products
-    const updatedProductsToSync: Product[] = [];
-    const nextProducts = (productsRef.current.length > 0 ? productsRef.current : products).map(p => {
-      const isMatch = p.id === targetOrder.productId;
-      if (isMatch) {
-        const updatedReviews = [newReview, ...(p.reviews || [])];
-        const avg = Number((updatedReviews.reduce((s, r) => s + Number(r.rating || 0), 0) / updatedReviews.length).toFixed(1));
-        const updatedProd = {
-          ...p,
-          rating: avg,
-          reviews: updatedReviews,
-          seller: {
-            ...p.seller,
+      // Attach review strictly to the purchased product so each rev_<uuid> is unique across all products
+      const updatedProductsToSync: Product[] = [];
+      const nextProducts = (productsRef.current.length > 0 ? productsRef.current : products).map(p => {
+        const isMatch = p.id === targetOrder.productId;
+        if (isMatch) {
+          const updatedReviews = [newReview, ...(p.reviews || [])];
+          const avg = Number((updatedReviews.reduce((s, r) => s + Number(r.rating || 0), 0) / updatedReviews.length).toFixed(1));
+          const updatedProd = {
+            ...p,
             rating: avg,
-            reviewsCount: updatedReviews.length
-          }
-        };
-        updatedProductsToSync.push(updatedProd);
-        return updatedProd;
-      }
-      return p;
-    });
-    productsRef.current = nextProducts;
-    setProducts(nextProducts);
-
-    // If target seller is the current logged in user (strict immutable sellerId check), update their sellerRating & reviewsCount
-    if (currentUser && targetOrder.sellerId && !targetOrder.sellerDeleted && targetOrder.sellerId === currentUser.id) {
-      setCurrentUser(prev => {
-        const nextReviewsCount = (prev.sellerReviewsCount || 0) + 1;
-        const prevSum = (prev.sellerRating || 5) * (prev.sellerReviewsCount || 0);
-        const newAvg = Number(((prevSum + rating) / nextReviewsCount).toFixed(1));
-        const updated = {
-          ...prev,
-          sellerRating: newAvg,
-          sellerReviewsCount: nextReviewsCount
-        };
-        try { localStorage.setItem('socialcart_user', JSON.stringify(updated)); } catch {}
-        return updated;
+            reviews: updatedReviews,
+            seller: {
+              ...p.seller,
+              rating: avg,
+              reviewsCount: updatedReviews.length
+            }
+          };
+          updatedProductsToSync.push(updatedProd);
+          return updatedProd;
+        }
+        return p;
       });
-    }
+      productsRef.current = nextProducts;
+      setProducts(nextProducts);
 
-    for (const prod of updatedProductsToSync) {
-      await saveRemoteProduct(prod);
+      // If target seller is the current logged in user (strict immutable sellerId check), update their sellerRating & reviewsCount
+      if (currentUser && targetOrder.sellerId && !targetOrder.sellerDeleted && targetOrder.sellerId === currentUser.id) {
+        setCurrentUser(prev => {
+          const nextReviewsCount = (prev.sellerReviewsCount || 0) + 1;
+          const prevSum = (prev.sellerRating || 5) * (prev.sellerReviewsCount || 0);
+          const newAvg = Number(((prevSum + rating) / nextReviewsCount).toFixed(1));
+          const updated = {
+            ...prev,
+            sellerRating: newAvg,
+            sellerReviewsCount: nextReviewsCount
+          };
+          try { localStorage.setItem('socialcart_user', JSON.stringify(updated)); } catch {}
+          return updated;
+        });
+      }
+
+      for (const prod of updatedProductsToSync) {
+        await saveRemoteProduct(prod);
+      }
+    } finally {
+      ratingOrderIdsRef.current.delete(orderId);
     }
   };
 
   const handleDeleteReview = async (productId: string, reviewId: string) => {
-    bumpProductMutationEpoch();
-    const nextProducts = (productsRef.current.length > 0 ? productsRef.current : products).map(p => {
-      if (p.id === productId) {
-        const nextReviews = (p.reviews || []).filter(r => r.id !== reviewId);
-        const avg = nextReviews.length > 0
-          ? Number((nextReviews.reduce((s, r) => s + Number(r.rating || 0), 0) / nextReviews.length).toFixed(1))
-          : 0;
-        return {
-          ...p,
-          rating: avg,
-          reviews: nextReviews,
-          seller: {
-            ...p.seller,
-            rating: avg,
-            reviewsCount: nextReviews.length
-          }
-        };
-      }
-      return p;
-    });
-    productsRef.current = nextProducts;
-    setProducts(nextProducts);
+    const deleteKey = `${productId}:${reviewId}`;
+    if (deletingReviewIdsRef.current.has(deleteKey)) return;
+    deletingReviewIdsRef.current.add(deleteKey);
 
-    await deleteRemoteReview(productId, reviewId, currentUser?.id && currentUser.id !== 'guest' ? currentUser.id : undefined);
+    try {
+      bumpProductMutationEpoch();
+      const nextProducts = (productsRef.current.length > 0 ? productsRef.current : products).map(p => {
+        if (p.id === productId) {
+          const nextReviews = (p.reviews || []).filter(r => r.id !== reviewId);
+          const avg = nextReviews.length > 0
+            ? Number((nextReviews.reduce((s, r) => s + Number(r.rating || 0), 0) / nextReviews.length).toFixed(1))
+            : 0;
+          return {
+            ...p,
+            rating: avg,
+            reviews: nextReviews,
+            seller: {
+              ...p.seller,
+              rating: avg,
+              reviewsCount: nextReviews.length
+            }
+          };
+        }
+        return p;
+      });
+      productsRef.current = nextProducts;
+      setProducts(nextProducts);
+
+      await deleteRemoteReview(productId, reviewId, currentUser?.id && currentUser.id !== 'guest' ? currentUser.id : undefined);
+    } finally {
+      deletingReviewIdsRef.current.delete(deleteKey);
+    }
   };
 
   // 6. Report and Refund Submission
@@ -2623,14 +2824,28 @@ export default function App() {
   }) => {
     if (data.targetType === 'order' && data.requestRefund) {
       const targetOrder = ordersRef.current.find(o => o.id === data.targetId) || orders.find(o => o.id === data.targetId);
-      if (targetOrder) {
-        const refundedOrder: Order = { ...targetOrder, status: 'refunded' };
-        ordersRef.current = ordersRef.current.map(o => (o.id === data.targetId ? refundedOrder : o));
-        setOrders(prev => prev.map(o => (o.id === data.targetId ? refundedOrder : o)));
-        await saveRemoteOrder(refundedOrder);
-      } else {
-        setOrders(prev => prev.map(o => o.id === data.targetId ? { ...o, status: 'refunded' } : o));
+      if (targetOrder && (targetOrder.status === 'refunded' || refundingOrderIdsRef.current.has(data.targetId))) {
+        return;
       }
+      refundingOrderIdsRef.current.add(data.targetId);
+      try {
+        if (targetOrder) {
+          const refundedOrder: Order = { ...targetOrder, status: 'refunded' };
+          ordersRef.current = ordersRef.current.map(o => (o.id === data.targetId ? refundedOrder : o));
+          setOrders(prev => prev.map(o => (o.id === data.targetId ? refundedOrder : o)));
+          await saveRemoteOrder(refundedOrder);
+        } else {
+          setOrders(prev => prev.map(o => o.id === data.targetId ? { ...o, status: 'refunded' } : o));
+        }
+      } finally {
+        refundingOrderIdsRef.current.delete(data.targetId);
+      }
+    } else {
+      const reportKey = `${data.targetType}:${data.targetId}:${data.reason.trim()}`;
+      if (submittedReportKeysRef.current.has(reportKey)) {
+        return;
+      }
+      submittedReportKeysRef.current.add(reportKey);
     }
 
     const notif: NotificationItem = {
@@ -2647,10 +2862,25 @@ export default function App() {
 
   // 7. Messages Handlers
   const handleSendMessage = (conversationId: string, text: string, media?: MediaItem[]) => {
-    const targetConv = conversations.find(c => c.id === conversationId);
-    // Block sending into any conversation where the other party's account has been deleted
-    if (targetConv && isConversationDeleted(targetConv)) {
+    const targetConv = conversationsRef.current.find(c => c.id === conversationId) || conversations.find(c => c.id === conversationId);
+    if (!targetConv) {
       return;
+    }
+    // Block sending into any conversation where the other party's account has been deleted
+    if (isConversationDeleted(targetConv)) {
+      return;
+    }
+
+    const trimmedText = (text || '').trim();
+    const mediaList = Array.isArray(media) ? media : [];
+    if (trimmedText || mediaList.length > 0) {
+      const mediaSig = mediaList.map(m => `${m.id || ''}:${m.type}:${(m.url || '').slice(0, 64)}:${(m.url || '').length}`).join('|');
+      const dedupKey = `${conversationId}:${trimmedText}:${mediaSig}`;
+      const nowMs = Date.now();
+      if (lastSentMsgRef.current && lastSentMsgRef.current.key === dedupKey && nowMs - lastSentMsgRef.current.at < 1500) {
+        return;
+      }
+      lastSentMsgRef.current = { key: dedupKey, at: nowMs };
     }
 
     const nowIso = new Date().toISOString();
@@ -2669,14 +2899,14 @@ export default function App() {
       readByIds: myId ? [myId] : []
     };
 
-    const partner = targetConv ? getConversationPartner(targetConv, currentUser) : null;
+    const partner = getConversationPartner(targetConv, currentUser);
     const otherUser = normalizeUsername(partner?.username);
     const otherId = partner?.id ? String(partner.id).trim() : '';
 
-    const nextUnreadBy = { ...(targetConv?.unreadCountBy || {}) };
-    const nextUnreadById = { ...(targetConv?.unreadCountById || {}) };
-    const nextLastReadBy = { ...(targetConv?.lastReadAtBy || {}) };
-    const nextLastReadById = { ...(targetConv?.lastReadAtById || {}) };
+    const nextUnreadBy = { ...(targetConv.unreadCountBy || {}) };
+    const nextUnreadById = { ...(targetConv.unreadCountById || {}) };
+    const nextLastReadBy = { ...(targetConv.lastReadAtBy || {}) };
+    const nextLastReadById = { ...(targetConv.lastReadAtById || {}) };
     if (myU) {
       nextUnreadBy[myU] = 0;
       nextLastReadBy[myU] = nowIso;
@@ -2692,14 +2922,10 @@ export default function App() {
       nextUnreadById[otherId] = (nextUnreadById[otherId] || 0) + 1;
     }
 
-    const existingMessages = Array.isArray(targetConv?.messages) ? targetConv.messages : [];
+    const existingMessages = Array.isArray(targetConv.messages) ? targetConv.messages : [];
     const updatedMessages = [...existingMessages, newMsg].sort(
       (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
     );
-
-    if (!targetConv) {
-      return;
-    }
 
     const updatedConv: Conversation = {
       ...targetConv,
@@ -2713,6 +2939,8 @@ export default function App() {
       messages: updatedMessages
     };
 
+    // Update ref synchronously so rapid sequential messages never drop message #1 or unread counts
+    conversationsRef.current = conversationsRef.current.map(c => c.id === conversationId ? updatedConv : c);
     sendRemoteMessage(conversationId, newMsg, nextUnreadBy, updatedConv, nextUnreadById);
 
     setConversations(prev => {
@@ -2724,11 +2952,19 @@ export default function App() {
   };
 
   const handleDeleteConversation = (conversationId: string) => {
+    if (!conversationId || deletingConvIdsRef.current.has(conversationId)) return;
+    deletingConvIdsRef.current.add(conversationId);
+
     // 1. Mark as permanently deleted for this user
     addDeletedConvId(currentUser.id, conversationId);
 
+    // Update ref synchronously
+    conversationsRef.current = conversationsRef.current.filter(c => c.id !== conversationId);
+
     // Hide per-user on the server so the other party keeps their conversation history intact
-    deleteRemoteConversation(conversationId, currentUser.id);
+    deleteRemoteConversation(conversationId, currentUser.id).finally(() => {
+      deletingConvIdsRef.current.delete(conversationId);
+    });
 
     // 2. Remove from active state and persist to user storage
     setConversations(prev => {
@@ -2763,7 +2999,7 @@ export default function App() {
   };
 
   const handleToggleConversationUnread = (conversationId: string) => {
-    const target = conversations.find(c => c.id === conversationId);
+    const target = conversationsRef.current.find(c => c.id === conversationId);
     const userKey = (currentUser.username || '').toLowerCase().trim().replace(/^@/, '');
     const currentStoredUnread = target ? getConversationUnreadCount(target, currentUser.username, null, currentUser.id) : 0;
     const newUnread = currentStoredUnread > 0 ? 0 : 1;
@@ -2777,28 +3013,29 @@ export default function App() {
       }
     }
 
+    const applyToggle = (list: Conversation[]) => list.map(c => {
+      if (c.id !== conversationId) return c;
+      const nextUnreadBy = { ...(c.unreadCountBy || {}) };
+      if (userKey && !isConversationDeleted(c)) {
+        nextUnreadBy[userKey] = newUnread;
+      }
+      const nextUnreadById = { ...(c.unreadCountById || {}) };
+      if (currentUser.id && currentUser.id !== 'guest') {
+        nextUnreadById[currentUser.id] = newUnread;
+      }
+      return {
+        ...c,
+        unreadCount: newUnread,
+        unreadCountBy: nextUnreadBy,
+        unreadCountById: nextUnreadById
+      };
+    });
+
+    conversationsRef.current = applyToggle(conversationsRef.current);
     markRemoteConversationUnread(conversationId, currentUser.username, newUnread, currentUser.id);
 
     setConversations(prev => {
-      const next = prev.map(c => {
-        if (c.id === conversationId) {
-          const nextUnreadBy = { ...(c.unreadCountBy || {}) };
-          if (userKey && !isConversationDeleted(c)) {
-            nextUnreadBy[userKey] = newUnread;
-          }
-          const nextUnreadById = { ...(c.unreadCountById || {}) };
-          if (currentUser.id && currentUser.id !== 'guest') {
-            nextUnreadById[currentUser.id] = newUnread;
-          }
-          return {
-            ...c,
-            unreadCount: newUnread,
-            unreadCountBy: nextUnreadBy,
-            unreadCountById: nextUnreadById
-          };
-        }
-        return c;
-      });
+      const next = applyToggle(prev);
       const key = getUserStorageKey('socialcart_conversations', currentUser.id);
       try { localStorage.setItem(key, JSON.stringify(next)); } catch {}
       return next;
@@ -2821,117 +3058,137 @@ export default function App() {
     const myId = (currentUser.id || '').trim();
     const targetU = cleanUsername.toLowerCase().trim();
 
+    const startLockKey = `${type}:${(targetUserId || targetU || '').trim().toLowerCase()}:${(productTitle || '').trim()}`;
+
     const startWithResolvedId = async () => {
-      let resolvedTargetId = (targetUserId || '').trim();
-      if (!resolvedTargetId) {
-        const fetchedId = await resolveRemoteUserId(cleanUsername);
-        if (fetchedId) resolvedTargetId = fetchedId;
-      }
-      if (!resolvedTargetId || resolvedTargetId === myId) {
-        const toast = document.createElement('div');
-        toast.className = 'fixed bottom-5 left-5 z-50 bg-rose-600 text-white px-4 py-2.5 rounded-2xl shadow-xl text-xs font-bold flex items-center gap-2 animate-fadeIn';
-        const span = document.createElement('span');
-        span.textContent = 'تعذر بدء المحادثة: المستخدم المستهدف غير متاح.';
-        toast.appendChild(span);
-        document.body.appendChild(toast);
-        setTimeout(() => toast.remove(), 3000);
-        return;
-      }
+      if (startingConvKeysRef.current.has(startLockKey)) return;
+      startingConvKeysRef.current.add(startLockKey);
+      let resolvedLockKey = '';
 
-      // Strict matching ONLY by active (non-deleted) immutable userId pair — NEVER reuse deleted conversations!
-      const existing = resolvedTargetId
-        ? conversations.find(c => {
-            if (c.type !== type) return false;
-            if (isConversationDeleted(c)) return false;
-            const c1 = (c.creatorId || c.userId || '').trim();
-            const c2 = (c.participantId || '').trim();
-            const isPair = (c1 === myId && c2 === resolvedTargetId) || (c1 === resolvedTargetId && c2 === myId);
-            if (!isPair) return false;
-            if (type === 'market' && productTitle) {
-              return c.relatedProductTitle === productTitle;
-            }
-            return true;
-          })
-        : undefined;
+      try {
+        let resolvedTargetId = (targetUserId || '').trim();
+        if (!resolvedTargetId) {
+          const fetchedId = await resolveRemoteUserId(cleanUsername);
+          if (fetchedId) resolvedTargetId = fetchedId;
+        }
+        if (!resolvedTargetId || resolvedTargetId === myId) {
+          const toast = document.createElement('div');
+          toast.className = 'fixed bottom-5 left-5 z-50 bg-rose-600 text-white px-4 py-2.5 rounded-2xl shadow-xl text-xs font-bold flex items-center gap-2 animate-fadeIn';
+          const span = document.createElement('span');
+          span.textContent = 'تعذر بدء المحادثة: المستخدم المستهدف غير متاح.';
+          toast.appendChild(span);
+          document.body.appendChild(toast);
+          setTimeout(() => toast.remove(), 3000);
+          return;
+        }
 
-      if (existing) {
-        if (initialMessage && initialMessage.trim()) {
-          handleSendMessage(existing.id, initialMessage.trim());
+        resolvedLockKey = `${type}:${resolvedTargetId.toLowerCase()}:${(productTitle || '').trim()}`;
+        if (resolvedLockKey !== startLockKey) {
+          if (startingConvKeysRef.current.has(resolvedLockKey)) return;
+          startingConvKeysRef.current.add(resolvedLockKey);
         }
-        if (productTitle && existing.relatedProductTitle !== productTitle) {
-          setConversations(prev => prev.map(c => c.id === existing.id ? { ...c, relatedProductTitle: productTitle, type } : c));
-        }
-        if (type === 'market') {
-          setSelectedMarketConvId(existing.id);
-        } else {
-          setSelectedSocialConvId(existing.id);
-        }
-        handleMarkConversationRead(existing.id);
-        setActiveTab('messages');
-        return;
-      }
 
-      const nowIso = new Date().toISOString();
-      const newConvId = generateEntityId('conv');
-      const trimmedMessage = initialMessage?.trim();
-      const newConv: Conversation = {
-        id: newConvId,
-        userId: myId,
-        creatorId: myId,
-        creatorUsername: currentUser.username,
-        creatorDisplayName: currentUser.displayName,
-        creatorAvatar: currentUser.avatar,
-        creatorDeleted: false,
-        participantId: resolvedTargetId || '',
-        participantUsername: cleanUsername,
-        participantDisplayName,
-        participantAvatar,
-        participantDeleted: false,
-        deletedParticipantIds: [],
-        participants: Array.from(new Set([myU, targetU])),
-        isVerified: true,
-        type,
-        relatedProductTitle: type === 'market' ? productTitle : undefined,
-        lastMessage: trimmedMessage || (type === 'market' && productTitle ? `استفسار: ${productTitle}` : (type === 'market' ? 'استفسار جديد في المتجر' : 'محادثة اجتماعية جديدة')),
-        lastMessageTime: nowIso,
-        unreadCount: 0,
-        unreadCountBy: {
-          [myU]: 0,
-          ...(trimmedMessage ? { [targetU]: 1 } : {})
-        },
-        unreadCountById: {
-          ...(myId ? { [myId]: 0 } : {}),
-          ...(trimmedMessage && resolvedTargetId ? { [resolvedTargetId]: 1 } : {})
-        },
-        lastReadAtBy: {
-          [myU]: nowIso
-        },
-        lastReadAtById: myId ? { [myId]: nowIso } : {},
-        messages: trimmedMessage
-          ? [
-              {
-                id: generateEntityId('msg_init'),
-                senderId: myId,
-                senderUsername: currentUser.username,
-                senderAvatar: currentUser.avatar,
-                text: trimmedMessage,
-                createdAt: nowIso,
-                isMe: true,
-                readBy: myU ? [myU] : [],
-                readByIds: myId ? [myId] : []
+        // Strict matching ONLY by active (non-deleted) immutable userId pair — NEVER reuse deleted conversations!
+        const existing = resolvedTargetId
+          ? conversationsRef.current.find(c => {
+              if (c.type !== type) return false;
+              if (isConversationDeleted(c)) return false;
+              const c1 = (c.creatorId || c.userId || '').trim();
+              const c2 = (c.participantId || '').trim();
+              const isPair = (c1 === myId && c2 === resolvedTargetId) || (c1 === resolvedTargetId && c2 === myId);
+              if (!isPair) return false;
+              if (type === 'market' && productTitle) {
+                return c.relatedProductTitle === productTitle;
               }
-            ]
-          : []
-      };
+              return true;
+            })
+          : undefined;
 
-      setConversations(prev => [newConv, ...prev]);
-      saveRemoteConversation(newConv);
-      if (type === 'market') {
-        setSelectedMarketConvId(newConvId);
-      } else {
-        setSelectedSocialConvId(newConvId);
+        if (existing) {
+          if (initialMessage && initialMessage.trim()) {
+            handleSendMessage(existing.id, initialMessage.trim());
+          }
+          if (productTitle && existing.relatedProductTitle !== productTitle) {
+            setConversations(prev => prev.map(c => c.id === existing.id ? { ...c, relatedProductTitle: productTitle, type } : c));
+          }
+          if (type === 'market') {
+            setSelectedMarketConvId(existing.id);
+          } else {
+            setSelectedSocialConvId(existing.id);
+          }
+          handleMarkConversationRead(existing.id);
+          setActiveTab('messages');
+          return;
+        }
+
+        const nowIso = new Date().toISOString();
+        const newConvId = generateEntityId('conv');
+        const trimmedMessage = initialMessage?.trim();
+        const newConv: Conversation = {
+          id: newConvId,
+          userId: myId,
+          creatorId: myId,
+          creatorUsername: currentUser.username,
+          creatorDisplayName: currentUser.displayName,
+          creatorAvatar: currentUser.avatar,
+          creatorDeleted: false,
+          participantId: resolvedTargetId || '',
+          participantUsername: cleanUsername,
+          participantDisplayName,
+          participantAvatar,
+          participantDeleted: false,
+          deletedParticipantIds: [],
+          participants: Array.from(new Set([myU, targetU])),
+          isVerified: true,
+          type,
+          relatedProductTitle: type === 'market' ? productTitle : undefined,
+          lastMessage: trimmedMessage || (type === 'market' && productTitle ? `استفسار: ${productTitle}` : (type === 'market' ? 'استفسار جديد في المتجر' : 'محادثة اجتماعية جديدة')),
+          lastMessageTime: nowIso,
+          unreadCount: 0,
+          unreadCountBy: {
+            [myU]: 0,
+            ...(trimmedMessage ? { [targetU]: 1 } : {})
+          },
+          unreadCountById: {
+            ...(myId ? { [myId]: 0 } : {}),
+            ...(trimmedMessage && resolvedTargetId ? { [resolvedTargetId]: 1 } : {})
+          },
+          lastReadAtBy: {
+            [myU]: nowIso
+          },
+          lastReadAtById: myId ? { [myId]: nowIso } : {},
+          messages: trimmedMessage
+            ? [
+                {
+                  id: generateEntityId('msg_init'),
+                  senderId: myId,
+                  senderUsername: currentUser.username,
+                  senderAvatar: currentUser.avatar,
+                  text: trimmedMessage,
+                  createdAt: nowIso,
+                  isMe: true,
+                  readBy: myU ? [myU] : [],
+                  readByIds: myId ? [myId] : []
+                }
+              ]
+            : []
+        };
+
+        conversationsRef.current = [newConv, ...conversationsRef.current];
+        setConversations(prev => [newConv, ...prev]);
+        if (type === 'market') {
+          setSelectedMarketConvId(newConvId);
+        } else {
+          setSelectedSocialConvId(newConvId);
+        }
+        setActiveTab('messages');
+        await saveRemoteConversation(newConv);
+      } finally {
+        startingConvKeysRef.current.delete(startLockKey);
+        if (resolvedLockKey && resolvedLockKey !== startLockKey) {
+          startingConvKeysRef.current.delete(resolvedLockKey);
+        }
       }
-      setActiveTab('messages');
     };
 
     void startWithResolvedId();
@@ -3013,11 +3270,24 @@ export default function App() {
   };
 
   const handleUpdateProfile = (updated: Partial<User>) => {
+    const activeUser = currentUserRef.current;
     const { password: _ignorePw, email: _ignoreEmail, isEmailVerified: _ignoreVerified, ...safeProfileUpdates } = updated;
-    let nextUser: User = sanitizeClientUser({ ...currentUser, ...safeProfileUpdates });
+    const displayNameChanged = 'displayName' in safeProfileUpdates && (safeProfileUpdates.displayName ?? '') !== (activeUser.displayName ?? '');
+    const usernameChanged = 'username' in safeProfileUpdates && (safeProfileUpdates.username ?? '') !== (activeUser.username ?? '');
+    const avatarChanged = 'avatar' in safeProfileUpdates && (safeProfileUpdates.avatar ?? '') !== (activeUser.avatar ?? '');
+    const bioChanged = 'bio' in safeProfileUpdates && (safeProfileUpdates.bio ?? '') !== (activeUser.bio ?? '');
+    const savedCardChanged = 'savedCard' in safeProfileUpdates && JSON.stringify(safeProfileUpdates.savedCard ?? null) !== JSON.stringify(activeUser.savedCard ?? null);
+    const hasServerProfileFields = displayNameChanged || usernameChanged || avatarChanged || bioChanged;
+
+    if (!hasServerProfileFields && !savedCardChanged && Object.keys(safeProfileUpdates).every(k => (safeProfileUpdates as any)[k] === (activeUser as any)[k])) {
+      return;
+    }
+
+    const nextUser: User = sanitizeClientUser({ ...activeUser, ...safeProfileUpdates });
     if ('savedCard' in safeProfileUpdates) {
       nextUser.savedCard = safeProfileUpdates.savedCard ?? null;
     }
+    currentUserRef.current = nextUser;
 
     setCurrentUser(prev => {
       const merged = sanitizeClientUser({ ...prev, ...safeProfileUpdates });
@@ -3041,7 +3311,7 @@ export default function App() {
       try { registeredUsers = JSON.parse(registeredStr); } catch {}
     }
     const idx = registeredUsers.findIndex(u =>
-      Boolean(u && ((nextUser.id && u.id === nextUser.id) || (currentUser.id && u.id === currentUser.id)))
+      Boolean(u && ((nextUser.id && u.id === nextUser.id) || (activeUser.id && u.id === activeUser.id)))
     );
     if (idx >= 0) {
       registeredUsers[idx] = sanitizeClientUser({ 
@@ -3058,43 +3328,43 @@ export default function App() {
       console.warn('Notice: localStorage registered_users save:', err);
     }
 
-    // 3. Persist safe profile fields to server REST API and Firebase Firestore
-    const hasServerProfileFields =
-      'displayName' in safeProfileUpdates ||
-      'username' in safeProfileUpdates ||
-      'avatar' in safeProfileUpdates ||
-      'bio' in safeProfileUpdates;
+    // 3. Persist safe profile fields to server REST API and Firebase Firestore only when changed
     const syncSignal = getActiveSyncSignal();
-    const saveUserPromise = hasServerProfileFields
-      ? saveRemoteUser({
-          id: nextUser.id,
-          displayName: nextUser.displayName,
-          username: nextUser.username,
-          avatar: nextUser.avatar,
-          bio: nextUser.bio,
-          joinedDate: nextUser.joinedDate,
-          isVerifiedSeller: nextUser.isVerifiedSeller,
-          sellerRating: nextUser.sellerRating,
-          sellerReviewsCount: nextUser.sellerReviewsCount,
-          totalSales: nextUser.totalSales,
-          trustScore: nextUser.trustScore
-        } as User, syncSignal)
+    const saveUserPromise = hasServerProfileFields && !isUpdatingProfileRef.current
+      ? (() => {
+          isUpdatingProfileRef.current = true;
+          return saveRemoteUser({
+            id: nextUser.id,
+            displayName: nextUser.displayName,
+            username: nextUser.username,
+            avatar: nextUser.avatar,
+            bio: nextUser.bio,
+            joinedDate: nextUser.joinedDate,
+            isVerifiedSeller: nextUser.isVerifiedSeller,
+            sellerRating: nextUser.sellerRating,
+            sellerReviewsCount: nextUser.sellerReviewsCount,
+            totalSales: nextUser.totalSales,
+            trustScore: nextUser.trustScore
+          } as User, syncSignal).finally(() => {
+            isUpdatingProfileRef.current = false;
+          });
+        })()
       : Promise.resolve(null);
 
     // 4. If logged into Firebase Auth, synchronize profile fields safely
-    if (auth.currentUser && (safeProfileUpdates.displayName || safeProfileUpdates.avatar)) {
+    if (auth.currentUser && (displayNameChanged || avatarChanged)) {
       updateProfile(auth.currentUser, {
         displayName: safeProfileUpdates.displayName || auth.currentUser.displayName,
         photoURL: safeProfileUpdates.avatar || auth.currentUser.photoURL
       }).catch(err => console.log('Notice: Firebase profile update:', err.message));
     }
 
-    // 5. If avatar, displayName or username changed, synchronize authored posts & products atomically
-    if (updated.avatar || updated.displayName || updated.username) {
-      const oldUsername = currentUser.username;
-      const newUsername = updated.username || oldUsername;
-      const newDisplayName = updated.displayName || currentUser.displayName;
-      const newAvatar = updated.avatar || currentUser.avatar;
+    // 5. If avatar, displayName or username actually changed, synchronize authored posts & products atomically
+    if (displayNameChanged || usernameChanged || avatarChanged) {
+      const oldUsername = activeUser.username;
+      const newUsername = nextUser.username || oldUsername;
+      const newDisplayName = nextUser.displayName || activeUser.displayName;
+      const newAvatar = nextUser.avatar || activeUser.avatar;
       const cleanOld = (oldUsername || '').toLowerCase();
       const cleanNew = (newUsername || '').toLowerCase();
 
@@ -3102,8 +3372,8 @@ export default function App() {
         list.map(post => {
           const pAuthorUser = (post.author?.username || '').toLowerCase();
           if (
-            post.userId === currentUser.id ||
-            post.author?.id === currentUser.id ||
+            post.userId === activeUser.id ||
+            post.author?.id === activeUser.id ||
             (cleanOld && pAuthorUser === cleanOld) ||
             (cleanNew && pAuthorUser === cleanNew)
           ) {
@@ -3126,7 +3396,7 @@ export default function App() {
       void saveUserPromise.then(savedUser => {
         if (!savedUser || syncSignal?.aborted) return;
         return syncRemoteAuthorProfile({
-          userId: currentUser.id,
+          userId: activeUser.id,
           oldUsername,
           newUsername,
           displayName: savedUser.displayName || newDisplayName,
@@ -3134,8 +3404,15 @@ export default function App() {
         });
       });
 
-      const updatedProds = products
-        .filter(prod => prod.sellerId && prod.sellerId === currentUser.id)
+      const currentProductsList = productsRef.current;
+      const updatedProds = currentProductsList
+        .filter(prod =>
+          prod.sellerId &&
+          prod.sellerId === activeUser.id &&
+          (prod.seller?.displayName !== newDisplayName ||
+            prod.seller?.username !== newUsername ||
+            prod.seller?.avatar !== newAvatar)
+        )
         .map(prod => ({
           ...prod,
           seller: {
@@ -3146,23 +3423,14 @@ export default function App() {
           }
         }));
 
-      setProducts(prevProducts =>
-        prevProducts.map(prod => {
-          if (prod.sellerId && prod.sellerId === currentUser.id) {
-            return {
-              ...prod,
-              seller: {
-                ...prod.seller,
-                displayName: newDisplayName,
-                username: newUsername,
-                avatar: newAvatar
-              }
-            };
-          }
-          return prod;
-        })
-      );
-      updatedProds.forEach(p => saveRemoteProduct(p));
+      if (updatedProds.length > 0) {
+        const updatedMap = new Map(updatedProds.map(p => [p.id, p]));
+        productsRef.current = currentProductsList.map(p => updatedMap.get(p.id) || p);
+        setProducts(prevProducts => prevProducts.map(p => updatedMap.get(p.id) || p));
+        updatedProds.forEach(p => {
+          void saveRemoteProduct(p);
+        });
+      }
     }
   };
 

@@ -434,9 +434,23 @@ export async function fetchWith502Retry(
     }
   };
 
+  const method = String(init?.method || 'GET').toUpperCase();
+  const isSafeMethod = method === 'GET' || method === 'HEAD' || method === 'OPTIONS';
+  const hdrs = new Headers(init?.headers || undefined);
+  const hasIdempotencyKey = Boolean(hdrs.get('idempotency-key') || hdrs.get('x-idempotency-key'));
+  const canRetry = isSafeMethod || hasIdempotencyKey;
+
   const first = await fetch(input, init);
   if (!(await is502Html(first))) {
     return { response: first, retried: false, isGatewayHtmlError: false };
+  }
+  if (!canRetry) {
+    return {
+      response: first,
+      retried: false,
+      isGatewayHtmlError: true,
+      userMessage: 'الخدمة غير متاحة مؤقتاً بسبب خلل لحظي في الخادم. يرجى المحاولة مرة أخرى بعد لحظات.'
+    };
   }
 
   await new Promise((r) => setTimeout(r, 250));

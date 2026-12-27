@@ -39,8 +39,40 @@ function requireAuthSession(req: express.Request, res: express.Response): any | 
   return session.user;
 }
 
-// Track server-verified payment transactions so order creation verifies real server payments
-const verifiedPaymentIntents = new Map<string, { userId: string; amountCents: number; createdAt: number }>();
+// Track server-verified payment transactions (persisted with TTL) so order creation verifies real server payments even across restarts
+interface VerifiedPaymentRecord {
+  userId: string;
+  amountCents: number;
+  createdAt: number;
+}
+const VERIFIED_PAYMENT_TTL_MS = 24 * 60 * 60 * 1000;
+const PAYMENT_IDEMPOTENCY_TTL_MS = 15 * 60 * 1000;
+const PAYMENT_IDEMPOTENCY_MAX_ENTRIES = 500;
+const verifiedPaymentIntents = new Map<string, VerifiedPaymentRecord>();
+const paymentIdempotencyCache = new Map<string, { status: number; body: any; cartHash: string; expiresAt: number }>();
+const inFlightPaymentKeys = new Set<string>();
+const vtScanCache = new Map<string, { payload: any; expiresAt: number }>();
+const vtScanInFlight = new Map<string, Promise<any>>();
+const VT_CACHE_TTL_MS = 15 * 60 * 1000;
+const VT_CACHE_MAX_ENTRIES = 500;
+const cartVersions = new Map<string, number>();
+
+function extractIdempotencyKey(req: express.Request): string {
+  const fromHeader = String(req.headers["idempotency-key"] || req.headers["x-idempotency-key"] || "").trim();
+  const fromBody = String((req.body && (req.body as any).idempotencyKey) || "").trim();
+  const raw = fromHeader || fromBody;
+  if (!raw) return "";
+  return raw.slice(0, 128).replace(/[^a-zA-Z0-9._:-]/g, "");
+}
+
+function hashPaymentCart(items: any[]): string {
+  if (!Array.isArray(items)) return "empty";
+  const normalized = items
+    .map(it => `${String(it?.product?.id || it?.productId || it?.id || "").trim()}:${Math.max(1, Math.floor(Number(it?.quantity ?? 1)) || 1)}`)
+    .sort()
+    .join("|");
+  return crypto.createHash("sha256").update(normalized).digest("hex").slice(0, 16);
+}
 
 function computeServerItemsTotal(items: any[]): { valid: boolean; total: number; error?: string } {
   if (!Array.isArray(items) || items.length === 0) {
@@ -582,6 +614,45 @@ const REVOKED_USERS_FILE = path.join(DATA_DIR, "revoked_users.json");
 const SESSIONS_FILE = path.join(DATA_DIR, "sessions.json");
 const REVOKED_TOKENS_FILE = path.join(DATA_DIR, "revoked_tokens.json");
 const AUTH_SECURITY_STATE_FILE = path.join(DATA_DIR, "auth_security_state.json");
+const VERIFIED_PAYMENTS_FILE = path.join(DATA_DIR, "verified_payment_intents.json");
+const CART_VERSIONS_FILE = path.join(DATA_DIR, "cart_versions.json");
+
+function loadCartVersions() {
+  const saved = readJsonFile<Record<string, number>>(CART_VERSIONS_FILE, {});
+  if (saved && typeof saved === "object") {
+    for (const [uid, ver] of Object.entries(saved)) {
+      if (uid && typeof ver === "number" && Number.isFinite(ver)) {
+        cartVersions.set(uid, ver);
+      }
+    }
+  }
+}
+
+function persistCartVersions() {
+  writeJsonFile(CART_VERSIONS_FILE, Object.fromEntries(cartVersions.entries()));
+}
+
+function loadVerifiedPaymentIntents() {
+  const saved = readJsonFile<Record<string, VerifiedPaymentRecord>>(VERIFIED_PAYMENTS_FILE, {});
+  const now = Date.now();
+  if (saved && typeof saved === "object") {
+    for (const [txId, rec] of Object.entries(saved)) {
+      if (rec && rec.userId && Number.isFinite(rec.amountCents) && rec.createdAt && now - rec.createdAt < VERIFIED_PAYMENT_TTL_MS) {
+        verifiedPaymentIntents.set(txId, rec);
+      }
+    }
+  }
+}
+
+function persistVerifiedPaymentIntents() {
+  const now = Date.now();
+  for (const [txId, rec] of verifiedPaymentIntents.entries()) {
+    if (!rec || now - rec.createdAt >= VERIFIED_PAYMENT_TTL_MS) {
+      verifiedPaymentIntents.delete(txId);
+    }
+  }
+  writeJsonFile(VERIFIED_PAYMENTS_FILE, Object.fromEntries(verifiedPaymentIntents.entries()));
+}
 
 function readJsonFile<T>(filePath: string, defaultValue: T): T {
   try {
@@ -602,7 +673,7 @@ function writeJsonFile<T>(filePath: string, data: T): boolean {
       fs.mkdirSync(dir, { recursive: true });
     }
     const serialized = JSON.stringify(data, null, 2);
-    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}.tmp`;
     fs.writeFileSync(tmpPath, serialized, "utf8");
     fs.renameSync(tmpPath, filePath);
     return true;
@@ -616,6 +687,26 @@ function writeJsonFile<T>(filePath: string, data: T): boolean {
     }
   }
 }
+
+loadVerifiedPaymentIntents();
+loadCartVersions();
+setInterval(() => {
+  const now = Date.now();
+  let changed = false;
+  for (const [txId, rec] of verifiedPaymentIntents.entries()) {
+    if (!rec || now - rec.createdAt >= VERIFIED_PAYMENT_TTL_MS) {
+      verifiedPaymentIntents.delete(txId);
+      changed = true;
+    }
+  }
+  if (changed) writeJsonFile(VERIFIED_PAYMENTS_FILE, Object.fromEntries(verifiedPaymentIntents.entries()));
+  for (const [k, v] of paymentIdempotencyCache.entries()) {
+    if (!v || now >= v.expiresAt) paymentIdempotencyCache.delete(k);
+  }
+  for (const [k, v] of vtScanCache.entries()) {
+    if (!v || now >= v.expiresAt) vtScanCache.delete(k);
+  }
+}, 5 * 60 * 1000).unref();
 
 let postsMemoryCache: any[] | null = null;
 function getPostsStore(): any[] {
@@ -950,6 +1041,32 @@ app.get(["/api/email/health", "/email/health"], async (_req, res) => {
 app.post("/api/payment/create-intent", async (req, res) => {
   const sessionUser = requireAuthSession(req, res);
   if (!sessionUser) return;
+  const reqIdemKey = extractIdempotencyKey(req);
+  const cartHash = hashPaymentCart(req.body?.items);
+  const cacheKey = reqIdemKey ? `intent:${sessionUser.id}:${reqIdemKey}` : "";
+  const cartLockKey = `intent:${sessionUser.id}:${cartHash}`;
+  if (cacheKey) {
+    const cached = paymentIdempotencyCache.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      if (cached.cartHash !== cartHash) {
+        return res.status(409).json({
+          success: false,
+          error: "IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD",
+          message: "تم استخدام مفتاح عدم التكرار مسبقاً مع سلة مختلفة."
+        });
+      }
+      return res.status(cached.status).json(cached.body);
+    }
+  }
+  if (inFlightPaymentKeys.has(cartLockKey) || (cacheKey && inFlightPaymentKeys.has(cacheKey))) {
+    return res.status(409).json({
+      success: false,
+      error: "PAYMENT_IN_PROGRESS",
+      message: "عملية تجهيز الدفع قيد التنفيذ بالفعل. يرجى الانتظار."
+    });
+  }
+  inFlightPaymentKeys.add(cartLockKey);
+  if (cacheKey) inFlightPaymentKeys.add(cacheKey);
   try {
     const { currency = "usd", items } = req.body || {};
     const stripe = getStripe();
@@ -965,6 +1082,9 @@ app.post("/api/payment/create-intent", async (req, res) => {
       return res.status(400).json({ error: priceCheck.error || "Invalid items or amount provided." });
     }
     const amountCents = Math.round(priceCheck.total * 100);
+    const stripeIdemKey = reqIdemKey
+      ? `sc_intent_${sessionUser.id}_${reqIdemKey}`.slice(0, 255)
+      : `sc_intent_${sessionUser.id}_${cartHash}_${Math.floor(Date.now() / 60000)}`;
 
     const paymentIntent = await stripe.paymentIntents.create({
       amount: amountCents,
@@ -978,35 +1098,78 @@ app.post("/api/payment/create-intent", async (req, res) => {
       automatic_payment_methods: {
         enabled: true
       }
-    });
+    }, { idempotencyKey: stripeIdemKey });
 
     verifiedPaymentIntents.set(paymentIntent.id, {
       userId: sessionUser.id,
       amountCents,
       createdAt: Date.now()
     });
+    persistVerifiedPaymentIntents();
 
-    res.json({
+    const responseBody = {
       clientSecret: paymentIntent.client_secret,
       id: paymentIntent.id,
       amount: paymentIntent.amount,
       currency: paymentIntent.currency,
       status: paymentIntent.status
-    });
+    };
+    if (cacheKey) {
+      if (paymentIdempotencyCache.size >= PAYMENT_IDEMPOTENCY_MAX_ENTRIES) {
+        const oldestKey = paymentIdempotencyCache.keys().next().value;
+        if (oldestKey) paymentIdempotencyCache.delete(oldestKey);
+      }
+      paymentIdempotencyCache.set(cacheKey, {
+        status: 200,
+        body: responseBody,
+        cartHash,
+        expiresAt: Date.now() + PAYMENT_IDEMPOTENCY_TTL_MS
+      });
+    }
+    res.json(responseBody);
   } catch (error: any) {
     console.error("Stripe create-intent error:", error);
     res.status(400).json({
       error: error.message || "Failed to create payment intent with Stripe."
     });
+  } finally {
+    inFlightPaymentKeys.delete(cartLockKey);
+    if (cacheKey) inFlightPaymentKeys.delete(cacheKey);
   }
 });
 
-// 3. Direct Card Charge / Balance Verification via Stripe (requires session + authoritative pricing)
+// 3. Direct Card Charge / Balance Verification via Stripe (requires session + authoritative pricing + idempotency)
 app.post("/api/payment/verify-and-charge", async (req, res) => {
   const sessionUser = requireAuthSession(req, res);
   if (!sessionUser) return;
+  const reqIdemKey = extractIdempotencyKey(req);
+  const cartHash = hashPaymentCart(req.body?.items);
+  const cacheKey = reqIdemKey ? `charge:${sessionUser.id}:${reqIdemKey}` : "";
+  const cartLockKey = `charge:${sessionUser.id}:${cartHash}`;
+  if (cacheKey) {
+    const cached = paymentIdempotencyCache.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      if (cached.cartHash !== cartHash) {
+        return res.status(409).json({
+          success: false,
+          code: "idempotency_key_reused",
+          message: "تم استخدام مفتاح عدم التكرار مسبقاً مع سلة مختلفة."
+        });
+      }
+      return res.status(cached.status).json(cached.body);
+    }
+  }
+  if (inFlightPaymentKeys.has(cartLockKey) || (cacheKey && inFlightPaymentKeys.has(cacheKey))) {
+    return res.status(409).json({
+      success: false,
+      code: "payment_in_progress",
+      message: "عملية الدفع قيد المعالجة بالفعل. يرجى عدم إعادة المحاولة حتى تكتمل."
+    });
+  }
+  inFlightPaymentKeys.add(cartLockKey);
+  if (cacheKey) inFlightPaymentKeys.add(cacheKey);
   try {
-    const { amount, items, cardNumber, simulateDeclined } = req.body || {};
+    const { items, cardNumber, simulateDeclined } = req.body || {};
     const stripe = getStripe();
 
     if (!stripe) {
@@ -1031,7 +1194,11 @@ app.post("/api/payment/verify-and-charge", async (req, res) => {
     }
 
     const amountCents = Math.max(100, Math.round(authoritativeTotal * 100));
-    // Create a real Stripe test token / payment intent to verify connectivity
+    const stripeIdemKey = reqIdemKey
+      ? `sc_charge_${sessionUser.id}_${reqIdemKey}`.slice(0, 255)
+      : `sc_charge_${sessionUser.id}_${cartHash}_${Math.floor(Date.now() / 60000)}`;
+
+    // Create a real Stripe test token / payment intent with idempotency protection
     const paymentIntent = await stripe.paymentIntents.create({
       amount: amountCents,
       currency: "usd",
@@ -1042,7 +1209,7 @@ app.post("/api/payment/verify-and-charge", async (req, res) => {
       metadata: {
         userId: sessionUser.id
       }
-    });
+    }, { idempotencyKey: stripeIdemKey });
 
     if (paymentIntent.status === "succeeded") {
       verifiedPaymentIntents.set(paymentIntent.id, {
@@ -1050,15 +1217,29 @@ app.post("/api/payment/verify-and-charge", async (req, res) => {
         amountCents,
         createdAt: Date.now()
       });
+      persistVerifiedPaymentIntents();
     }
 
-    res.json({
+    const responseBody = {
       success: paymentIntent.status === "succeeded",
       transactionId: paymentIntent.id,
       status: paymentIntent.status,
       amount: authoritativeTotal,
       message: "تم تأكيد الدفع والتحقق من رصيد البطاقة بنجاح عبر شبكة Stripe البنكية."
-    });
+    };
+    if (cacheKey && paymentIntent.status === "succeeded") {
+      if (paymentIdempotencyCache.size >= PAYMENT_IDEMPOTENCY_MAX_ENTRIES) {
+        const oldestKey = paymentIdempotencyCache.keys().next().value;
+        if (oldestKey) paymentIdempotencyCache.delete(oldestKey);
+      }
+      paymentIdempotencyCache.set(cacheKey, {
+        status: 200,
+        body: responseBody,
+        cartHash,
+        expiresAt: Date.now() + PAYMENT_IDEMPOTENCY_TTL_MS
+      });
+    }
+    res.json(responseBody);
   } catch (error: any) {
     console.error("Stripe verify-and-charge error:", error);
     res.status(400).json({
@@ -1066,6 +1247,9 @@ app.post("/api/payment/verify-and-charge", async (req, res) => {
       code: error.code || "card_error",
       message: error.message || "فشلت عملية الدفع البنكية عبر Stripe."
     });
+  } finally {
+    inFlightPaymentKeys.delete(cartLockKey);
+    if (cacheKey) inFlightPaymentKeys.delete(cacheKey);
   }
 });
 
@@ -1123,6 +1307,11 @@ app.post(["/api/email/send-otp", "/email/send-otp"], async (req, res) => {
         </div>
       `
     });
+    // Roll back cooldown only on transient delivery errors (preserve test cooldowns on simulated/not_configured)
+    if (!result.success && result.deliveryStatus === "error") {
+      if (lastSent) lastOtpSentTimes.set(recipientKey, lastSent);
+      else lastOtpSentTimes.delete(recipientKey);
+    }
 
     return res.json({
       success: result.success,
@@ -1132,6 +1321,11 @@ app.post(["/api/email/send-otp", "/email/send-otp"], async (req, res) => {
     });
   } catch (error: any) {
     console.error("Send OTP error:", error);
+    const email = String(sessionUser.email || "").trim().toLowerCase();
+    if (email) {
+      const recipientKey = `otp:${canonicalizeEmailKey(email)}`;
+      lastOtpSentTimes.delete(recipientKey);
+    }
     res.status(500).json({ 
       success: false, 
       error: "EMAIL_DISPATCH_FAILED",
@@ -1164,12 +1358,13 @@ app.post(["/api/email/security-alert", "/email/security-alert"], async (req, res
     const canonEmail = canonicalizeEmailKey(recipientEmail);
     const cleanActionType = String(actionType || "").trim().toLowerCase();
 
-    // 60-Second Cooldown Check for alerts/OTP notifications
+    // 60-Second Cooldown Check strictly scoped to canonical account email + actionType (never trust client newEmail)
     const recipientKey = `sec-alert:${canonEmail}:${cleanActionType}`;
     const now = Date.now();
     const lastSent = lastOtpSentTimes.get(recipientKey);
-    if (lastSent && now - lastSent < (otpCode ? 60000 : 10000)) {
-      const remainingSeconds = Math.ceil(((otpCode ? 60000 : 10000) - (now - lastSent)) / 1000);
+    const cooldownMs = 60000;
+    if (lastSent && now - lastSent < cooldownMs) {
+      const remainingSeconds = Math.ceil((cooldownMs - (now - lastSent)) / 1000);
       return res.status(429).json({
         success: false,
         cooldown: true,
@@ -1294,6 +1489,11 @@ app.post(["/api/email/security-alert", "/email/security-alert"], async (req, res
       html: htmlBody
     });
 
+    if (!result.success && result.deliveryStatus === "error") {
+      if (lastSent) lastOtpSentTimes.set(recipientKey, lastSent);
+      else lastOtpSentTimes.delete(recipientKey);
+    }
+
     return res.json({
       success: result.success,
       deliveryStatus: result.deliveryStatus,
@@ -1302,6 +1502,11 @@ app.post(["/api/email/security-alert", "/email/security-alert"], async (req, res
     });
   } catch (error: any) {
     console.error("Security alert error:", error);
+    const email = String(sessionUser.email || "").trim().toLowerCase();
+    const actionType = String(req.body?.actionType || "").trim().toLowerCase();
+    if (email) {
+      lastOtpSentTimes.delete(`sec-alert:${canonicalizeEmailKey(email)}:${actionType}`);
+    }
     res.status(200).json({ 
       success: false, 
       error: error.message || "Failed to send security alert.",
@@ -1475,35 +1680,65 @@ app.post("/api/security/scan-url", async (req, res) => {
     const trimmedUrl = String(url).trim();
     const urlLower = trimmedUrl.toLowerCase();
     if (apiKey && (urlLower.startsWith("http://") || urlLower.startsWith("https://"))) {
-      const urlEncoded = Buffer.from(trimmedUrl).toString("base64").replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
-      const vtResponse = await fetch(`https://www.virustotal.com/api/v3/urls/${urlEncoded}`, {
-        headers: { "x-apikey": apiKey },
-        signal: AbortSignal.timeout(8000)
-      });
-
-      if (vtResponse.ok) {
-        const data = await vtResponse.json();
-        const stats = data.data?.attributes?.last_analysis_stats || {};
-        const maliciousCount = stats.malicious || 0;
-        const suspiciousCount = stats.suspicious || 0;
-        const isSafe = maliciousCount === 0 && suspiciousCount === 0;
-
-        return res.json({
-          isSafe,
-          score: isSafe ? 100 : Math.max(10, 100 - (maliciousCount + suspiciousCount) * 20),
-          scannedBy: "VirusTotal v3 Cloud Antivirus Engine",
-          enginesChecked: (stats.harmless || 0) + (stats.undetected || 0) + maliciousCount + suspiciousCount,
-          stats,
-          threats: maliciousCount > 0 ? [`تم اكتشاف ${maliciousCount} محرك فحص يعتبر هذا الرابط أو الملف خبيثاً`] : []
-        });
+      const cachedVt = vtScanCache.get(trimmedUrl);
+      if (cachedVt && Date.now() < cachedVt.expiresAt) {
+        return res.json(cachedVt.payload);
       }
-      if (vtResponse.status !== 404) {
-        return res.status(503).json({
-          isSafe: false,
-          score: 0,
-          scannedBy: "VirusTotal Unavailable (Fail-Closed)",
-          threats: ["تعذر التحقق من أمان الرابط عبر خدمة الفحص السحابي حالياً."]
-        });
+
+      let vtPromise = vtScanInFlight.get(trimmedUrl);
+      if (!vtPromise) {
+        const urlEncoded = Buffer.from(trimmedUrl).toString("base64").replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
+        vtPromise = fetch(`https://www.virustotal.com/api/v3/urls/${urlEncoded}`, {
+          headers: { "x-apikey": apiKey },
+          signal: AbortSignal.timeout(8000)
+        })
+          .then(async (vtResponse) => {
+            if (vtResponse.ok) {
+              const data = await vtResponse.json();
+              const stats = data.data?.attributes?.last_analysis_stats || {};
+              const maliciousCount = stats.malicious || 0;
+              const suspiciousCount = stats.suspicious || 0;
+              const isSafe = maliciousCount === 0 && suspiciousCount === 0;
+              const payload = {
+                isSafe,
+                score: isSafe ? 100 : Math.max(10, 100 - (maliciousCount + suspiciousCount) * 20),
+                scannedBy: "VirusTotal v3 Cloud Antivirus Engine",
+                enginesChecked: (stats.harmless || 0) + (stats.undetected || 0) + maliciousCount + suspiciousCount,
+                stats,
+                threats: maliciousCount > 0 ? [`تم اكتشاف ${maliciousCount} محرك فحص يعتبر هذا الرابط أو الملف خبيثاً`] : []
+              };
+              if (vtScanCache.size >= VT_CACHE_MAX_ENTRIES) {
+                const oldestKey = vtScanCache.keys().next().value;
+                if (oldestKey) vtScanCache.delete(oldestKey);
+              }
+              vtScanCache.set(trimmedUrl, { payload, expiresAt: Date.now() + VT_CACHE_TTL_MS });
+              return { status: 200, payload };
+            }
+            if (vtResponse.status === 404) {
+              return { status: 404, payload: null };
+            }
+            return {
+              status: 503,
+              payload: {
+                isSafe: false,
+                score: 0,
+                scannedBy: "VirusTotal Unavailable (Fail-Closed)",
+                threats: ["تعذر التحقق من أمان الرابط عبر خدمة الفحص السحابي حالياً."]
+              }
+            };
+          })
+          .finally(() => {
+            vtScanInFlight.delete(trimmedUrl);
+          });
+        vtScanInFlight.set(trimmedUrl, vtPromise);
+      }
+
+      const vtOutcome = await vtPromise;
+      if (vtOutcome.status === 200) {
+        return res.json(vtOutcome.payload);
+      }
+      if (vtOutcome.status === 503) {
+        return res.status(503).json(vtOutcome.payload);
       }
     }
 
@@ -1720,16 +1955,17 @@ app.post("/api/posts", (req, res) => {
         createdAt: existing.createdAt || new Date().toISOString() // STRICT IMMUTABILITY
       };
     } else {
-      // Server deduplication: if exact same post from user was submitted within 5 seconds, ignore duplicate
-      const isDuplicate = posts.some(p =>
+      // Server deduplication: compare against server clock so omitted/stale client createdAt cannot bypass dedup
+      const nowMs = Date.now();
+      const dupPost = posts.find(p =>
         p && p.id !== post.id &&
         p.userId === sessionUser.id &&
         p.title === post.title &&
         p.description === post.description &&
-        Math.abs(new Date(p.createdAt || 0).getTime() - new Date(post.createdAt || 0).getTime()) < 5000
+        Math.abs(nowMs - new Date(p.createdAt || 0).getTime()) < 5000
       );
-      if (isDuplicate) {
-        return res.json(posts.find(p => p.userId === sessionUser.id && p.title === post.title) || post);
+      if (dupPost) {
+        return res.json(dupPost);
       }
       const normalizedPost = {
         id: post.id,
@@ -1790,7 +2026,18 @@ app.post("/api/posts/:id/comments", (req, res) => {
       if (String(existingComment.userId || "").trim() !== sessionUser.id) {
         return res.status(403).json({ error: "FORBIDDEN", message: "لا يمكنك استبدال تعليق لا تملكه." });
       }
-      return res.status(409).json({ error: "COMMENT_ID_EXISTS", message: "معرّف التعليق مستخدم مسبقاً." });
+      return res.json({ success: true, duplicate: true, comment: existingComment, comments: existingComments, post });
+    }
+    const trimmedText = comment.text.trim();
+    const nowMs = Date.now();
+    const recentDuplicate = existingComments.find((c: any) =>
+      c &&
+      String(c.userId || "").trim() === sessionUser.id &&
+      String(c.text || "").trim() === trimmedText &&
+      Math.abs(nowMs - new Date(c.createdAt || 0).getTime()) < 5000
+    );
+    if (recentDuplicate) {
+      return res.json({ success: true, duplicate: true, comment: recentDuplicate, comments: existingComments, post });
     }
     const newComment = {
       id: commentIdRes.id,
@@ -1924,15 +2171,27 @@ app.post("/api/posts/sync-author", (req, res) => {
       const pAuthorId = (p.author?.id || "").trim();
       if (pUserId !== cleanId && pAuthorId !== cleanId) return p;
 
+      const nextDisplayName = sessionUser.displayName || p.author?.displayName;
+      const nextUsername = sessionUser.username || p.author?.username;
+      const nextAvatar = sessionUser.avatar || p.author?.avatar;
+      if (
+        p.author?.id === cleanId &&
+        p.author?.displayName === nextDisplayName &&
+        p.author?.username === nextUsername &&
+        p.author?.avatar === nextAvatar
+      ) {
+        return p;
+      }
+
       updatedCount += 1;
       return {
         ...p,
         author: {
           ...(p.author || {}),
           id: cleanId,
-          displayName: sessionUser.displayName || p.author?.displayName,
-          username: sessionUser.username || p.author?.username,
-          avatar: sessionUser.avatar || p.author?.avatar
+          displayName: nextDisplayName,
+          username: nextUsername,
+          avatar: nextAvatar
         }
       };
     });
@@ -1940,7 +2199,7 @@ app.post("/api/posts/sync-author", (req, res) => {
     if (updatedCount > 0) {
       savePostsStore(nextPosts, true);
     }
-    res.json({ success: true, updatedCount });
+    res.json({ success: true, updatedCount, ...(updatedCount === 0 ? { unchanged: true } : {}) });
   } catch (error: any) {
     res.status(500).json({ error: error.message || "Failed to sync author metadata" });
   }
@@ -2031,6 +2290,8 @@ app.post("/api/products", (req, res) => {
         }
         const reviewMap = new Map<string, any>();
         existingReviews.forEach((r: any) => { if (r && r.id) reviewMap.set(r.id, r); });
+        const nowMs = Date.now();
+        let reviewsChanged = false;
         for (const r of ownIncoming) {
           const revIdRes = resolveEntityId(r.id, "rev");
           if (!revIdRes.ok) {
@@ -2040,16 +2301,44 @@ app.post("/api/products", (req, res) => {
           if (currentRev && String(currentRev.buyerId || "").trim() !== sessionUser.id) {
             return res.status(403).json({ error: "FORBIDDEN", message: "لا يمكنك استبدال مراجعة مستخدم آخر." });
           }
-          reviewMap.set(revIdRes.id, {
+          const nextRating = Math.max(1, Math.min(5, Number(r.rating || 5)));
+          const nextComment = typeof r.comment === "string" ? r.comment.trim() : "";
+          // Dedup recent identical review from same buyer arriving with a new rev_<uuid>
+          if (!currentRev) {
+            const isRecentDup = existingReviews.some((er: any) =>
+              er &&
+              String(er.buyerId || "").trim() === sessionUser.id &&
+              Number(er.rating) === nextRating &&
+              String(er.comment || "").trim() === nextComment &&
+              Math.abs(nowMs - new Date(er.date || 0).getTime()) < 10000
+            );
+            if (isRecentDup) {
+              continue;
+            }
+          }
+          const nextRev = {
             id: revIdRes.id,
-            rating: Math.max(1, Math.min(5, Number(r.rating || 5))),
-            comment: typeof r.comment === "string" ? r.comment.trim() : "",
+            rating: nextRating,
+            comment: nextComment,
             date: currentRev?.date || new Date().toISOString(),
             productTitle: existing.title,
             buyerId: sessionUser.id,
             buyerUsername: sessionUser.username,
             buyerAvatar: sessionUser.avatar
-          });
+          };
+          if (
+            !currentRev ||
+            currentRev.rating !== nextRev.rating ||
+            String(currentRev.comment || "").trim() !== nextRev.comment ||
+            currentRev.buyerUsername !== nextRev.buyerUsername ||
+            currentRev.buyerAvatar !== nextRev.buyerAvatar
+          ) {
+            reviewMap.set(revIdRes.id, nextRev);
+            reviewsChanged = true;
+          }
+        }
+        if (!reviewsChanged) {
+          return res.json(existing);
         }
         const mergedReviews = Array.from(reviewMap.values());
         const reviewsCount = mergedReviews.length;
@@ -2090,15 +2379,16 @@ app.post("/api/products", (req, res) => {
         }
       };
     } else {
-      // Server deduplication: if exact same product from seller was submitted within 5 seconds, ignore duplicate
-      const isDuplicate = products.some(p =>
+      // Server deduplication: compare against server clock so omitted/stale client createdAt cannot bypass dedup
+      const nowMs = Date.now();
+      const dupProduct = products.find(p =>
         p && p.id !== product.id &&
         p.sellerId === sessionUser.id &&
         p.title === product.title &&
-        Math.abs(new Date(p.createdAt || 0).getTime() - new Date(product.createdAt || 0).getTime()) < 5000
+        Math.abs(nowMs - new Date(p.createdAt || 0).getTime()) < 5000
       );
-      if (isDuplicate) {
-        return res.json(products.find(p => p.sellerId === sessionUser.id && p.title === product.title) || product);
+      if (dupProduct) {
+        return res.json(dupProduct);
       }
       const createdProduct = {
         id: product.id,
@@ -2477,10 +2767,15 @@ app.post(["/api/orders", "/orders"], (req, res) => {
       return res.status(400).json({ error: "Invalid order data" });
     }
     const orders = readJsonFile<any[]>(ORDERS_FILE, []);
+    const previousOrdersSnapshot = orders.map(o => ({ ...o }));
     const catalog = readJsonFile<any[]>(PRODUCTS_FILE, []);
     let catalogDirty = false;
     const incomingOrders = Array.isArray(payload) ? payload : [payload];
     let rejected = false;
+    let ordersDirty = false;
+    const seenBatchTxProducts = new Set<string>();
+    const txAddedCentsMap = new Map<string, number>();
+    const duplicateOrders: any[] = [];
 
     for (const rawOrder of incomingOrders) {
       if (!rawOrder || typeof rawOrder !== "object") continue;
@@ -2498,21 +2793,37 @@ app.post(["/api/orders", "/orders"], (req, res) => {
           rejected = true;
           continue;
         }
-        // Only allow non-ownership status/rating updates from authorized parties
-        orders[idx] = {
-          ...existing,
-          buyerId: existing.buyerId,
-          sellerId: existing.sellerId,
-          price: existing.price,
-          downloadUrl: existing.downloadUrl,
-          hasRatedSeller: isBuyer && newOrder.hasRatedSeller !== undefined ? Boolean(newOrder.hasRatedSeller) : existing.hasRatedSeller,
-          status: isBuyer && newOrder.status === "refunded" ? "refunded" : existing.status,
-          buyerDeleted: Boolean(existing.buyerDeleted || (isBuyer && newOrder.buyerDeleted)),
-          sellerDeleted: Boolean(existing.sellerDeleted || (isSeller && newOrder.sellerDeleted)),
-          buyerEmail: existing.buyerDeleted ? "" : existing.buyerEmail,
-          buyerDisplayName: existing.buyerDisplayName,
-          sellerDisplayName: existing.sellerDisplayName
-        };
+        // Only allow monotonic non-ownership status/rating updates from authorized parties
+        const nextHasRatedSeller = Boolean(existing.hasRatedSeller || (isBuyer && newOrder.hasRatedSeller === true));
+        const nextStatus = existing.status === "refunded"
+          ? "refunded"
+          : (isBuyer && newOrder.status === "refunded" ? "refunded" : existing.status);
+        const nextBuyerDeleted = Boolean(existing.buyerDeleted || (isBuyer && newOrder.buyerDeleted));
+        const nextSellerDeleted = Boolean(existing.sellerDeleted || (isSeller && newOrder.sellerDeleted));
+        const nextBuyerEmail = existing.buyerDeleted ? "" : existing.buyerEmail;
+        if (
+          nextHasRatedSeller !== Boolean(existing.hasRatedSeller) ||
+          nextStatus !== existing.status ||
+          nextBuyerDeleted !== Boolean(existing.buyerDeleted) ||
+          nextSellerDeleted !== Boolean(existing.sellerDeleted) ||
+          nextBuyerEmail !== existing.buyerEmail
+        ) {
+          orders[idx] = {
+            ...existing,
+            buyerId: existing.buyerId,
+            sellerId: existing.sellerId,
+            price: existing.price,
+            downloadUrl: existing.downloadUrl,
+            hasRatedSeller: nextHasRatedSeller,
+            status: nextStatus,
+            buyerDeleted: nextBuyerDeleted,
+            sellerDeleted: nextSellerDeleted,
+            buyerEmail: nextBuyerEmail,
+            buyerDisplayName: existing.buyerDisplayName,
+            sellerDisplayName: existing.sellerDisplayName
+          };
+          ordersDirty = true;
+        }
       } else {
         // Require existing catalog product — never trust client-supplied price, sellerId, or downloadUrl
         const productIdx = catalog.findIndex(p => p && p.id === newOrder.productId);
@@ -2526,7 +2837,30 @@ app.post(["/api/orders", "/orders"], (req, res) => {
         const qty = Math.max(1, Math.min(100, Math.floor(Number(newOrder.quantity ?? 1)) || 1));
         const authoritativeUnitPrice = Number(product.price);
         const authoritativeTotalPaid = Number((authoritativeUnitPrice * qty).toFixed(2));
+        const itemCents = Math.round(authoritativeTotalPaid * 100);
         const txId = String(newOrder.paymentTransactionId || newOrder.transactionId || "").trim();
+
+        // Deduplicate identical (txId, productId) within the same batch
+        if (txId) {
+          const batchKey = `${txId}::${product.id}`;
+          if (seenBatchTxProducts.has(batchKey)) {
+            continue;
+          }
+          seenBatchTxProducts.add(batchKey);
+          // Idempotent check ALWAYS (with or without Stripe configured)
+          const existingByTx = orders.find(o => o && o.paymentTransactionId === txId && o.productId === product.id);
+          if (existingByTx) {
+            if (existingByTx.buyerId !== sessionUser.id) {
+              return res.status(403).json({
+                error: "FORBIDDEN",
+                message: "معرّف الدفع مستخدم من حساب آخر."
+              });
+            }
+            duplicateOrders.push(existingByTx);
+            continue;
+          }
+        }
+
         const verifiedTx = txId ? verifiedPaymentIntents.get(txId) : null;
         if (process.env.STRIPE_SECRET_KEY) {
           if (!verifiedTx || verifiedTx.userId !== sessionUser.id) {
@@ -2535,20 +2869,20 @@ app.post(["/api/orders", "/orders"], (req, res) => {
               message: "لا يمكن إنشاء طلب قبل تأكيد الدفع من الخادم."
             });
           }
-          const alreadyCreated = orders.some(o => o && o.paymentTransactionId === txId && o.productId === product.id);
-          if (alreadyCreated) {
-            return res.status(409).json({
-              error: "ORDER_ALREADY_CREATED",
-              message: "تم تسجيل طلب لهذا المنتج بنفس عملية الدفع مسبقاً."
-            });
-          }
-          if (Math.round(authoritativeTotalPaid * 100) > verifiedTx.amountCents) {
+          // Verify cumulative sum of all orders tied to this paymentIntent does not exceed paid amount
+          const alreadyAllocatedCents = orders
+            .filter(o => o && o.paymentTransactionId === txId)
+            .reduce((sum, o) => sum + Math.round(Number(o.totalPaid || 0) * 100), 0);
+          const pendingBatchCents = txAddedCentsMap.get(txId) || 0;
+          if (alreadyAllocatedCents + pendingBatchCents + itemCents > verifiedTx.amountCents) {
             return res.status(402).json({
               error: "PAYMENT_AMOUNT_MISMATCH",
-              message: "المبلغ المدفوع لا يغطي قيمة الطلب المطلوب."
+              message: "إجمالي الطلبات يتجاوز قيمة عملية الدفع المؤكدة."
             });
           }
+          txAddedCentsMap.set(txId, pendingBatchCents + itemCents);
         }
+
         const nowIso = new Date().toISOString();
         orders.unshift({
           id: newOrder.id,
@@ -2591,17 +2925,32 @@ app.post(["/api/orders", "/orders"], (req, res) => {
             : {})
         };
         catalogDirty = true;
+        ordersDirty = true;
       }
     }
 
     if (rejected && incomingOrders.length === 1) {
       return res.status(403).json({ error: "FORBIDDEN", message: "غير مصرح بتعديل هذا الطلب." });
     }
-    writeJsonFile(ORDERS_FILE, orders);
-    if (catalogDirty) {
-      writeJsonFile(PRODUCTS_FILE, catalog);
+    if (duplicateOrders.length > 0 && orders.length === previousOrdersSnapshot.length && !catalogDirty && !ordersDirty) {
+      return res.json({ success: true, duplicate: true, order: duplicateOrders[0], orders: duplicateOrders });
     }
-    res.json({ success: true });
+    if (!ordersDirty && !catalogDirty) {
+      return res.json({ success: true, unchanged: true });
+    }
+    const ordersWritten = writeJsonFile(ORDERS_FILE, orders);
+    if (!ordersWritten) {
+      return res.status(500).json({ error: "Failed to persist orders" });
+    }
+    if (catalogDirty) {
+      const catalogWritten = writeJsonFile(PRODUCTS_FILE, catalog);
+      if (!catalogWritten) {
+        // Roll back orders.json to keep salesCount consistent
+        writeJsonFile(ORDERS_FILE, previousOrdersSnapshot);
+        return res.status(500).json({ error: "Failed to update product sales count" });
+      }
+    }
+    res.json({ success: true, ...(duplicateOrders.length > 0 ? { duplicate: true, orders: duplicateOrders } : {}) });
   } catch (error: any) {
     res.status(500).json({ error: error.message || "Failed to persist orders" });
   }
@@ -2624,18 +2973,39 @@ app.post(["/api/cart", "/cart"], (req, res) => {
   const sessionUser = requireAuthSession(req, res);
   if (!sessionUser) return;
   try {
-    const { items } = req.body || {};
+    const { items, version } = req.body || {};
     if (!Array.isArray(items)) {
       return res.status(400).json({ error: "Invalid cart payload" });
     }
     const carts = readJsonFile<Record<string, any[]>>(CARTS_FILE, {});
+    const incomingVer = typeof version === "number" && Number.isFinite(version) ? version : null;
+    const currentVer = cartVersions.get(sessionUser.id) ?? -1;
+    const existingItems = Array.isArray(carts[sessionUser.id]) ? carts[sessionUser.id] : [];
+    if (incomingVer !== null && incomingVer < currentVer) {
+      return res.json({ success: true, stale: true, version: currentVer, items: existingItems });
+    }
     const validItems = items.filter(c =>
       c && c.product && c.product.id && Number(c.quantity) > 0 &&
       !(c.product.sellerId && authHelpers?.isUserIdRevoked(String(c.product.sellerId)))
     );
+    const itemsSame = JSON.stringify(existingItems) === JSON.stringify(validItems);
+    if (incomingVer !== null && incomingVer === currentVer) {
+      return res.json({ success: true, stale: !itemsSame, unchanged: itemsSame, version: currentVer, items: existingItems });
+    }
+    if (itemsSame) {
+      if (incomingVer !== null && incomingVer > currentVer) {
+        cartVersions.set(sessionUser.id, incomingVer);
+        persistCartVersions();
+      }
+      return res.json({ success: true, unchanged: true, version: incomingVer ?? currentVer, items: existingItems });
+    }
     carts[sessionUser.id] = validItems;
+    if (incomingVer !== null) {
+      cartVersions.set(sessionUser.id, incomingVer);
+      persistCartVersions();
+    }
     writeJsonFile(CARTS_FILE, carts);
-    res.json({ success: true, items: validItems });
+    res.json({ success: true, version: incomingVer ?? currentVer, items: validItems });
   } catch (error: any) {
     res.status(500).json({ error: error.message || "Failed to persist cart" });
   }
@@ -2754,6 +3124,8 @@ app.post(["/api/conversations", "/conversations"], (req, res) => {
       }
       const msgMap = new Map<string, any>();
       (existing.messages || []).forEach((m: any) => { if (m && m.id) msgMap.set(m.id, m); });
+      const nowMs = Date.now();
+      let addedCount = 0;
       for (const m of (Array.isArray(conv.messages) ? conv.messages : [])) {
         if (!m || typeof m !== "object") continue;
         const msgIdRes = resolveEntityId(m.id, "msg", ["msg", "msg_init"]);
@@ -2764,23 +3136,52 @@ app.post(["/api/conversations", "/conversations"], (req, res) => {
         if (!msgMediaCheck.valid) {
           return res.status(400).json({ error: "INVALID_MEDIA", message: msgMediaCheck.reason });
         }
-        if (!msgMap.has(msgIdRes.id)) {
-          msgMap.set(msgIdRes.id, {
-            id: msgIdRes.id,
-            senderId: sessionUser.id,
-            senderUsername: sessionUser.username,
-            senderAvatar: sessionUser.avatar,
-            text: typeof m.text === "string" ? m.text : "",
-            ...(Array.isArray(m.media) ? { media: m.media } : {}),
-            createdAt: new Date().toISOString(),
-            readByIds: [sessionUser.id]
-          });
-        }
+        if (msgMap.has(msgIdRes.id)) continue;
+        const msgText = typeof m.text === "string" ? m.text : "";
+        const hasMedia = Array.isArray(m.media) && m.media.length > 0;
+        const allExistingMsgs = Array.from(msgMap.values());
+        const isRecentTextDup = !hasMedia && msgText.trim().length > 0 && allExistingMsgs.some((em: any) =>
+          em &&
+          em.senderId === sessionUser.id &&
+          (!Array.isArray(em.media) || em.media.length === 0) &&
+          String(em.text || "").trim() === msgText.trim() &&
+          Math.abs(nowMs - new Date(em.createdAt || 0).getTime()) < 3000
+        );
+        const mediaSig = hasMedia ? m.media.map((mi: any) => `${mi?.type || ""}:${mi?.url || ""}`).join("|") : "";
+        const isRecentMediaDup = hasMedia && allExistingMsgs.some((em: any) =>
+          em &&
+          em.senderId === sessionUser.id &&
+          String(em.text || "").trim() === msgText.trim() &&
+          Array.isArray(em.media) && em.media.length > 0 &&
+          em.media.map((mi: any) => `${mi?.type || ""}:${mi?.url || ""}`).join("|") === mediaSig &&
+          Math.abs(nowMs - new Date(em.createdAt || 0).getTime()) < 3000
+        );
+        if (isRecentTextDup || isRecentMediaDup) continue;
+
+        msgMap.set(msgIdRes.id, {
+          id: msgIdRes.id,
+          senderId: sessionUser.id,
+          senderUsername: sessionUser.username,
+          senderAvatar: sessionUser.avatar,
+          text: msgText,
+          ...(Array.isArray(m.media) ? { media: m.media } : {}),
+          createdAt: new Date().toISOString(),
+          readByIds: [sessionUser.id]
+        });
+        addedCount += 1;
+      }
+      if (addedCount === 0) {
+        return res.json(existing);
       }
       const mergedMsgs = Array.from(msgMap.values()).sort((a, b) =>
         new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
       );
       const lastMsg = mergedMsgs.length > 0 ? mergedMsgs[mergedMsgs.length - 1] : null;
+      const otherParticipantId = existing.creatorId === sessionUser.id ? existing.participantId : (existing.creatorId || existing.userId);
+      const nextUnreadById = { ...(existing.unreadCountById || {}) };
+      if (otherParticipantId) {
+        nextUnreadById[otherParticipantId] = Math.max(0, Number(nextUnreadById[otherParticipantId] || 0)) + addedCount;
+      }
 
       convs[existingIndex] = {
         ...existing,
@@ -2788,6 +3189,7 @@ app.post(["/api/conversations", "/conversations"], (req, res) => {
         creatorId: existing.creatorId,
         participantId: existing.participantId,
         messages: mergedMsgs,
+        unreadCountById: nextUnreadById,
         lastMessage: lastMsg ? (lastMsg.text || (lastMsg.media?.length ? "ملف وسائط مرفق" : "")) : existing.lastMessage,
         lastMessageTime: lastMsg ? lastMsg.createdAt : existing.lastMessageTime
       };
@@ -2917,9 +3319,28 @@ app.post(["/api/conversations/:id/messages", "/conversations/:id/messages"], (re
         });
       }
       conv.messages = Array.isArray(conv.messages) ? conv.messages : [];
-      if (!conv.messages.some((m: any) => m.id === message.id)) {
-        conv.messages.push(message);
+      const nowMs = Date.now();
+      const hasMedia = Array.isArray(message.media) && message.media.length > 0;
+      const isRecentTextDup = !hasMedia && message.text.trim().length > 0 && conv.messages.some((m: any) =>
+        m &&
+        m.senderId === sessionUser.id &&
+        (!Array.isArray(m.media) || m.media.length === 0) &&
+        String(m.text || "").trim() === message.text.trim() &&
+        Math.abs(nowMs - new Date(m.createdAt || 0).getTime()) < 3000
+      );
+      const mediaSig = hasMedia ? (message.media as any[]).map((mi: any) => `${mi?.type || ""}:${mi?.url || ""}`).join("|") : "";
+      const isRecentMediaDup = hasMedia && conv.messages.some((m: any) =>
+        m &&
+        m.senderId === sessionUser.id &&
+        String(m.text || "").trim() === message.text.trim() &&
+        Array.isArray(m.media) && m.media.length > 0 &&
+        m.media.map((mi: any) => `${mi?.type || ""}:${mi?.url || ""}`).join("|") === mediaSig &&
+        Math.abs(nowMs - new Date(m.createdAt || 0).getTime()) < 3000
+      );
+      if (isRecentTextDup || isRecentMediaDup || conv.messages.some((m: any) => m.id === message.id)) {
+        return res.json(conv);
       }
+      conv.messages.push(message);
       conv.messages.sort((a: any, b: any) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
       const lastMsg = conv.messages[conv.messages.length - 1];
       conv.lastMessage = lastMsg.text || (lastMsg.media?.length ? "ملف وسائط مرفق" : "");
@@ -3009,6 +3430,25 @@ app.put(["/api/conversations/:id/read", "/conversations/:id/read"], (req, res) =
       }
       const cleanId = sessionUser.id;
       const cleanU = safeLowerAsciiHandle(sessionUser.username);
+      let changed = false;
+      const currentUnreadId = Number(conv.unreadCountById?.[cleanId] || 0);
+      if (currentUnreadId !== 0 || !(cleanId in (conv.unreadCountById || {}))) {
+        changed = true;
+      }
+      if (Array.isArray(conv.messages) && conv.messages.some((m: any) => !Array.isArray(m.readByIds) || !m.readByIds.includes(cleanId))) {
+        changed = true;
+      }
+      if (cleanU && !hasDeletedParticipant(conv)) {
+        if (Number(conv.unreadCountBy?.[cleanU] || 0) !== 0) changed = true;
+        if (Array.isArray(conv.messages) && conv.messages.some((m: any) => !Array.isArray(m.readBy) || !m.readBy.includes(cleanU))) {
+          changed = true;
+        }
+      }
+      if (Number(conv.unreadCount || 0) !== 0) changed = true;
+      if (!changed) {
+        return res.json(conv);
+      }
+
       const nowIso = new Date().toISOString();
       conv.unreadCountById = { ...(conv.unreadCountById || {}), [cleanId]: 0 };
       conv.lastReadAtById = { ...(conv.lastReadAtById || {}), [cleanId]: nowIso };
@@ -3058,6 +3498,26 @@ app.put(["/api/conversations/:id/unread", "/conversations/:id/unread"], (req, re
       const cleanId = sessionUser.id;
       const cleanU = safeLowerAsciiHandle(sessionUser.username);
       const targetCount = Math.max(0, Number(unreadCount ?? 1));
+      let changed = Number(conv.unreadCountById?.[cleanId]) !== targetCount || Number(conv.unreadCount) !== targetCount;
+      if (targetCount === 0 && Array.isArray(conv.messages) && conv.messages.some((m: any) => !Array.isArray(m.readByIds) || !m.readByIds.includes(cleanId))) {
+        changed = true;
+      }
+      if (targetCount > 0 && conv.lastReadAtById && cleanId in conv.lastReadAtById) {
+        changed = true;
+      }
+      if (cleanU && !hasDeletedParticipant(conv)) {
+        if (Number(conv.unreadCountBy?.[cleanU]) !== targetCount) changed = true;
+        if (targetCount === 0 && Array.isArray(conv.messages) && conv.messages.some((m: any) => !Array.isArray(m.readBy) || !m.readBy.includes(cleanU))) {
+          changed = true;
+        }
+        if (targetCount > 0 && conv.lastReadAtBy && cleanU in conv.lastReadAtBy) {
+          changed = true;
+        }
+      }
+      if (!changed) {
+        return res.json(conv);
+      }
+
       const nowIso = new Date().toISOString();
       conv.unreadCountById = { ...(conv.unreadCountById || {}), [cleanId]: targetCount };
       if (targetCount === 0) {
