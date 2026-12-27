@@ -2534,7 +2534,7 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
         code,
         extraResponse: { cooldownSeconds: rate.cooldownSeconds, pendingEmail: cleanEmail }
       });
-      if (sent.status >= 500 && sent.body?.smtpError) {
+      if (sent.status >= 500 && sent.body?.smtpError && sent.body?.deliveryStatus !== "key_missing") {
         rollbackOtpRateLimit(rateKeys, rate.committedAt);
       }
       return res.status(sent.status).json(sent.body);
@@ -2596,7 +2596,7 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       code,
       extraResponse: { cooldownSeconds: rate.cooldownSeconds }
     });
-    if (sent.status >= 500 && sent.body?.smtpError) {
+    if (sent.status >= 500 && sent.body?.smtpError && sent.body?.deliveryStatus !== "key_missing") {
       pending.resends = prevResends;
       pendingRegistrations.set(canonEmail, pending);
       rollbackOtpRateLimit(resendRateKeys, rate.committedAt);
@@ -3446,7 +3446,7 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       code,
       extraResponse: { cooldownSeconds: rate.cooldownSeconds, alreadyVerified: Boolean(user.isEmailVerified) }
     });
-    if (sent.status >= 500 && sent.body?.smtpError) {
+    if (sent.status >= 500 && sent.body?.smtpError && sent.body?.deliveryStatus !== "key_missing") {
       rollbackOtpRateLimit(verifyRateKeys, rate.committedAt);
     }
     return res.status(sent.status).json(sent.body);
@@ -3631,7 +3631,7 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
         isUnverified
       }
     });
-    if (sent.status >= 500 && sent.body?.smtpError && !skipCooldownForTest) {
+    if (sent.status >= 500 && sent.body?.smtpError && sent.body?.deliveryStatus !== "key_missing" && !skipCooldownForTest) {
       rollbackOtpRateLimit(rateKeys, (rate as any).committedAt);
     }
     return res.status(sent.status).json(sent.body);
@@ -3909,7 +3909,7 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       code,
       extraResponse: { emailSent: true, cooldownSeconds: rate.cooldownSeconds }
     });
-    if (sent.status >= 500 && sent.body?.smtpError) {
+    if (sent.status >= 500 && sent.body?.smtpError && sent.body?.deliveryStatus !== "key_missing") {
       rollbackOtpRateLimit(resetRateKeys, rate.committedAt);
     }
     return res.status(sent.status).json(sent.body);
@@ -4186,7 +4186,7 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       code,
       extraResponse: { cooldownSeconds: rate.cooldownSeconds }
     });
-    if (sent.status >= 500 && sent.body?.smtpError) {
+    if (sent.status >= 500 && sent.body?.smtpError && sent.body?.deliveryStatus !== "key_missing") {
       rollbackOtpRateLimit(delRateKeys, rate.committedAt);
     }
     return res.status(sent.status).json(sent.body);
