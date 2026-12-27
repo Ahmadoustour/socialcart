@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { getSafeMediaUrl } from '../utils/urlUtils';
-import { X, Star, BadgeCheck, ShieldCheck, MessageSquare, Trash2 } from 'lucide-react';
+import { X, Star, ShieldCheck, MessageSquare, Trash2 } from 'lucide-react';
 import { Product, User } from '../types';
 import { formatRelativeTime } from '../utils/dateUtils';
 import { ReviewRowSkeleton, Skeleton } from './Skeleton';

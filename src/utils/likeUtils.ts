@@ -1,12 +1,4 @@
-import { Post, User } from '../types';
-
-/**
- * Normalizes username or user identifier by trimming and stripping leading @.
- */
-export function normalizeLikeId(val?: string | null): string {
-  if (!val) return '';
-  return String(val).trim().replace(/^@+/, '').toLowerCase();
-}
+import { User } from '../types';
 
 /**
  * Accurately determines if a post or entity is liked by the current user.

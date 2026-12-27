@@ -40,7 +40,6 @@ interface MessagesHubProps {
   conversations: Conversation[];
   currentUser: User;
   mode: 'social' | 'market';
-  onSwitchMode?: (mode: 'social' | 'market') => void;
   onSendMessage: (conversationId: string, text: string, media?: MediaItem[]) => void;
   onStartNewConversation: (participantUsername: string, participantName: string, avatar: string, type: 'social' | 'market', initialMessage: string, productTitle?: string) => void;
   initialActiveConvId?: string;

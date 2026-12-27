@@ -100,7 +100,6 @@ export interface Product {
   media: MediaItem[];
   fileUrl: string;
   downloadSize?: string;
-  fileType?: string;
   salesCount: number;
   rating?: number;
   likesCount: number;
@@ -194,18 +193,4 @@ export interface NotificationItem {
   createdAt: string;
   linkTab?: string;
   targetConvId?: string;
-  targetSection?: 'social' | 'market';
-}
-
-export interface DisputeReport {
-  id: string;
-  orderId?: string;
-  reporterId?: string;
-  sellerId?: string;
-  sellerUsername: string;
-  productTitle?: string;
-  reason: string;
-  details: string;
-  status: 'pending' | 'reviewed' | 'refunded';
-  createdAt: string;
 }

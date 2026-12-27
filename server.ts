@@ -2115,7 +2115,6 @@ app.post("/api/posts/:id/like", (req, res) => {
     const { id } = req.params;
     const { desiredLiked } = req.body || {};
     const rawId = sessionUser.id;
-    const cleanU = safeLowerAsciiHandle(sessionUser.username);
 
     const posts = [...getPostsStore()];
     const postIndex = posts.findIndex(p => p.id === id);
@@ -3340,7 +3339,7 @@ app.post(["/api/conversations/:id/messages", "/conversations/:id/messages"], (re
   if (!sessionUser) return;
   try {
     const { id } = req.params;
-    const { message: rawMessage, unreadCountBy, unreadCountById, conversation } = req.body || {};
+    const { message: rawMessage, conversation } = req.body || {};
     if (!rawMessage || typeof rawMessage !== "object" || Array.isArray(rawMessage)) {
       return res.status(400).json({ error: "Invalid message data" });
     }

@@ -3,12 +3,10 @@ import { getSafeMediaUrl, getSafeVideoPreviewUrl } from '../utils/urlUtils';
 import { 
   PackageCheck, 
   Download, 
-  ShieldCheck, 
   Star, 
   ShieldAlert, 
   Clock, 
   CheckCircle2, 
-  ExternalLink,
   Store,
   MessageSquare,
   Play

@@ -4,14 +4,11 @@ import {
   LogIn, 
   UserPlus, 
   Mail, 
-  Lock, 
   User as UserIcon, 
-  ShieldCheck, 
   CheckCircle2, 
   AlertCircle,
   Eye,
   EyeOff,
-  Sparkles,
   ArrowRight
 } from 'lucide-react';
 import { User } from '../types';

@@ -2,9 +2,7 @@ import React, { useState, useRef, useEffect } from 'react';
 import { getSafeMediaUrl, getSafeVideoPreviewUrl } from '../utils/urlUtils';
 import { 
   X, 
-  Tag, 
   Image as ImageIcon, 
-  Video, 
   Lock, 
   ShieldCheck, 
   AlertTriangle, 
@@ -52,7 +50,6 @@ export const CreateProductModal: React.FC<CreateProductModalProps> = ({ isOpen, 
 
   // Media input helper
   const [mediaUrlInput, setMediaUrlInput] = useState('');
-  const [mediaCaptionInput, setMediaCaptionInput] = useState('');
   const [mediaType, setMediaType] = useState<'image' | 'video'>('image');
   const [securityError, setSecurityError] = useState<string | null>(null);
   const [isCompressing, setIsCompressing] = useState(false);
@@ -75,7 +72,6 @@ export const CreateProductModal: React.FC<CreateProductModalProps> = ({ isOpen, 
   const handleAddMedia = async (urlToAdd?: string, typeToAdd?: 'image' | 'video', captionToAdd?: string, skipRemoteScan = false) => {
     const url = urlToAdd || mediaUrlInput.trim();
     const type = typeToAdd || mediaType;
-    const caption = captionToAdd || mediaCaptionInput.trim();
 
     if (!url || addMediaInFlightRef.current) return;
 
@@ -105,7 +101,6 @@ export const CreateProductModal: React.FC<CreateProductModalProps> = ({ isOpen, 
 
     setMediaList(prev => [...prev, newItem]);
     setMediaUrlInput('');
-    setMediaCaptionInput('');
   };
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {

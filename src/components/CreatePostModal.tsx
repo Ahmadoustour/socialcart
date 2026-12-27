@@ -3,7 +3,6 @@ import { getSafeMediaUrl, getSafeVideoPreviewUrl } from '../utils/urlUtils';
 import { 
   X, 
   Image as ImageIcon, 
-  Video, 
   ShieldCheck, 
   AlertTriangle, 
   Trash2, 
@@ -37,7 +36,6 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({ isOpen, onClos
   
   // Media input state
   const [mediaUrlInput, setMediaUrlInput] = useState('');
-  const [mediaCaptionInput, setMediaCaptionInput] = useState('');
   const [securityError, setSecurityError] = useState<string | null>(null);
   const [isScanning, setIsScanning] = useState(false);
   const [isCompressing, setIsCompressing] = useState(false);
@@ -52,7 +50,6 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({ isOpen, onClos
       setTagsInput('');
       setMediaList([]);
       setMediaUrlInput('');
-      setMediaCaptionInput('');
       setSecurityError(null);
       setIsScanning(false);
       setIsSubmitting(false);
@@ -77,7 +74,6 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({ isOpen, onClos
   const handleAddMedia = async (urlToAdd?: string, typeToAdd?: 'image' | 'video', captionToAdd?: string, skipRemoteScan = false) => {
     const url = urlToAdd || mediaUrlInput.trim();
     const type = typeToAdd || (isVideoUrl(url) ? 'video' : 'image');
-    const caption = captionToAdd || mediaCaptionInput.trim();
 
     if (!url || addMediaInFlightRef.current) return;
 
@@ -110,7 +106,6 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({ isOpen, onClos
     // Adds to the list without clearing existing ones!
     setMediaList(prev => [...prev, newItem]);
     setMediaUrlInput('');
-    setMediaCaptionInput('');
   };
 
   // Handle local file upload (compresses raster images to WebP, keeps GIFs/videos intact)
@@ -194,7 +189,6 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({ isOpen, onClos
       setTagsInput('');
       setMediaList([]);
       setMediaUrlInput('');
-      setMediaCaptionInput('');
       onClose();
     } catch (err: any) {
       console.warn('Notice: Submit post error:', err);

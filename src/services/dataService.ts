@@ -7,8 +7,6 @@ import {
   setDoc,
   updateDoc,
   deleteDoc,
-  query,
-  where,
   onSnapshot,
   arrayUnion,
   runTransaction,
@@ -180,11 +178,6 @@ export async function fetchRemotePostsWithStatus(): Promise<{ posts: Post[]; aut
     return String(b.id).localeCompare(String(a.id));
   });
   return { posts: combined, authoritative: serverOk || firestoreOk };
-}
-
-export async function fetchRemotePosts(): Promise<Post[]> {
-  const { posts } = await fetchRemotePostsWithStatus();
-  return posts;
 }
 
 export async function addRemoteComment(
@@ -391,12 +384,10 @@ export async function syncRemoteAuthorProfile(params: {
   if (isFirebaseReady()) {
     try {
       const snap = await getDocs(collection(db, 'posts'));
-      const cleanOld = (params.oldUsername || '').replace(/^@/, '').toLowerCase().trim();
       const cleanNew = (params.newUsername || '').replace(/^@/, '').toLowerCase().trim();
       const updates: Promise<any>[] = [];
       snap.forEach(d => {
         const data = d.data() as Post;
-        const pUser = (data?.author?.username || '').replace(/^@/, '').toLowerCase().trim();
         const isMatch = Boolean(
           params.userId && (data.userId === params.userId || data.author?.id === params.userId)
         );
@@ -597,11 +588,6 @@ export async function fetchRemoteProductsWithStatus(): Promise<{ products: Produ
     products: Array.from(prodMap.values()),
     authoritative: serverOk || firestoreOk
   };
-}
-
-export async function fetchRemoteProducts(): Promise<Product[]> {
-  const { products } = await fetchRemoteProductsWithStatus();
-  return products;
 }
 
 export async function saveRemoteProduct(product: Product): Promise<void> {

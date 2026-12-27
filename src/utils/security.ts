@@ -443,43 +443,6 @@ export async function sendSecurityAlertEmail(params: {
   }
 }
 
-/**
- * File Integrity and Antivirus Scanner Hook
- * Scans uploaded files for double extensions (e.g. photo.png.exe) and MIME anomalies.
- * Ready for VirusTotal API or ClamAV daemon.
- */
-export async function scanFileForMalware(file: File): Promise<SecurityScanResult> {
-  const fileName = file.name.toLowerCase();
-  const threats: string[] = [];
-
-  // Check double extensions (e.g. document.pdf.exe)
-  const parts = fileName.split('.');
-  if (parts.length > 2) {
-    const lastExt = `.${parts[parts.length - 1]}`;
-    if (DANGEROUS_EXTENSIONS.includes(lastExt)) {
-      threats.push(`تم كشف محاولة تمويه خبيثة (Double Extension Spoofing): ${fileName}`);
-    }
-  }
-
-  // Check size limit (max 50MB for digital assets)
-  if (file.size > 50 * 1024 * 1024) {
-    threats.push('حجم الملف يتجاوز الحد المسموح به (50 ميغابايت)');
-  }
-
-  // Check executable extensions
-  for (const ext of DANGEROUS_EXTENSIONS) {
-    if (fileName.endsWith(ext)) {
-      threats.push(`الملفات التنفيذية من نوع (${ext}) محظورة تماماً لمنع البرمجيات الخبيثة.`);
-      break;
-    }
-  }
-
-  const isSafe = threats.length === 0;
-  const score = isSafe ? 100 : 20;
-
-  return { isSafe, score, threats, protocol: 'blob' };
-}
-
 // 3. Input Sanitization Suite for XSS and Injection Prevention
 export function sanitizeInput(input: string): string {
   if (typeof input !== 'string') return input;
@@ -522,14 +485,3 @@ export function sanitizePayload<T>(data: T): T {
   }
   return data;
 }
-
-// 4. Cloudflare Shield security metrics
-export const CLOUDFLARE_SECURITY_METRICS = {
-  status: 'نشط ومحمي 100%',
-  wafStatus: 'قواعد جدار الحماية WAF مشغلة مع فلترة المدخلات XSS/Injection',
-  ddosMitigation: 'حماية متقدمة ضد هجمات حجب الخدمة DDoS مسلحة',
-  sslEncryption: 'تشفير كامل TLS 1.3 / SSL 256-Bit',
-  edgeServerLocation: 'Edge Node - Riyadh & Frankfurt',
-  blockedAttacksToday: 412,
-  rateLimiting: 'مفعل عبر خادم Express (180 طلب / دقيقة و 25 طلب / دقيقة للنقاط الحساسة)',
-};

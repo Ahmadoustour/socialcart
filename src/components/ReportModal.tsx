@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { X, ShieldAlert, CheckCircle2, AlertTriangle, ArrowRight } from 'lucide-react';
+import { X, ShieldAlert, CheckCircle2, AlertTriangle } from 'lucide-react';
 
 interface ReportModalProps {
   isOpen: boolean;

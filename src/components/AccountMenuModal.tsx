@@ -2,14 +2,11 @@ import React from 'react';
 import { getSafeMediaUrl } from '../utils/urlUtils';
 import { 
   X, 
-  User as UserIcon, 
   LogOut, 
   ShieldCheck, 
   Star, 
   PackageCheck, 
   Settings, 
-  Check, 
-  ExternalLink,
   ChevronLeft
 } from 'lucide-react';
 import { User } from '../types';
@@ -21,7 +18,6 @@ interface AccountMenuModalProps {
   currentUser: User;
   onSelectTab: (tab: string) => void;
   onLogout: () => void;
-  onSwitchUser?: (user: User) => void;
 }
 
 export const AccountMenuModal: React.FC<AccountMenuModalProps> = ({

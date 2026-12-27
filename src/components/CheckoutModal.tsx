@@ -5,13 +5,10 @@ import {
   ShieldCheck, 
   CreditCard, 
   CheckCircle2, 
-  ArrowRight, 
   ArrowLeft, 
-  KeyRound, 
-  Sparkles,
   Smartphone
 } from 'lucide-react';
-import { CartItem, Product, User } from '../types';
+import { CartItem, User } from '../types';
 import { validateCreditCardNumber, validateCardExpiry, validateCardCVV, formatCardNumber } from '../utils/security';
 
 interface CheckoutModalProps {
@@ -41,7 +38,6 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
 
   // New card fields if chosen
   const [newCardNumber, setNewCardNumber] = useState('');
-  const [newCardHolder, setNewCardHolder] = useState(currentUser.displayName.toUpperCase());
   const [newExpiry, setNewExpiry] = useState('');
   const [newCvv, setNewCvv] = useState('');
 

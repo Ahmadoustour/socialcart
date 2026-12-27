@@ -3,7 +3,6 @@ import { getSafeMediaUrl, getSafeVideoPreviewUrl } from '../utils/urlUtils';
 import { generateEntityId } from '../utils/idUtils';
 import { 
   Search, 
-  Filter, 
   Star, 
   ShoppingCart, 
   Zap, 
@@ -12,8 +11,6 @@ import {
   BadgeCheck, 
   MessageSquare, 
   Sparkles, 
-  Download,
-  Eye,
   SlidersHorizontal,
   Play,
   Maximize2,

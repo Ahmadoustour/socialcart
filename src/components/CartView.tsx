@@ -6,7 +6,6 @@ import {
   Plus, 
   Minus, 
   ShieldCheck, 
-  ArrowLeft, 
   Lock, 
   Store, 
   CheckCircle2,

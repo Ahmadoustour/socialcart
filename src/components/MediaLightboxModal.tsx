@@ -8,8 +8,7 @@ import {
   RotateCcw, 
   Download, 
   ExternalLink, 
-  Play,
-  Maximize2
+  Play
 } from 'lucide-react';
 import { MediaItem } from '../types';
 import { getSafeMediaUrl } from '../utils/urlUtils';

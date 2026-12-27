@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { Lock } from 'lucide-react';
 import { Header } from './components/Header';
 import { SocialFeed } from './components/SocialFeed';
@@ -1875,16 +1875,6 @@ export default function App() {
     setSelectedMarketConvId(null);
   };
 
-  const handleSwitchUser = (user: User) => {
-    const safeUser = sanitizeClientUser(user);
-    setCurrentUser(safeUser);
-    setIsLoggedIn(true);
-    try {
-      localStorage.setItem('socialcart_logged_in', 'true');
-      localStorage.setItem('socialcart_user', JSON.stringify(safeUser));
-    } catch {}
-  };
-
   // Apply dark mode class to HTML
   useEffect(() => {
     if (darkMode) {
@@ -1948,39 +1938,6 @@ export default function App() {
     });
     return senders.size;
   }, [conversations, currentUser, getConvUnread]);
-
-  const totalUnreadSendersCount = useMemo(() => {
-    const senders = new Set<string>();
-    conversations.forEach(c => {
-      const count = getConvUnread(c);
-      if (count > 0) {
-        const partner = getConversationPartner(c, currentUser);
-        const partnerKey = normalizeUsername(partner.username) || partner.id || c.id;
-        if (partnerKey) {
-          senders.add(partnerKey);
-        }
-      }
-    });
-    return senders.size;
-  }, [conversations, currentUser, getConvUnread]);
-
-  const unreadSocialMessagesCount = useMemo(() => {
-    return conversations
-      .filter(c => c.type === 'social')
-      .reduce((sum, c) => sum + getConvUnread(c), 0);
-  }, [conversations, getConvUnread]);
-
-  const unreadMarketMessagesCount = useMemo(() => {
-    return conversations
-      .filter(c => c.type === 'market')
-      .reduce((sum, c) => sum + getConvUnread(c), 0);
-  }, [conversations, getConvUnread]);
-
-  const totalUnreadMessagesCount = useMemo(() => {
-    return conversations.reduce((sum, c) => sum + getConvUnread(c), 0);
-  }, [conversations, getConvUnread]);
-
-  const unreadSendersCount = activeSection === 'market' ? unreadMarketSendersCount : unreadSocialSendersCount;
 
   const unreadNotifsCount = isLoggedIn ? notifications.filter(n => !n.isRead).length : 0;
   const cartTotalCount = cartItems.reduce((sum, i) => sum + i.quantity, 0);
