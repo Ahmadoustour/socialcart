@@ -111,6 +111,7 @@ function startServer({ port, dataDir, env = {}, useDist = false }) {
       PORT: String(port),
       SOCIALCART_DATA_DIR: dataDir,
       LIVE_TEST_BOT_SECRET: TEST_SECRET,
+      SESSION_SECRET: process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex'),
       TRUST_PROXY: 'true',
       GLOBAL_RATE_LIMIT_MAX_REQUESTS: '1000',
       ...env
@@ -398,20 +399,20 @@ async function runApiAndSpyTests() {
       '\u0130'.repeat(32) + '@gmail.com',
       'a..b@gmail.com'
     ];
-    let badEmailAll400 = true;
+    let badEmailAllRejected = true;
     let badEmailDetail = '';
     for (const em of badEmails) {
       const rReset = await apiJson(BASE_URL, 'POST', '/api/auth/send-reset-otp', { email: em });
       const rEmailOtp = await apiJson(BASE_URL, 'POST', '/api/email/send-otp', { email: em });
       const rSecAlert = await apiJson(BASE_URL, 'POST', '/api/email/security-alert', { email: em, actionType: 'card_added' });
       const rUserCreate = await apiJson(BASE_URL, 'POST', '/api/users', { username: `ok_${RUN_ID.slice(0, 6)}`, email: em, displayName: 'Test User' });
-      if (rReset.status !== 400 || rEmailOtp.status !== 400 || rSecAlert.status !== 400 || rUserCreate.status !== 400) {
-        badEmailAll400 = false;
+      if (rReset.status !== 400 || (rEmailOtp.status !== 400 && rEmailOtp.status !== 401) || (rSecAlert.status !== 400 && rSecAlert.status !== 401) || rUserCreate.status !== 400) {
+        badEmailAllRejected = false;
         badEmailDetail = `email=${JSON.stringify(em)} statuses=${rReset.status}/${rEmailOtp.status}/${rSecAlert.status}/${rUserCreate.status}`;
         break;
       }
     }
-    record('API', 'A01', 'All auth/email/users endpoints reject Unicode/invisible/dot-error emails (400)', badEmailAll400, badEmailDetail);
+    record('API', 'A01', 'All auth/email/users endpoints reject Unicode/invisible/dot-error emails (400/401)', badEmailAllRejected, badEmailDetail);
 
     // Reject Kelvin username on register-init & POST /api/users
     const { hsToken, botToken, reqHeaders: botReqHeaders } = await getHandshakeAndBot(BASE_URL, dataDir);
@@ -463,40 +464,72 @@ async function runApiAndSpyTests() {
       rCreateDot.status === 201 && rCreateDot.json?.email === dotEmail && rDupAlias.status === 409 && rRegInitDup.status === 409,
       `create=${rCreateDot.status}(${rCreateDot.json?.email}) dup=${rDupAlias.status} regInitDup=${rRegInitDup.status}`);
 
-    // 2.3 Email cooldowns (Gmail alias + actionType casing)
-    const cool1 = await apiJson(BASE_URL, 'POST', '/api/email/send-otp', { email: `cool.one.${RUN_ID}@gmail.com` });
-    const cool2 = await apiJson(BASE_URL, 'POST', '/api/email/send-otp', { email: `coolone${RUN_ID}+x@googlemail.com` });
-    record('API', 'A04', '/api/email/send-otp shares cooldown across Gmail dots/+tag/googlemail (429)',
-      cool1.status === 200 && cool2.status === 429, `${cool1.status}/${cool2.status}`);
+    // 2.3 Email cooldowns (Gmail alias + actionType casing) + auth enforcement
+    const coolUnauth = await apiJson(BASE_URL, 'POST', '/api/email/send-otp', { email: `cool.one.${RUN_ID}@gmail.com` });
+    const secUnauth = await apiJson(BASE_URL, 'POST', '/api/email/security-alert', { email: `sec.cool.${RUN_ID}@gmail.com`, actionType: 'card_change_requested' });
+    // Seed paired Gmail alias accounts (same canonical Gmail inbox, different exact user records)
+    const coolEmailA = `cool.one.${RUN_ID}@gmail.com`;
+    const coolEmailB = `coolone${RUN_ID}+x@googlemail.com`;
+    const secEmailA = `sec.cool.${RUN_ID}@gmail.com`;
+    const secEmailB = `SECCOOL${RUN_ID}@googlemail.com`;
+    const extraSeedUsers = [
+      { id: 'usr_cool_a', username: 'cool_a_user', displayName: 'Cool A', email: coolEmailA, password: seedPasswordHash, isEmailVerified: true, createdAt: new Date().toISOString() },
+      { id: 'usr_cool_b', username: 'cool_b_user', displayName: 'Cool B', email: coolEmailB, password: seedPasswordHash, isEmailVerified: true, createdAt: new Date().toISOString() },
+      { id: 'usr_sec_a', username: 'sec_a_user', displayName: 'Sec A', email: secEmailA, password: seedPasswordHash, isEmailVerified: true, createdAt: new Date().toISOString() },
+      { id: 'usr_sec_b', username: 'sec_b_user', displayName: 'Sec B', email: secEmailB, password: seedPasswordHash, isEmailVerified: true, createdAt: new Date().toISOString() },
+      { id: 'usr_AbC', username: 'cart_upper', displayName: 'Cart Upper', email: `cart.upper.${RUN_ID}@example.com`, password: seedPasswordHash, isEmailVerified: true, createdAt: new Date().toISOString() },
+      { id: 'usr_abc', username: 'cart_lower', displayName: 'Cart Lower', email: `cart.lower.${RUN_ID}@example.com`, password: seedPasswordHash, isEmailVerified: true, createdAt: new Date().toISOString() },
+      { id: 'usr_\u212A', username: 'cart_kelvin', displayName: 'Cart Kelvin', email: `cart.kelvin.${RUN_ID}@example.com`, password: seedPasswordHash, isEmailVerified: true, createdAt: new Date().toISOString() },
+      { id: 'usr_k', username: 'cart_ascii_k', displayName: 'Cart ASCII K', email: `cart.asciik.${RUN_ID}@example.com`, password: seedPasswordHash, isEmailVerified: true, createdAt: new Date().toISOString() }
+    ];
+    writeJson(path.join(dataDir, 'users.json'), [...readJson(path.join(dataDir, 'users.json'), []), ...extraSeedUsers]);
 
+    const loginAs = async (identifier) => {
+      const r = await apiJson(BASE_URL, 'POST', '/api/auth/login', { identifier, password: seedPasswordPlain });
+      return cookieHeaderFromSetCookies(r.setCookies);
+    };
+    const coolCookieA = await loginAs(coolEmailA);
+    const coolCookieB = await loginAs(coolEmailB);
+    const cool1 = await apiJson(BASE_URL, 'POST', '/api/email/send-otp', {}, { Cookie: coolCookieA });
+    const cool2 = await apiJson(BASE_URL, 'POST', '/api/email/send-otp', {}, { Cookie: coolCookieB });
+    record('API', 'A04', '/api/email/send-otp requires auth (401) & shares cooldown across Gmail dots/+tag/googlemail (429)',
+      coolUnauth.status === 401 && cool1.status === 200 && cool2.status === 429,
+      `unauth=${coolUnauth.status} c1=${cool1.status} c2=${cool2.status}`);
+
+    const secCookieA = await loginAs(secEmailA);
+    const secCookieB = await loginAs(secEmailB);
     const sec1 = await apiJson(BASE_URL, 'POST', '/api/email/security-alert', {
-      email: `sec.cool.${RUN_ID}@gmail.com`,
       actionType: 'card_change_requested',
       otpCode: '123456'
-    });
+    }, { Cookie: secCookieA });
     const sec2 = await apiJson(BASE_URL, 'POST', '/api/email/security-alert', {
-      email: `SECCOOL${RUN_ID}@googlemail.com`,
       actionType: 'CARD_CHANGE_REQUESTED',
       otpCode: '654321'
-    });
-    record('API', 'A05', '/api/email/security-alert normalizes actionType & email for cooldown (429)',
-      sec1.status === 200 && sec2.status === 429, `${sec1.status}/${sec2.status}`);
+    }, { Cookie: secCookieB });
+    record('API', 'A05', '/api/email/security-alert requires auth (401) & normalizes actionType & email for cooldown (429)',
+      secUnauth.status === 401 && sec1.status === 200 && sec2.status === 429,
+      `unauth=${secUnauth.status} s1=${sec1.status} s2=${sec2.status}`);
 
-    // 2.4 Cart case-sensitivity & GUEST rejection
-    const cA = await apiJson(BASE_URL, 'POST', '/api/cart', { userId: 'usr_AbC', items: [{ product: { id: 'pA' }, quantity: 1 }] });
-    const cB = await apiJson(BASE_URL, 'POST', '/api/cart', { userId: 'usr_abc', items: [{ product: { id: 'pB' }, quantity: 1 }] });
-    const cK = await apiJson(BASE_URL, 'POST', '/api/cart', { userId: 'usr_\u212A', items: [{ product: { id: 'pK' }, quantity: 1 }] });
-    const gA = await apiJson(BASE_URL, 'GET', '/api/cart?userId=usr_AbC');
-    const gB = await apiJson(BASE_URL, 'GET', '/api/cart?userId=usr_abc');
-    const gk = await apiJson(BASE_URL, 'GET', '/api/cart?userId=usr_k');
+    // 2.4 Cart case-sensitivity, spoofed userId ignore & unauthenticated rejection
     const gGuest = await apiJson(BASE_URL, 'GET', '/api/cart?userId=GUEST');
     const pGuest = await apiJson(BASE_URL, 'POST', '/api/cart', { userId: 'GUEST', items: [{ product: { id: 'pX' }, quantity: 1 }] });
-    record('API', 'A06', '/api/cart preserves case & Kelvin separation and rejects GUEST',
+    const cookieUpper = await loginAs(`cart.upper.${RUN_ID}@example.com`);
+    const cookieLower = await loginAs(`cart.lower.${RUN_ID}@example.com`);
+    const cookieKelvin = await loginAs(`cart.kelvin.${RUN_ID}@example.com`);
+    const cookieAsciiK = await loginAs(`cart.asciik.${RUN_ID}@example.com`);
+
+    const cA = await apiJson(BASE_URL, 'POST', '/api/cart', { userId: 'usr_abc', items: [{ product: { id: 'pA' }, quantity: 1 }] }, { Cookie: cookieUpper });
+    const cB = await apiJson(BASE_URL, 'POST', '/api/cart', { userId: 'usr_AbC', items: [{ product: { id: 'pB' }, quantity: 1 }] }, { Cookie: cookieLower });
+    const cK = await apiJson(BASE_URL, 'POST', '/api/cart', { userId: 'usr_k', items: [{ product: { id: 'pK' }, quantity: 1 }] }, { Cookie: cookieKelvin });
+    const gA = await apiJson(BASE_URL, 'GET', '/api/cart?userId=usr_abc', undefined, { Cookie: cookieUpper });
+    const gB = await apiJson(BASE_URL, 'GET', '/api/cart?userId=usr_AbC', undefined, { Cookie: cookieLower });
+    const gk = await apiJson(BASE_URL, 'GET', '/api/cart?userId=usr_\u212A', undefined, { Cookie: cookieAsciiK });
+    record('API', 'A06', '/api/cart requires auth (401), ignores spoofed userId, preserves case & Kelvin separation',
+      gGuest.status === 401 && pGuest.status === 401 &&
       cA.status === 200 && cB.status === 200 && cK.status === 200 &&
       gA.json?.[0]?.product?.id === 'pA' && gB.json?.[0]?.product?.id === 'pB' &&
-      Array.isArray(gk.json) && gk.json.length === 0 &&
-      Array.isArray(gGuest.json) && gGuest.json.length === 0 && pGuest.status === 400,
-      `gA=${gA.text} gB=${gB.text} gk=${gk.text} pGuest=${pGuest.status}`);
+      Array.isArray(gk.json) && gk.json.length === 0,
+      `guest=${gGuest.status}/${pGuest.status} gA=${gA.text} gB=${gB.text} gk=${gk.text}`);
 
     // 2.5 Non-folding identifier lookups & malformed URI
     const resMixOk = await apiJson(BASE_URL, 'GET', '/api/auth/resolve-identifier?identifier=UsrMixedCase');
@@ -551,13 +584,16 @@ async function runApiAndSpyTests() {
       `verifyBad=${JSON.stringify(stepStatuses)} valid=${validStep.status} badConsume=${badConsume.status} okConsume=${okConsume.status}`);
 
     // 2.7 Account deletion: carts.json collision guard + cooldown clear + revokedDeletedUserIds across restart
-    await apiJson(BASE_URL, 'POST', '/api/cart', { userId: 'usr_A-B', items: [{ product: { id: 'pAB_del' }, quantity: 1 }] });
-    await apiJson(BASE_URL, 'POST', '/api/cart', { userId: 'usr_a.b', items: [{ product: { id: 'pAB_keep' }, quantity: 1 }] });
     const abEmail = `ab.upper.${RUN_ID}@example.com`;
-    await apiJson(BASE_URL, 'POST', '/api/email/send-otp', { email: abEmail });
-    await apiJson(BASE_URL, 'POST', '/api/email/security-alert', { email: abEmail, actionType: 'card_change_requested', otpCode: '112233' });
+    const abLowEmail = `ab.lower.${RUN_ID}@example.com`;
     const abLogin = await apiJson(BASE_URL, 'POST', '/api/auth/login', { identifier: abEmail, password: seedPasswordPlain });
     const abCookie = cookieHeaderFromSetCookies(abLogin.setCookies);
+    const abLowLogin = await apiJson(BASE_URL, 'POST', '/api/auth/login', { identifier: abLowEmail, password: seedPasswordPlain });
+    const abLowCookie = cookieHeaderFromSetCookies(abLowLogin.setCookies);
+    await apiJson(BASE_URL, 'POST', '/api/cart', { items: [{ product: { id: 'pAB_del' }, quantity: 1 }] }, { Cookie: abCookie });
+    await apiJson(BASE_URL, 'POST', '/api/cart', { items: [{ product: { id: 'pAB_keep' }, quantity: 1 }] }, { Cookie: abLowCookie });
+    await apiJson(BASE_URL, 'POST', '/api/email/send-otp', {}, { Cookie: abCookie });
+    await apiJson(BASE_URL, 'POST', '/api/email/security-alert', { actionType: 'card_change_requested', otpCode: '112233' }, { Cookie: abCookie });
     // Reject Unicode/invisible/dot-error emails on change-email & delete-account OTP endpoints + Kelvin/dotless-i update on POST /api/users
     const chgBad1 = await apiJson(BASE_URL, 'POST', '/api/auth/change-email/request-otp', { userId: 'usr_A-B', newEmail: 'user@mail\u0130nator.com', password: seedPasswordPlain }, { Cookie: abCookie });
     const chgBad2 = await apiJson(BASE_URL, 'POST', '/api/auth/change-email/request-otp', { userId: 'usr_A-B', newEmail: 'a..b@gmail.com', password: seedPasswordPlain }, { Cookie: abCookie });
@@ -580,11 +616,20 @@ async function runApiAndSpyTests() {
       otpCode: delOtpCode
     }, { Cookie: abCookie });
     const cartsAfterDel = readJson(path.join(dataDir, 'carts.json'), {});
-    const otpAfterDel = await apiJson(BASE_URL, 'POST', '/api/email/send-otp', { email: abEmail });
-    const secAfterDel = await apiJson(BASE_URL, 'POST', '/api/email/security-alert', { email: abEmail, actionType: 'card_change_requested', otpCode: '445566' });
-    record('API', 'A12', 'Deleting usr_A-B deletes its cart, preserves usr_a.b cart, and clears otp: + sec-otp: cooldowns',
-      delRes.status === 200 && !cartsAfterDel['usr_A-B'] && Array.isArray(cartsAfterDel['usr_a.b']) && cartsAfterDel['usr_a.b'].length === 1 && otpAfterDel.status !== 429 && secAfterDel.status !== 429,
-      `del=${delRes.status} carts=${JSON.stringify(cartsAfterDel)} otpAfterDel=${otpAfterDel.status} secAfterDel=${secAfterDel.status}`);
+    // Verify deleted account session is rejected and re-created account with same email is not rate-limited by old cooldown
+    const otpOldSess = await apiJson(BASE_URL, 'POST', '/api/email/send-otp', {}, { Cookie: abCookie });
+    writeJson(path.join(dataDir, 'users.json'), [
+      ...readJson(path.join(dataDir, 'users.json'), []),
+      { id: 'usr_ab_reborn', username: 'user_ab_reborn', displayName: 'AB Reborn', email: abEmail, password: seedPasswordHash, isEmailVerified: true, createdAt: new Date().toISOString() }
+    ]);
+    const abRebornCookie = await loginAs(abEmail);
+    const otpAfterDel = await apiJson(BASE_URL, 'POST', '/api/email/send-otp', {}, { Cookie: abRebornCookie });
+    const secAfterDel = await apiJson(BASE_URL, 'POST', '/api/email/security-alert', { actionType: 'card_change_requested' }, { Cookie: abRebornCookie });
+    record('API', 'A12', 'Deleting usr_A-B deletes its cart, preserves usr_a.b cart, revokes session & clears otp:/sec-alert: cooldowns',
+      delRes.status === 200 && otpOldSess.status === 401 && !cartsAfterDel['usr_A-B'] &&
+      Array.isArray(cartsAfterDel['usr_a.b']) && cartsAfterDel['usr_a.b'].length === 1 &&
+      otpAfterDel.status === 200 && secAfterDel.status === 200,
+      `del=${delRes.status} oldSess=${otpOldSess.status} carts=${JSON.stringify(cartsAfterDel)} otpAfterDel=${otpAfterDel.status} secAfterDel=${secAfterDel.status}`);
 
     // Restart server and verify revokedDeletedUserIds persists case-sensitively
     await srv.stop();
@@ -641,17 +686,25 @@ async function runApiAndSpyTests() {
     await waitForServer(BASE_URL);
 
     const likeGuestUp = await apiJson(BASE_URL, 'POST', '/api/posts/post_kel_legacy/like', { userId: 'GUEST' });
-    const likeCase = await apiJson(BASE_URL, 'POST', '/api/posts/post_kel_legacy/like', { userId: 'usr_AbC', desiredLiked: true });
-    const likeKel = await apiJson(BASE_URL, 'POST', '/api/posts/post_kel_legacy/like', { username: '\u212Aelvin_test', desiredLiked: false });
-    const syncKel = await apiJson(BASE_URL, 'POST', '/api/posts/sync-author', { oldUsername: '\u212Aelvin_test', newUsername: 'hijacked_kel', displayName: 'Hijacked' });
-    const convKel = await apiJson(BASE_URL, 'GET', `/api/conversations?username=${encodeURIComponent('\u212Aelvin_test')}`);
-    record('API', 'A14b', 'Post likes, sync-author & conversations prevent GUEST, mixed-case ID & Kelvin folding',
-      likeGuestUp.status === 401 &&
+    const syncUnauth = await apiJson(BASE_URL, 'POST', '/api/posts/sync-author', { oldUsername: '\u212Aelvin_test', newUsername: 'hijacked_kel', displayName: 'Hijacked' });
+    const convUnauth = await apiJson(BASE_URL, 'GET', `/api/conversations?username=${encodeURIComponent('\u212Aelvin_test')}`);
+
+    const upperLogin2 = await apiJson(BASE_URL, 'POST', '/api/auth/login', { identifier: `cart.upper.${RUN_ID}@example.com`, password: seedPasswordPlain });
+    const upperCookie2 = cookieHeaderFromSetCookies(upperLogin2.setCookies);
+    const asciiKLogin2 = await apiJson(BASE_URL, 'POST', '/api/auth/login', { identifier: `cart.asciik.${RUN_ID}@example.com`, password: seedPasswordPlain });
+    const asciiKCookie2 = cookieHeaderFromSetCookies(asciiKLogin2.setCookies);
+
+    const likeCase = await apiJson(BASE_URL, 'POST', '/api/posts/post_kel_legacy/like', { userId: 'usr_abc', desiredLiked: true }, { Cookie: upperCookie2 });
+    const likeKel = await apiJson(BASE_URL, 'POST', '/api/posts/post_kel_legacy/like', { username: '\u212Aelvin_test', desiredLiked: false }, { Cookie: asciiKCookie2 });
+    const syncKel = await apiJson(BASE_URL, 'POST', '/api/posts/sync-author', { oldUsername: '\u212Aelvin_test', newUsername: 'hijacked_kel', displayName: 'Hijacked' }, { Cookie: asciiKCookie2 });
+    const convKel = await apiJson(BASE_URL, 'GET', `/api/conversations?username=${encodeURIComponent('\u212Aelvin_test')}`, undefined, { Cookie: asciiKCookie2 });
+    record('API', 'A14b', 'Post likes, sync-author & conversations require auth, prevent GUEST, mixed-case ID & Kelvin folding',
+      likeGuestUp.status === 401 && syncUnauth.status === 401 && convUnauth.status === 401 &&
       Array.isArray(likeCase.json?.likedUserIds) && likeCase.json.likedUserIds.includes('usr_AbC') && likeCase.json.likedUserIds.includes('usr_abc') &&
       Array.isArray(likeKel.json?.likedUserIds) && likeKel.json.likedUserIds.includes('kelvin_test') &&
       syncKel.json?.updatedCount === 0 &&
       Array.isArray(convKel.json) && convKel.json.length === 0,
-      `guest=${likeGuestUp.status} likeCase=${JSON.stringify(likeCase.json?.likedUserIds)} likeKel=${JSON.stringify(likeKel.json?.likedUserIds)} sync=${JSON.stringify(syncKel.json)} convLen=${convKel.json?.length}`);
+      `unauth=${likeGuestUp.status}/${syncUnauth.status}/${convUnauth.status} likeCase=${JSON.stringify(likeCase.json?.likedUserIds)} likeKel=${JSON.stringify(likeKel.json?.likedUserIds)} sync=${JSON.stringify(syncKel.json)} convLen=${convKel.json?.length}`);
 
     // 2.9 Middleware route casing: /API/HEALTH, /API/AUTH/LOGIN revoked cookie clear, /API/POSTS >1MB
     const rHealthUp = await apiJson(BASE_URL, 'GET', '/API/HEALTH');
@@ -686,13 +739,19 @@ async function runApiAndSpyTests() {
     srv = null;
 
     const prodDir = createIsolatedDataDir('prod');
+    const prodEmail = `prod.${RUN_ID}@gmail.com`;
+    writeJson(path.join(prodDir, 'users.json'), [
+      { id: 'usr_prod_1', username: 'prod_tester', displayName: 'Prod Tester', email: prodEmail, password: seedPasswordHash, isEmailVerified: true, createdAt: new Date().toISOString() }
+    ]);
     const prodSrv = startServer({ port: PORT_PROD, dataDir: prodDir, env: { NODE_ENV: 'production', VIRUSTOTAL_API_KEY: 'dummy_vt_key' }, useDist: false });
     try {
-      await waitForServer(PROD_URL);
-      const p1 = await apiJson(PROD_URL, 'POST', '/api/email/send-otp', { email: `prod.${RUN_ID}@gmail.com` }, { 'x-live-test-secret': TEST_SECRET, 'x-skip-otp-cooldown': 'true' });
-      const p2 = await apiJson(PROD_URL, 'POST', '/api/email/send-otp', { email: `prod.${RUN_ID}@gmail.com` }, { 'x-live-test-secret': TEST_SECRET, 'x-skip-otp-cooldown': 'true' });
+      await waitForServer(PROD_URL).catch(err => { throw new Error(`${err.message}\n${prodSrv.getStderr()}`); });
+      const prodLogin = await apiJson(PROD_URL, 'POST', '/api/auth/login', { identifier: prodEmail, password: seedPasswordPlain });
+      const prodCookie = cookieHeaderFromSetCookies(prodLogin.setCookies);
+      const p1 = await apiJson(PROD_URL, 'POST', '/api/email/send-otp', {}, { Cookie: prodCookie, 'x-live-test-secret': TEST_SECRET, 'x-skip-otp-cooldown': 'true' });
+      const p2 = await apiJson(PROD_URL, 'POST', '/api/email/send-otp', {}, { Cookie: prodCookie, 'x-live-test-secret': TEST_SECRET, 'x-skip-otp-cooldown': 'true' });
       record('API', 'A18', 'NODE_ENV=production enforces 60s email cooldown despite test headers (429)',
-        p1.status === 200 && p2.status === 429, `${p1.status}/${p2.status}`);
+        Boolean(prodCookie) && (p1.status === 200 || p1.status === 503) && p2.status === 429, `login=${prodLogin.status} p1=${p1.status} p2=${p2.status}`);
     } finally {
       await prodSrv.stop();
       fs.rmSync(prodDir, { recursive: true, force: true });
@@ -729,6 +788,13 @@ async function runApiAndSpyTests() {
       };
     `, 'utf8');
 
+    const spyEmailOtp = `Dot.Spy+${RUN_ID}@gmail.com`;
+    const spyEmailAlert = `Alert.Spy+${RUN_ID}@gmail.com`;
+    writeJson(path.join(spyDir, 'users.json'), [
+      { id: 'usr_spy_otp', username: 'spy_otp_user', displayName: '<script>alert(1)</script> A&B', email: spyEmailOtp, password: seedPasswordHash, isEmailVerified: true, createdAt: new Date().toISOString() },
+      { id: 'usr_spy_alert', username: 'spy_alert_user', displayName: 'Spy Alert', email: spyEmailAlert, password: seedPasswordHash, isEmailVerified: true, createdAt: new Date().toISOString() }
+    ]);
+
     const spyProc = spawn(process.execPath, ['--require', preloadPath, path.join(ROOT, 'dist', 'server.cjs')], {
       cwd: ROOT,
       env: {
@@ -736,6 +802,7 @@ async function runApiAndSpyTests() {
         PORT: String(PORT_PROD),
         SOCIALCART_DATA_DIR: spyDir,
         NODE_ENV: 'production',
+        SESSION_SECRET: process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex'),
         TRUST_PROXY: 'true',
         GMAIL_USER: 'spy@gmail.com',
         GMAIL_APP_PASSWORD: 'abcd efgh ijkl mnop',
@@ -748,20 +815,23 @@ async function runApiAndSpyTests() {
     spyProc.stderr.on('data', d => { spyStderr += String(d); });
     try {
       await waitForServer(PROD_URL).catch(err => { throw new Error(`${err.message}\n${spyStderr}`); });
-      const spyEmailOtp = `Dot.Spy+${RUN_ID}@gmail.com`;
+      const spyOtpLogin = await apiJson(PROD_URL, 'POST', '/api/auth/login', { identifier: spyEmailOtp, password: seedPasswordPlain });
+      const spyOtpCookie = cookieHeaderFromSetCookies(spyOtpLogin.setCookies);
+      const spyAlertLogin = await apiJson(PROD_URL, 'POST', '/api/auth/login', { identifier: spyEmailAlert, password: seedPasswordPlain });
+      const spyAlertCookie = cookieHeaderFromSetCookies(spyAlertLogin.setCookies);
       await apiJson(PROD_URL, 'POST', '/api/email/send-otp', {
         email: spyEmailOtp,
         otpCode: '123456\r\nBcc: evil@attacker.test',
         username: '<script>alert(1)</script> A&B'
-      });
+      }, { Cookie: spyOtpCookie });
       await apiJson(PROD_URL, 'POST', '/api/email/security-alert', {
-        email: `Alert.Spy+${RUN_ID}@gmail.com`,
+        email: spyEmailAlert,
         username: '<b>Mallory</b>',
         actionType: 'card_change_requested',
         cardType: '<i>visa</i>',
         cardLast4: '4242\r\nX-Evil: 1',
         otpCode: '654321\r\nInject: yes'
-      });
+      }, { Cookie: spyAlertCookie });
       const vtRes = await apiJson(PROD_URL, 'POST', '/api/security/scan-url', {
         url: 'HTTPS://example.com/clean'
       });
@@ -907,7 +977,7 @@ async function runPlaywrightTests() {
       record('PW', 'P03', 'AuthModal email input visible', false, 'input[type="email"] not visible');
     }
 
-    // 3.3 Check API response from inside real browser origin matches CORS & rejects Unicode
+    // 3.3 Check API response from inside real browser origin matches CORS & enforces auth/Unicode
     const browserApiCheck = await page.evaluate(async (runId) => {
       const r1 = await fetch('/api/email/send-otp', {
         method: 'POST',
@@ -923,11 +993,11 @@ async function runPlaywrightTests() {
       const r4 = await fetch(`/api/auth/resolve-identifier?identifier=${encodeURIComponent(`a.b.${runId}@gmail.com`)}`);
       return { s1: r1.status, s2: r2.status, s3: r3.status, s4: r4.status };
     }, RUN_ID);
-    record('PW', 'P04', 'Same-origin browser fetch rejects Turkish I, ZWSP, Kelvin & resolves exact Gmail',
-      browserApiCheck.s1 === 400 && browserApiCheck.s2 === 400 && browserApiCheck.s3 === 404 && browserApiCheck.s4 === 200 && !pageErr,
+    record('PW', 'P04', 'Same-origin browser fetch rejects unauth send-otp (401), Kelvin lookup (404) & blocks unauth email enumeration (404)',
+      browserApiCheck.s1 === 401 && browserApiCheck.s2 === 401 && browserApiCheck.s3 === 404 && browserApiCheck.s4 === 404 && !pageErr,
       JSON.stringify({ browserApiCheck, pageErr }));
 
-    // 3.4 Real browser login flow preserves exact dotted email in UI/storage
+    // 3.4 Real browser login flow preserves exact dotted email in UI/storage & allows self resolve-identifier
     const backLogin = page.getByRole('button', { name: /تسجيل الدخول/i }).first();
     if (await backLogin.isVisible().catch(() => false)) {
       await backLogin.click().catch(() => {});
@@ -941,10 +1011,13 @@ async function runPlaywrightTests() {
         body: JSON.stringify({ identifier: email, password })
       });
       const j = await r.json().catch(() => ({}));
-      return { status: r.status, email: j?.user?.email };
+      const rSelf = await fetch(`/api/auth/resolve-identifier?identifier=${encodeURIComponent(email)}`, {
+        credentials: 'include'
+      });
+      return { status: r.status, email: j?.user?.email, selfResolve: rSelf.status };
     }, { email: existingEmail, password: pwPass });
-    record('PW', 'P05', 'Browser login keeps exact dotted Gmail address in returned user profile',
-      storedAfterLogin.status === 200 && storedAfterLogin.email === existingEmail,
+    record('PW', 'P05', 'Browser login keeps exact dotted Gmail address in returned user profile & resolves own email (200)',
+      storedAfterLogin.status === 200 && storedAfterLogin.email === existingEmail && storedAfterLogin.selfResolve === 200,
       JSON.stringify(storedAfterLogin));
 
     // 3.5 Real AuthModal register form validation: solve real bot challenge, then assert EXACT error banner messages

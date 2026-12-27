@@ -1,14 +1,32 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { chromium } from 'playwright';
 
-const BASE_URL = process.env.BASE_URL || 'http://127.0.0.1:3000';
-const DATA_DIR = path.join(process.cwd(), 'data');
+const PORT = Number(process.env.PORT) || 3000;
+const BASE_URL = process.env.BASE_URL || `http://127.0.0.1:${PORT}`;
+const START_SERVER = process.env.START_SERVER === '1';
+const TEMP_DATA_DIR = START_SERVER ? fs.mkdtempSync(path.join(os.tmpdir(), 'socialcart-idem-audit-')) : null;
+const DATA_DIR = TEMP_DATA_DIR || path.join(process.cwd(), 'data');
 const AUTH_STATE_FILE = path.join(DATA_DIR, 'auth_security_state.json');
 const CART_VERSIONS_FILE = path.join(DATA_DIR, 'cart_versions.json');
 const RUN_ID = `${Date.now().toString().slice(-6)}${crypto.randomBytes(2).toString('hex')}`;
 const CHROME_PATH = '/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell';
+let serverProc = null;
+
+async function waitForServer(url, timeoutMs = 20000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const r = await fetch(`${url}/api/health`);
+      if (r.ok) return;
+    } catch {}
+    await new Promise(r => setTimeout(r, 250));
+  }
+  throw new Error(`Server not ready at ${url}`);
+}
 
 const results = [];
 function record(category, id, ok, name, detail = '') {
@@ -107,6 +125,20 @@ async function registerUser(tag, password = `Idem#${RUN_ID}!A`) {
 }
 
 async function run() {
+  if (START_SERVER) {
+    serverProc = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], {
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        PORT: String(PORT),
+        SOCIALCART_DATA_DIR: TEMP_DATA_DIR,
+        SESSION_SECRET: process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex'),
+        GLOBAL_RATE_LIMIT_MAX_REQUESTS: process.env.GLOBAL_RATE_LIMIT_MAX_REQUESTS || '5000'
+      },
+      stdio: 'pipe'
+    });
+    await waitForServer(BASE_URL);
+  }
   const healthRes = await api('GET', '/api/health');
   const integrations = healthRes.json?.integrations || {};
   console.log('Health integrations:', integrations);
@@ -540,6 +572,13 @@ async function run() {
       for (const uid of testUserIds) delete cvs[uid];
       fs.writeFileSync(CART_VERSIONS_FILE, JSON.stringify(cvs, null, 2));
     } catch {}
+    if (serverProc) {
+      serverProc.kill('SIGTERM');
+      serverProc = null;
+    }
+    if (TEMP_DATA_DIR) {
+      try { fs.rmSync(TEMP_DATA_DIR, { recursive: true, force: true }); } catch {}
+    }
   }
 
   const passed = results.filter(r => r.status === 'PASS').length;

@@ -9,7 +9,7 @@ jobs:
   e2e:
     name: Typecheck, Build & Social Sync E2E
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -58,3 +58,26 @@ jobs:
           DEL_E2E_PORT: "3250"
           GLOBAL_RATE_LIMIT_MAX_REQUESTS: "5000"
         run: npm run test:account-deletion
+
+      - name: Run Image WebP/AVIF Unit & API Security suite (isolated temp data dir)
+        run: npm run test:images
+
+      - name: Run Image WebP/AVIF Playwright E2E suite (isolated temp data dir)
+        env:
+          IMAGE_E2E_PORT: "3205"
+          DEV_VITE_URL: "http://127.0.0.1:3999"
+        run: npm run test:images:e2e
+
+      - name: Run API & Playwright Idempotency Audit suite (isolated temp data dir)
+        env:
+          START_SERVER: "1"
+          PORT: "3105"
+          GLOBAL_RATE_LIMIT_MAX_REQUESTS: "5000"
+        run: npm run test:idempotency
+
+      - name: Run Unicode, Email/Username & Playwright Security suite (isolated temp data dirs)
+        env:
+          UNICODE_TEST_PORT: "3291"
+          UNICODE_PROD_PORT: "3292"
+        run: npm run test:unicode
+

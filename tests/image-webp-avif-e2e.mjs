@@ -666,15 +666,34 @@ async function main() {
     // ------------------------------------------------------------------
     // 6. Vite dev server serves .avif with Content-Type: image/avif
     // ------------------------------------------------------------------
+    let tempViteServer = null;
     try {
       fs.mkdirSync(path.dirname(tempAvifPublicPath), { recursive: true });
       fs.writeFileSync(tempAvifPublicPath, Buffer.from('\x00\x00\x00\x1cftypavif\x00\x00\x00\x00avifmif1', 'binary'));
-      const avifRes = await fetch(`${DEV_VITE_URL}/assets/aistudio/__tmp_e2e_avif_test.avif`);
+      let targetViteUrl = DEV_VITE_URL;
+      let avifRes = null;
+      try {
+        avifRes = await fetch(`${targetViteUrl}/assets/aistudio/__tmp_e2e_avif_test.avif`);
+      } catch {
+        const { createServer: createViteServer } = await import('vite');
+        tempViteServer = await createViteServer({
+          server: { port: 0, host: '127.0.0.1', strictPort: false },
+          logLevel: 'silent'
+        });
+        await tempViteServer.listen();
+        const addr = tempViteServer.httpServer?.address();
+        const vitePort = typeof addr === 'object' && addr ? addr.port : 0;
+        targetViteUrl = `http://127.0.0.1:${vitePort}`;
+        avifRes = await fetch(`${targetViteUrl}/assets/aistudio/__tmp_e2e_avif_test.avif`);
+      }
       const ct = avifRes.headers.get('content-type') || '';
       check('vite: serves .avif with Content-Type: image/avif',
         avifRes.status === 200 && ct.toLowerCase().includes('image/avif'),
         `status=${avifRes.status} content-type=${ct}`);
     } finally {
+      if (tempViteServer) {
+        try { await tempViteServer.close(); } catch {}
+      }
       try { fs.rmSync(tempAvifPublicPath, { force: true }); } catch {}
     }
 
