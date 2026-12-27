@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { build as esbuildBuild } from 'esbuild';
 import { chromium } from 'playwright';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -122,6 +123,386 @@ async function registerUser(tag, password = `Idem#${RUN_ID}!A`) {
   const verRes = await api('POST', '/api/auth/register-verify', { email, otpCode: otp });
   if (!verRes.json?.user?.id) throw new Error(`register-verify failed: ${JSON.stringify(verRes.json)}`);
   return { user: verRes.json.user, cookie: verRes.cookie, email, username, password, otp };
+}
+
+async function runEmulatedIntegrations({ record, RUN_ID }) {
+  const ROOT = process.cwd();
+  const distServer = path.join(ROOT, 'dist', 'server.cjs');
+  const emuDir = fs.mkdtempSync(path.join(os.tmpdir(), 'socialcart-idem-emu-'));
+  const emuPort = Number(process.env.IDEM_EMU_PORT) || 3315;
+  const emuUrl = `http://127.0.0.1:${emuPort}`;
+  const emuLogPath = path.join(emuDir, 'emu.jsonl');
+  const preloadPath = path.join(emuDir, 'preload.cjs');
+  const fbBundlePath = path.join(emuDir, 'data-service-emu.mjs');
+
+  const emuPass = 'Emu#Pass!2026';
+  const salt = crypto.randomBytes(16).toString('hex');
+  const pwHash = `scrypt$${salt}$${crypto.scryptSync(emuPass, salt, 32).toString('hex')}`;
+
+  const writeJson = (name, data) => fs.writeFileSync(path.join(emuDir, name), JSON.stringify(data, null, 2), 'utf8');
+  for (const f of ['orders.json', 'conversations.json', 'posts.json', 'revoked_users.json']) writeJson(f, []);
+  for (const f of ['carts.json', 'cart_versions.json', 'sessions.json', 'revoked_tokens.json']) writeJson(f, {});
+  writeJson('auth_security_state.json', {
+    throttles: {}, otpRates: {}, pendingEmailChanges: {}, pendingVerifyOtps: {},
+    pendingResetOtps: {}, pendingDeleteOtps: {}, pendingRegistrations: {}, retiredEmails: {},
+    botQuarantine: {}, botStrikes: {}, botVerifyFails: {}, handshakes: {}, botChallenges: {}, botTokens: {}
+  });
+  const stripeEmail = `emu.stripe.${RUN_ID}@example.com`;
+  const mailOkEmail = `emu.mail.ok.${RUN_ID}@example.com`;
+  const mailFailEmail = `emu.mail.fail.${RUN_ID}@example.com`;
+  writeJson('users.json', [
+    { id: 'usr_emu_stripe', username: 'emu_stripe', displayName: 'Emu Stripe', email: stripeEmail, password: pwHash, isEmailVerified: true, createdAt: new Date().toISOString() },
+    { id: 'usr_emu_mail_ok', username: 'emu_mail_ok', displayName: 'Emu Mail OK', email: mailOkEmail, password: pwHash, isEmailVerified: true, createdAt: new Date().toISOString() },
+    { id: 'usr_emu_mail_fail', username: 'emu_mail_fail', displayName: 'Emu Mail Fail', email: mailFailEmail, password: pwHash, isEmailVerified: true, createdAt: new Date().toISOString() }
+  ]);
+  writeJson('products.json', [
+    { id: 'prod_emu_1', sellerId: 'usr_emu_seller', title: 'Emu Item 1', price: 25, stock: 10 },
+    { id: 'prod_emu_2', sellerId: 'usr_emu_seller', title: 'Emu Item 2', price: 40, stock: 10 }
+  ]);
+
+  let emuProc = null;
+  try {
+    // 1. Preload spy for dist/server.cjs (intercepts Stripe, Nodemailer, and VirusTotal v3 fetch)
+    fs.writeFileSync(preloadPath, `
+      const fs = require('fs');
+      const Module = require('module');
+      const crypto = require('crypto');
+      const logFile = process.env.IDEM_EMU_LOG;
+      const append = (obj) => fs.appendFileSync(logFile, JSON.stringify(obj) + '\\n', 'utf8');
+      const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+      const stripeByIdemKey = new Map();
+
+      class FakeStripe {
+        constructor(_key) {
+          this.paymentIntents = {
+            create: async (params, opts = {}) => {
+              await sleep(80);
+              const idemKey = opts.idempotencyKey || '';
+              if (idemKey && stripeByIdemKey.has(idemKey)) {
+                return stripeByIdemKey.get(idemKey);
+              }
+              const tag = crypto.randomBytes(4).toString('hex');
+              const pi = {
+                id: 'pi_emu_' + tag,
+                client_secret: 'pi_emu_' + tag + '_secret',
+                amount: params.amount,
+                currency: params.currency || 'usd',
+                status: 'succeeded'
+              };
+              if (idemKey) stripeByIdemKey.set(idemKey, pi);
+              append({ kind: 'stripe', amount: params.amount, confirm: Boolean(params.confirm), idempotencyKey: idemKey, piId: pi.id });
+              return pi;
+            }
+          };
+        }
+      }
+      FakeStripe.default = FakeStripe;
+
+      const origLoad = Module._load;
+      Module._load = function (request, parent, isMain) {
+        if (request === 'stripe') return FakeStripe;
+        const loaded = origLoad.apply(this, arguments);
+        if (request === 'nodemailer' && loaded && typeof loaded.createTransport === 'function' && !loaded.__emuPatched) {
+          loaded.__emuPatched = true;
+          loaded.createTransport = () => ({
+            sendMail: async (opts) => {
+              const to = String(opts.to || '');
+              append({ kind: 'mail', to, subject: opts.subject });
+              if (to.includes('.fail.')) {
+                throw new Error('EMU_SMTP_TRANSIENT_503');
+              }
+              return { messageId: 'emu-msg-' + Date.now() };
+            }
+          });
+        }
+        return loaded;
+      };
+
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = async (url, init) => {
+        const u = String(url || '');
+        if (u.includes('virustotal.com/api/v3/urls/')) {
+          await sleep(120);
+          const encoded = u.split('/api/v3/urls/')[1]?.split('?')[0] || '';
+          let decoded = '';
+          try { decoded = Buffer.from(encoded.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8'); } catch {}
+          append({ kind: 'vt', url: u, decoded });
+          if (decoded.includes('vt-error-emu')) {
+            return new Response(JSON.stringify({ error: { message: 'Internal error' } }), { status: 500, headers: { 'Content-Type': 'application/json' } });
+          }
+          const malicious = decoded.includes('malware-emu') ? 3 : 0;
+          return new Response(JSON.stringify({
+            data: { attributes: { last_analysis_stats: { harmless: 55, undetected: 10, malicious, suspicious: 0 } } }
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return origFetch(url, init);
+      };
+    `, 'utf8');
+
+    const readLogs = () => fs.existsSync(emuLogPath)
+      ? fs.readFileSync(emuLogPath, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l))
+      : [];
+
+    if (!fs.existsSync(distServer)) {
+      record('API', 'A20', false, 'Stripe emulated test requires dist/server.cjs (run npm run build)', 'dist/server.cjs missing');
+      record('API', 'A21', false, 'VirusTotal emulated test requires dist/server.cjs', 'dist/server.cjs missing');
+      record('API', 'A22', false, 'SMTP emulated test requires dist/server.cjs', 'dist/server.cjs missing');
+    } else {
+      emuProc = spawn(process.execPath, ['--require', preloadPath, distServer], {
+        cwd: ROOT,
+        env: {
+          ...process.env,
+          PORT: String(emuPort),
+          SOCIALCART_DATA_DIR: emuDir,
+          NODE_ENV: 'production',
+          SESSION_SECRET: crypto.randomBytes(32).toString('hex'),
+          TRUST_PROXY: 'true',
+          GLOBAL_RATE_LIMIT_MAX_REQUESTS: '5000',
+          STRIPE_SECRET_KEY: 'sk_test_emu_0000000000000000000000',
+          VIRUSTOTAL_API_KEY: 'vt_emu_0000000000000000000000',
+          GMAIL_USER: 'emu@gmail.com',
+          GMAIL_APP_PASSWORD: 'emu1 emu2 emu3 emu4',
+          IDEM_EMU_LOG: emuLogPath
+        },
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
+      let emuStderr = '';
+      emuProc.stderr.on('data', d => { emuStderr += String(d); });
+      await waitForServer(emuUrl).catch(err => { throw new Error(`Emulated server failed: ${err.message}\n${emuStderr}`); });
+
+      const emuApi = async (method, reqPath, body, headers = {}) => {
+        const res = await fetch(`${emuUrl}${reqPath}`, {
+          method,
+          headers: { ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...headers },
+          body: body !== undefined ? JSON.stringify(body) : undefined
+        });
+        const text = await res.text();
+        let json = null;
+        try { json = JSON.parse(text); } catch {}
+        const setCookies = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : (res.headers.get('set-cookie') ? [res.headers.get('set-cookie')] : []);
+        const cookie = setCookies.map(c => c.split(';')[0].trim()).filter(kv => kv.includes('=') && !kv.endsWith('=')).join('; ');
+        return { status: res.status, json, text, cookie };
+      };
+
+      const emuLogin = async (email) => (await emuApi('POST', '/api/auth/login', { identifier: email, password: emuPass })).cookie;
+
+      // A20: Stripe create-intent & verify-and-charge (idempotency, cartHash 409, in-flight lock, 0002 decline)
+      const sCookie = await emuLogin(stripeEmail);
+      const cart1 = [{ product: { id: 'prod_emu_1' }, quantity: 1 }];
+      const cart2 = [{ product: { id: 'prod_emu_2' }, quantity: 2 }];
+      const intentKey = `ik_int_${RUN_ID}`;
+      const [piConc1, piConc2] = await Promise.all([
+        emuApi('POST', '/api/payment/create-intent', { items: cart1, currency: 'usd' }, { Cookie: sCookie, 'Idempotency-Key': intentKey }),
+        emuApi('POST', '/api/payment/create-intent', { items: cart1, currency: 'usd' }, { Cookie: sCookie, 'Idempotency-Key': intentKey })
+      ]);
+      const piWinner = [piConc1, piConc2].find(r => r.status === 200);
+      const piReplay = await emuApi('POST', '/api/payment/create-intent', { items: cart1, currency: 'usd' }, { Cookie: sCookie, 'Idempotency-Key': intentKey });
+      const piMismatch = await emuApi('POST', '/api/payment/create-intent', { items: cart2, currency: 'usd' }, { Cookie: sCookie, 'Idempotency-Key': intentKey });
+
+      const chargeKey = `ik_chg_${RUN_ID}`;
+      const ch1 = await emuApi('POST', '/api/payment/verify-and-charge', { items: cart2 }, { Cookie: sCookie, 'Idempotency-Key': chargeKey });
+      const ch2 = await emuApi('POST', '/api/payment/verify-and-charge', { items: cart2 }, { Cookie: sCookie, 'Idempotency-Key': chargeKey });
+      const chMismatch = await emuApi('POST', '/api/payment/verify-and-charge', { items: cart1 }, { Cookie: sCookie, 'Idempotency-Key': chargeKey });
+      const chDecline = await emuApi('POST', '/api/payment/verify-and-charge', { items: cart1, cardNumber: '4242424242420002' }, { Cookie: sCookie, 'Idempotency-Key': `ik_dec_${RUN_ID}` });
+
+      const stripeCalls = readLogs().filter(x => x.kind === 'stripe');
+      const intentCalls = stripeCalls.filter(x => !x.confirm);
+      const chargeCalls = stripeCalls.filter(x => x.confirm);
+      const a20Ok = Boolean(
+        sCookie && piWinner && [piConc1.status, piConc2.status].sort().join(',') === '200,409' &&
+        piReplay.status === 200 && piReplay.json?.id === piWinner.json?.id &&
+        piMismatch.status === 409 &&
+        ch1.status === 200 && ch2.status === 200 && ch1.json?.transactionId === ch2.json?.transactionId &&
+        chMismatch.status === 409 && chDecline.status === 402 &&
+        intentCalls.length === 1 && chargeCalls.length === 1 && chargeCalls[0].amount === 8000
+      );
+      record('API', 'A20', a20Ok,
+        'Stripe create-intent & verify-and-charge (emulated real code: 409 in-flight, replay dedup, cartHash 409, 0002 decline)',
+        `piConc=${piConc1.status}/${piConc2.status} piReplay=${piReplay.status} piMismatch=${piMismatch.status} ch=${ch1.status}/${ch2.status} chMismatch=${chMismatch.status} chDec=${chDecline.status} calls=int:${intentCalls.length}/chg:${chargeCalls.length}/amt:${chargeCalls[0]?.amount}`);
+
+      // A21: VirusTotal v3 concurrent in-flight dedup, cache hit, malicious block & 503 fail-closed
+      const vtCleanUrl = `https://example.com/emu-clean-${RUN_ID}`;
+      const [vt1, vt2, vt3] = await Promise.all([
+        emuApi('POST', '/api/security/scan-url', { url: vtCleanUrl }),
+        emuApi('POST', '/api/security/scan-url', { url: vtCleanUrl }),
+        emuApi('POST', '/api/security/scan-url', { url: vtCleanUrl })
+      ]);
+      const vt4 = await emuApi('POST', '/api/security/scan-url', { url: vtCleanUrl });
+      const vtBad = await emuApi('POST', '/api/security/scan-url', { url: `https://example.com/malware-emu-${RUN_ID}` });
+      const vtErr = await emuApi('POST', '/api/security/scan-url', { url: `https://example.com/vt-error-emu-${RUN_ID}` });
+      const vtCalls = readLogs().filter(x => x.kind === 'vt');
+      const vtCleanCalls = vtCalls.filter(x => x.decoded === vtCleanUrl);
+      const a21Ok = Boolean(
+        vt1.status === 200 && vt2.status === 200 && vt3.status === 200 && vt4.status === 200 &&
+        vt1.json?.isSafe === true && vt4.json?.scannedBy?.includes('VirusTotal') &&
+        vtCleanCalls.length === 1 &&
+        vtBad.status === 200 && vtBad.json?.isSafe === false &&
+        vtErr.status === 503 && vtErr.json?.isSafe === false
+      );
+      record('API', 'A21', a21Ok,
+        'VirusTotal v3 scan-url (emulated real code: concurrent dedup, cache hit, malicious block, 503 fail-closed)',
+        `cleanStatuses=${vt1.status}/${vt2.status}/${vt3.status}/${vt4.status} cleanCalls=${vtCleanCalls.length} bad=${vtBad.status}/${vtBad.json?.isSafe} err=${vtErr.status}/${vtErr.json?.isSafe}`);
+
+      // A22: Gmail SMTP delivery + 429 cooldown + transient SMTP error cooldown rollback
+      const mOkCookie = await emuLogin(mailOkEmail);
+      const mOk1 = await emuApi('POST', '/api/email/send-otp', {}, { Cookie: mOkCookie });
+      const mOk2 = await emuApi('POST', '/api/email/send-otp', {}, { Cookie: mOkCookie });
+      const mFailCookie = await emuLogin(mailFailEmail);
+      const mFail1 = await emuApi('POST', '/api/email/send-otp', {}, { Cookie: mFailCookie });
+      const mFail2 = await emuApi('POST', '/api/email/send-otp', {}, { Cookie: mFailCookie });
+      const mailCalls = readLogs().filter(x => x.kind === 'mail' && String(x.subject || '').includes('رمز التحقق'));
+      const okCalls = mailCalls.filter(x => x.to === mailOkEmail);
+      const failCalls = mailCalls.filter(x => x.to === mailFailEmail);
+      const a22Ok = Boolean(
+        mOk1.status === 200 && mOk1.json?.deliveryStatus === 'sent' && mOk2.status === 429 && okCalls.length === 1 &&
+        mFail1.status === 200 && mFail1.json?.success === false && mFail1.json?.deliveryStatus === 'gmail_error' &&
+        mFail2.status !== 429 && failCalls.length >= 2 && failCalls.length % 2 === 0
+      );
+      record('API', 'A22', a22Ok,
+        'Gmail SMTP send-otp (emulated real code: sent + 429 cooldown + transient error cooldown rollback)',
+        `ok=${mOk1.status}(${mOk1.json?.deliveryStatus})/${mOk2.status} okCalls=${okCalls.length} fail=${mFail1.status}(${mFail1.json?.deliveryStatus})/${mFail2.status} failCalls=${failCalls.length}`);
+    }
+
+    // A23: Real src/services/dataService.ts Firestore runTransaction tests via esbuild virtual stubs
+    const storePlugin = {
+      name: 'firestore-emu-stub',
+      setup(build) {
+        build.onResolve({ filter: /^firebase\/firestore$/ }, () => ({ path: 'virtual:firestore', namespace: 'emu' }));
+        build.onResolve({ filter: /^\.\.\/lib\/firebase$/ }, () => ({ path: 'virtual:firebase', namespace: 'emu' }));
+        build.onLoad({ filter: /^virtual:firebase$/, namespace: 'emu' }, () => ({
+          contents: `export const db = globalThis.__EMU_DB;`,
+          loader: 'js'
+        }));
+        build.onLoad({ filter: /^virtual:firestore$/, namespace: 'emu' }, () => ({
+          contents: `
+            const store = () => globalThis.__EMU_STORE;
+            const clone = (v) => v === undefined ? undefined : JSON.parse(JSON.stringify(v));
+            export const collection = (_db, col) => ({ col });
+            export const doc = (_db, col, id) => ({ path: col + '/' + id });
+            export const getDocs = async () => ({ docs: [] });
+            export const getDoc = async (ref) => {
+              const d = store().docs.get(ref.path);
+              return { exists: () => Boolean(d), data: () => clone(d) };
+            };
+            export const setDoc = async (ref, data) => { store().docs.set(ref.path, clone(data)); };
+            export const updateDoc = async (ref, patch) => {
+              const prev = store().docs.get(ref.path) || {};
+              store().docs.set(ref.path, { ...clone(prev), ...clone(patch) });
+            };
+            export const deleteDoc = async (ref) => { store().docs.delete(ref.path); };
+            export const query = (x) => x;
+            export const where = () => ({});
+            export const onSnapshot = () => () => {};
+            export const arrayUnion = (...items) => ({ __arrayUnion: items });
+            export const runTransaction = async (_db, fn) => {
+              store().txCount += 1;
+              const pending = [];
+              const tx = {
+                get: async (ref) => {
+                  const d = store().docs.get(ref.path);
+                  return { exists: () => Boolean(d), data: () => clone(d) };
+                },
+                set: (ref, data) => { pending.push({ op: 'set', path: ref.path, data: clone(data) }); },
+                update: (ref, patch) => { pending.push({ op: 'update', path: ref.path, patch: clone(patch) }); }
+              };
+              const res = await fn(tx);
+              for (const w of pending) {
+                store().txWrites += 1;
+                if (w.op === 'set') store().docs.set(w.path, w.data);
+                else store().docs.set(w.path, { ...(store().docs.get(w.path) || {}), ...w.patch });
+              }
+              return res;
+            };
+          `,
+          loader: 'js'
+        }));
+      }
+    };
+
+    await esbuildBuild({
+      entryPoints: [path.join(ROOT, 'src/services/dataService.ts')],
+      bundle: true,
+      format: 'esm',
+      platform: 'node',
+      outfile: fbBundlePath,
+      plugins: [storePlugin],
+      define: {
+        'import.meta.env.VITE_FIREBASE_API_KEY': JSON.stringify('AIzaSyEmuTestKey00000000000000000000')
+      },
+      logLevel: 'silent'
+    });
+
+    const origFetch = globalThis.fetch;
+    const origWindow = globalThis.window;
+    globalThis.__EMU_DB = { __emu: true };
+    globalThis.__EMU_STORE = { docs: new Map(), txCount: 0, txWrites: 0 };
+    globalThis.window = { dispatchEvent: () => true, addEventListener: () => {}, removeEventListener: () => {} };
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+
+    try {
+      const ds = await import(`file://${fbBundlePath}?t=${Date.now()}`);
+      const emuStore = globalThis.__EMU_STORE;
+
+      // 1. deleteRemoteComment idempotency
+      emuStore.docs.set('posts/p1', { id: 'p1', comments: [{ id: 'c1', text: 'hi' }, { id: 'c2', text: 'keep' }] });
+      const w0 = emuStore.txWrites;
+      await ds.deleteRemoteComment('p1', 'c1', { userId: 'u1', username: 'u1' });
+      const w1 = emuStore.txWrites;
+      await ds.deleteRemoteComment('p1', 'c1', { userId: 'u1', username: 'u1' });
+      const w2 = emuStore.txWrites;
+      const postAfterDel = emuStore.docs.get('posts/p1');
+      const delOk = postAfterDel.comments.length === 1 && postAfterDel.comments[0].id === 'c2' && w1 === w0 + 1 && w2 === w1;
+
+      // 2. sendRemoteMessage dedup + deleted-participant 403 block
+      emuStore.docs.set('conversations/cv1', { id: 'cv1', messages: [], unreadCountBy: {}, unreadCountById: {} });
+      const msg = { id: 'm1', senderId: 'u1', text: 'hello', createdAt: new Date().toISOString(), readBy: [], readByIds: [] };
+      const wm0 = emuStore.txWrites;
+      const sm1 = await ds.sendRemoteMessage('cv1', msg, { u2: 1 }, undefined, { u2: 1 });
+      const wm1 = emuStore.txWrites;
+      const sm2 = await ds.sendRemoteMessage('cv1', msg, { u2: 2 }, undefined, { u2: 2 });
+      const wm2 = emuStore.txWrites;
+      emuStore.docs.set('conversations/cv_del', { id: 'cv_del', creatorDeleted: true, messages: [], unreadCountBy: { u2: 1 }, unreadCountById: { u2: 1 } });
+      const smBlocked = await ds.sendRemoteMessage('cv_del', { ...msg, id: 'm2' }, { u2: 2 }, undefined, { u2: 2 });
+      const cv1After = emuStore.docs.get('conversations/cv1');
+      const sendOk = sm1.ok && sm2.ok && cv1After.messages.length === 1 && wm1 === wm0 + 1 && wm2 === wm1 &&
+        smBlocked.ok === false && smBlocked.status === 403 && smBlocked.error === 'CONVERSATION_PARTICIPANT_DELETED';
+
+      // 3. markRemoteConversationRead idempotency
+      const wr0 = emuStore.txWrites;
+      await ds.markRemoteConversationRead('cv1', 'u2', 'u2');
+      const wr1 = emuStore.txWrites;
+      await ds.markRemoteConversationRead('cv1', 'u2', 'u2');
+      const wr2 = emuStore.txWrites;
+      const cv1Read = emuStore.docs.get('conversations/cv1');
+      const readOk = cv1Read.unreadCountById.u2 === 0 && cv1Read.messages[0].readByIds.filter(x => x === 'u2').length === 1 &&
+        wr1 === wr0 + 1 && wr2 === wr1;
+
+      // 4. markRemoteConversationUnread (preserves legacy unreadCountBy on deleted conv)
+      await ds.markRemoteConversationUnread('cv1', 'u2', 3, 'u2');
+      await ds.markRemoteConversationUnread('cv_del', 'u2', 2, 'u2');
+      const cv1Unread = emuStore.docs.get('conversations/cv1');
+      const cvDelUnread = emuStore.docs.get('conversations/cv_del');
+      const unreadOk = cv1Unread.unreadCountById.u2 === 3 && cvDelUnread.unreadCountById.u2 === 2 && cvDelUnread.unreadCountBy.u2 === 1;
+
+      record('API', 'A23', Boolean(ds.isFirebaseReady() && delOk && sendOk && readOk && unreadOk),
+        'Firestore runTransaction (real dataService.ts: deleteComment, sendMessage dedup/403, markRead, markUnread)',
+        `ready=${ds.isFirebaseReady()} del=${delOk} send=${sendOk} read=${readOk} unread=${unreadOk}`);
+    } finally {
+      globalThis.fetch = origFetch;
+      globalThis.window = origWindow;
+      delete globalThis.__EMU_DB;
+      delete globalThis.__EMU_STORE;
+    }
+  } finally {
+    if (emuProc && emuProc.exitCode === null) {
+      emuProc.kill('SIGTERM');
+      await new Promise(resolve => {
+        const t = setTimeout(() => { try { emuProc.kill('SIGKILL'); } catch {} resolve(); }, 3000);
+        emuProc.once('exit', () => { clearTimeout(t); resolve(); });
+      });
+    }
+    try { fs.rmSync(emuDir, { recursive: true, force: true }); } catch {}
+  }
 }
 
 async function run() {
@@ -392,19 +773,10 @@ async function run() {
       'webauthn-challenge reuses challenge within 5s window',
       `wa1=${wa1.status}, wa2=${wa2.status}, same=${wa1.json?.challenge === wa2.json?.challenge}`);
 
-    // A20: Disabled integrations reported transparently
-    if (!integrations.stripe) {
-      skip('API', 'A20', 'Stripe payment create-intent & verify-and-charge (live idempotency/cartHash/cross-key)', 'stripe: false in /api/health');
-    }
-    if (!integrations.virustotal) {
-      skip('API', 'A21', 'VirusTotal live cloud scan dedup', 'virustotal: false in /api/health');
-    }
-    if (!integrations.gmail) {
-      skip('API', 'A22', 'Real SMTP email delivery & SMTP error rollback (use x-simulate-smtp-failure in auth-security-full.mjs)', 'gmail: false in /api/health');
-    }
-    if (!integrations.firebase) {
-      skip('API', 'A23', 'Firestore runTransaction tests (sendRemoteMessage, markRemoteConversationRead, markRemoteConversationUnread, deleteRemoteComment)', 'firebase: false in /api/health');
-    }
+    // A20-A23: Emulated real-code tests (ZERO app code changes, ZERO backdoor headers)
+    // Spawns dist/server.cjs with --require preload to intercept Stripe, VirusTotal v3 & Nodemailer,
+    // and bundles real src/services/dataService.ts with an in-memory Firestore runTransaction mock.
+    await runEmulatedIntegrations({ record, RUN_ID });
 
     // =========================================================================
     // 3. PLAYWRIGHT E2E TESTS (monitoring page.on('request'))
@@ -471,10 +843,10 @@ async function run() {
           const afterD = apiCalls.filter(c => c.method === 'DELETE' && c.url.includes(`/api/posts/${p1Id}/comments/`)).length;
           record('PLAYWRIGHT', 'P3', afterD - beforeD === 1, 'SocialFeed rapid double-click sends only 1 comment DELETE', `delta=${afterD - beforeD}`);
         } else {
-          skip('PLAYWRIGHT', 'P3', 'SocialFeed delete comment double-click', 'delete button not visible');
+          record('PLAYWRIGHT', 'P3', false, 'SocialFeed delete comment double-click', 'delete button not visible');
         }
       } else {
-        skip('PLAYWRIGHT', 'P2', 'SocialFeed comment double-click', 'post card not visible');
+        record('PLAYWRIGHT', 'P2', false, 'SocialFeed comment double-click', 'post card not visible');
       }
 
       // P4: AuthModal caches handshake when opening register tab (when signed out)
@@ -498,10 +870,10 @@ async function run() {
           const hsCount = guestCalls.filter(c => c.url.includes('/api/auth/handshake')).length;
           record('PLAYWRIGHT', 'P4', hsCount >= 1 && hsCount <= 2, 'AuthModal caches handshake on register open', `handshakeCalls=${hsCount}`);
         } else {
-          skip('PLAYWRIGHT', 'P4', 'AuthModal handshake caching', 'register tab not visible');
+          record('PLAYWRIGHT', 'P4', false, 'AuthModal handshake caching', 'register tab not visible');
         }
       } else {
-        skip('PLAYWRIGHT', 'P4', 'AuthModal handshake caching', 'login button not visible');
+        record('PLAYWRIGHT', 'P4', false, 'AuthModal handshake caching', 'login button not visible');
       }
       await ctxGuest.close();
 
@@ -518,10 +890,10 @@ async function run() {
           const afterL = apiCalls.filter(c => c.method === 'POST' && c.url.includes('/api/auth/logout')).length;
           record('PLAYWRIGHT', 'P5', afterL - beforeL === 1, 'LogoutConfirmModal double-click sends only 1 logout POST', `delta=${afterL - beforeL}`);
         } else {
-          skip('PLAYWRIGHT', 'P5', 'LogoutConfirmModal double-click', 'confirm button not visible');
+          record('PLAYWRIGHT', 'P5', false, 'LogoutConfirmModal double-click', 'confirm button not visible');
         }
       } else {
-        skip('PLAYWRIGHT', 'P5', 'LogoutConfirmModal double-click', 'logout button not visible');
+        record('PLAYWRIGHT', 'P5', false, 'LogoutConfirmModal double-click', 'logout button not visible');
       }
 
       await ctx.close();

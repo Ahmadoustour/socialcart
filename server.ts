@@ -1308,8 +1308,8 @@ app.post(["/api/email/send-otp", "/email/send-otp"], async (req, res) => {
         </div>
       `
     });
-    // Roll back cooldown only on transient delivery errors (preserve test cooldowns on simulated/not_configured)
-    if (!result.success && result.deliveryStatus === "error") {
+    // Roll back cooldown only on transient delivery errors (preserve cooldown on simulated/key_missing)
+    if (!result.success && (result.deliveryStatus === "error" || result.deliveryStatus === "gmail_error")) {
       if (lastSent) lastOtpSentTimes.set(recipientKey, lastSent);
       else lastOtpSentTimes.delete(recipientKey);
     }
@@ -1490,7 +1490,7 @@ app.post(["/api/email/security-alert", "/email/security-alert"], async (req, res
       html: htmlBody
     });
 
-    if (!result.success && result.deliveryStatus === "error") {
+    if (!result.success && (result.deliveryStatus === "error" || result.deliveryStatus === "gmail_error")) {
       if (lastSent) lastOtpSentTimes.set(recipientKey, lastSent);
       else lastOtpSentTimes.delete(recipientKey);
     }
