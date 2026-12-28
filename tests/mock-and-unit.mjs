@@ -4730,9 +4730,196 @@ async function suite_idempotency_unit_and_emulators(__suiteExit) {
   }
 }
 
+async function suite_debounce_and_throttle() {
+  const fs = await import('fs');
+  const path = await import('path');
+  const esbuild = await import('esbuild');
+  const results = [];
+  const record = (kind, id, ok, desc, detail = '') => {
+    results.push({ kind, id, status: ok ? 'PASS' : 'FAIL', desc, detail });
+    console.log(`${ok ? '✅ PASS' : '❌ FAIL'} [${kind}] ${id} ${desc}${detail ? ` — ${detail}` : ''}`);
+  };
+  const read = (rel) => fs.readFileSync(path.join(process.cwd(), rel), 'utf8');
+
+  // D01: Real runtime unit test of src/hooks/useDebouncedValue.ts via esbuild virtual react stub
+  try {
+    const reactStubPlugin = {
+      name: 'virtual-react-hooks',
+      setup(build) {
+        build.onResolve({ filter: /^react$/ }, () => ({ path: 'react', namespace: 'virtual-react' }));
+        build.onLoad({ filter: /.*/, namespace: 'virtual-react' }, () => ({
+          contents: `
+            const state = { val: undefined, hasInit: false, deps: undefined, cleanup: null };
+            export function __reset() { state.val = undefined; state.hasInit = false; state.deps = undefined; state.cleanup = null; }
+            export function __unmount() { if (typeof state.cleanup === 'function') { state.cleanup(); state.cleanup = null; } }
+            export function useState(init) {
+              if (!state.hasInit) { state.val = typeof init === 'function' ? init() : init; state.hasInit = true; }
+              return [state.val, (next) => { state.val = typeof next === 'function' ? next(state.val) : next; }];
+            }
+            export function useEffect(fn, deps) {
+              const changed = !state.deps || !deps || deps.length !== state.deps.length || deps.some((d, i) => !Object.is(d, state.deps[i]));
+              if (changed) {
+                if (typeof state.cleanup === 'function') state.cleanup();
+                state.deps = deps ? [...deps] : undefined;
+                state.cleanup = fn() || null;
+              }
+            }
+          `,
+          loader: 'js'
+        }));
+      }
+    };
+
+    const built = await esbuild.build({
+      entryPoints: [path.join(process.cwd(), 'src/hooks/useDebouncedValue.ts')],
+      bundle: true,
+      write: false,
+      format: 'esm',
+      platform: 'node',
+      plugins: [reactStubPlugin]
+    });
+    const code = built.outputFiles[0].text;
+    const dataUrl = `data:text/javascript;base64,${Buffer.from(code).toString('base64')}`;
+    const mod = await import(dataUrl);
+    const { useDebouncedValue } = mod;
+
+    // Extract virtual reset/unmount via simple second import check using same bundle isn't exposed;
+    // instead test real timer behavior directly with deterministic fake timers.
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    let nextId = 1;
+    const timers = new Map();
+    const cleared = [];
+    globalThis.setTimeout = (fn, ms) => {
+      const id = nextId++;
+      timers.set(id, { fn, ms });
+      return id;
+    };
+    globalThis.clearTimeout = (id) => {
+      cleared.push(id);
+      timers.delete(id);
+    };
+    try {
+      const v0 = useDebouncedValue('a', 60);
+      const t1 = [...timers.keys()][0];
+      const v1 = useDebouncedValue('ab', 60);
+      const v2 = useDebouncedValue('abc', 60);
+      const cancelledRapid = cleared.includes(t1) && timers.size === 1;
+      const beforeFire = v0 === 'a' && v1 === 'a' && v2 === 'a';
+      const [lastEntry] = [...timers.values()];
+      const delayOk = lastEntry && lastEntry.ms === 60;
+      lastEntry.fn();
+      timers.clear();
+      const afterFire = useDebouncedValue('abc', 60) === 'abc';
+
+      // Empty string clears immediately without scheduling a timer (re-render reflects committed state)
+      const timersBeforeClear = timers.size;
+      useDebouncedValue('', 60);
+      const afterClear = useDebouncedValue('', 60);
+      const instantClearOk = afterClear === '' && timers.size === timersBeforeClear;
+
+      const ok = cancelledRapid && beforeFire && delayOk && afterFire && instantClearOk;
+      record('UNIT', 'D01', ok, 'useDebouncedValue cancels rapid timers, updates after delay, and clears "" immediately',
+        `cancelledRapid=${cancelledRapid} beforeFire=${beforeFire} delayOk=${delayOk} afterFire=${afterFire} instantClearOk=${instantClearOk}`);
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+    }
+  } catch (e) {
+    record('UNIT', 'D01', false, 'useDebouncedValue runtime test', e.message);
+  }
+
+  // D02: New search debounce wiring
+  try {
+    const sf = read('src/components/SocialFeed.tsx');
+    const mp = read('src/components/Marketplace.tsx');
+    const mh = read('src/components/MessagesHub.tsx');
+    const sfOk = sf.includes('useDebouncedValue(searchQuery, 250)') && sf.includes('debouncedSearchQuery.toLowerCase().trim()') && sf.includes('[posts, debouncedSearchQuery, selectedTag]');
+    const mpOk = mp.includes('useDebouncedValue(searchQuery, 250)') && mp.includes('debouncedSearchQuery.toLowerCase()') && mp.includes('[products, debouncedSearchQuery, selectedCategory, sortBy]');
+    const mhOk = mh.includes('useDebouncedValue(searchQuery, 200)') && /const\s+filteredConversations\s*=\s*useMemo\(/.test(mh) && mh.includes('[modeConversations, currentUser, debouncedSearchQuery]');
+    record('WIRING', 'D02', sfOk && mpOk && mhOk, 'Search debounce wired in SocialFeed (250ms), Marketplace (250ms), and MessagesHub (200ms + useMemo)',
+      `social=${sfOk} market=${mpOk} messages=${mhOk}`);
+  } catch (e) {
+    record('WIRING', 'D02', false, 'Search debounce wiring check', e.message);
+  }
+
+  // D03: Session check in-flight deduplication in App.tsx (preserves immediate focus check for Playwright 3.7-ui)
+  try {
+    const app = read('src/App.tsx');
+    const hasInFlightRef = app.includes('sessionCheckInFlightRef = useRef<boolean>(false)');
+    const hasGuard = app.includes('if (sessionCheckInFlightRef.current) return;');
+    const hasSetTrue = app.includes('sessionCheckInFlightRef.current = true;');
+    const hasFinallyReset = /Promise\.allSettled\(\[mePromise, userPromise\]\)\.finally\(\(\) => \{[\s\S]*?sessionCheckInFlightRef\.current = false;/.test(app);
+    const noBlockingThrottle = !app.includes('SESSION_CHECK_THROTTLE_MS');
+    const hasFocusCheck = app.includes("window.addEventListener('focus', handleVisibilityOrFocus);") && app.includes("document.addEventListener('visibilitychange', handleVisibilityOrFocus);");
+    const ok = hasInFlightRef && hasGuard && hasSetTrue && hasFinallyReset && noBlockingThrottle && hasFocusCheck;
+    record('WIRING', 'D03', ok, 'App.tsx deduplicates concurrent session checks without blocking immediate focus revocation check (3.7-ui safe)',
+      `ref=${hasInFlightRef} guard=${hasGuard} reset=${hasFinallyReset} noBlock=${noBlockingThrottle} focus=${hasFocusCheck}`);
+  } catch (e) {
+    record('WIRING', 'D03', false, 'Session dedupe wiring check', e.message);
+  }
+
+  // D04: New localStorage debounce + user-isolation guards in App.tsx
+  try {
+    const app = read('src/App.tsx');
+    const checkPersist = (fnName, keyRef, extraGuard) => {
+      const hasFn = app.includes(`const ${fnName} = () =>`);
+      const hasTimer = new RegExp(`setTimeout\\(${fnName},\\s*250\\)`).test(app);
+      const hasFlush = new RegExp(`addEventListener\\('beforeunload',\\s*${fnName}\\)`).test(app) &&
+                       new RegExp(`addEventListener\\('pagehide',\\s*${fnName}\\)`).test(app);
+      const hasCleanup = new RegExp(`removeEventListener\\('beforeunload',\\s*${fnName}\\)`).test(app) &&
+                         new RegExp(`removeEventListener\\('pagehide',\\s*${fnName}\\)`).test(app);
+      const hasKey = app.includes(keyRef);
+      return hasFn && hasTimer && hasFlush && hasCleanup && hasKey && extraGuard;
+    };
+    const ordersOk = checkPersist('persistOrders', 'prevOrdersUserIdForStorageRef', app.includes('prevOrdersLengthForStorageRef'));
+    const productsOk = checkPersist('persistProducts', 'prevProductsLengthForStorageRef', true);
+    const convsOk = checkPersist('persistConversations', 'prevConvsUserIdForStorageRef', app.includes('prevConvsLengthForStorageRef') && app.includes('snapshot.forEach'));
+    const notifsOk = checkPersist('persistNotifications', 'prevNotifsUserIdForStorageRef', app.includes('prevNotifsLengthForStorageRef'));
+    const ok = ordersOk && productsOk && convsOk && notifsOk;
+    record('WIRING', 'D04', ok, 'App.tsx debounces orders/products/conversations/notifications localStorage writes (250ms + flush + user isolation)',
+      `orders=${ordersOk} products=${productsOk} convs=${convsOk} notifs=${notifsOk}`);
+  } catch (e) {
+    record('WIRING', 'D04', false, 'localStorage debounce wiring check', e.message);
+  }
+
+  // D05: Existing debounce mechanisms preserved
+  try {
+    const auth = read('src/components/AuthModal.tsx');
+    const app = read('src/App.tsx');
+    const ds = read('src/services/dataService.ts');
+    const authOk = auth.includes('/api/auth/check-availability') && auth.includes('}, 1000);') && auth.includes('AbortController') && auth.includes('availabilityCacheRef');
+    const cartOk = app.includes('cartSaveTimerRef') && app.includes('}, 300);');
+    const postsOk = app.includes('const timer = setTimeout(persistPosts, 250);') && app.includes("window.addEventListener('beforeunload', persistPosts);");
+    const dsOk = ds.includes('let debounceTimer') && ds.includes('if (debounceTimer) clearTimeout(debounceTimer);');
+    const ok = authOk && cartOk && postsOk && dsOk;
+    record('WIRING', 'D05', ok, 'Existing debounce preserved (AuthModal 1000ms+Abort, cart 300ms, posts 250ms, dataService conversations)',
+      `auth=${authOk} cart=${cartOk} posts=${postsOk} dataService=${dsOk}`);
+  } catch (e) {
+    record('WIRING', 'D05', false, 'Existing debounce wiring check', e.message);
+  }
+
+  // D06: Negative check — immediate inputs/shortcuts must NOT be debounced
+  try {
+    const checkout = read('src/components/CheckoutModal.tsx');
+    const profile = read('src/components/ProfileView.tsx');
+    const lightbox = read('src/components/MediaLightboxModal.tsx');
+    const ok = !checkout.includes('useDebouncedValue') && !profile.includes('useDebouncedValue') && !lightbox.includes('useDebouncedValue');
+    record('WIRING', 'D06', ok, 'Card/OTP inputs and lightbox keydown listeners remain immediate (not debounced)');
+  } catch (e) {
+    record('WIRING', 'D06', false, 'Immediate-input negative check', e.message);
+  }
+
+  const passed = results.filter(r => r.status === 'PASS').length;
+  const failed = results.filter(r => r.status === 'FAIL').length;
+  console.log(`\nDEBOUNCE & THROTTLE SUMMARY: ${passed} PASS | ${failed} FAIL`);
+  if (failed > 0) throw new Error(`DEBOUNCE_SUITE_FAILED:${failed}`);
+}
+
 __runAll('MOCK & UNIT TESTS', [
   ['auth-client-utils', suite_auth_client_utils],
   ['image-unit-and-wiring', suite_image_unit_and_wiring],
   ['unicode-unit-and-spy', suite_unicode_unit_and_spy],
-  ['idempotency-unit-and-emulators', suite_idempotency_unit_and_emulators]
+  ['idempotency-unit-and-emulators', suite_idempotency_unit_and_emulators],
+  ['debounce-and-throttle', suite_debounce_and_throttle]
 ]);

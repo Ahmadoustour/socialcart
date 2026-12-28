@@ -23,6 +23,7 @@ import { MediaLightboxModal } from './MediaLightboxModal';
 import { formatRelativeTime } from '../utils/dateUtils';
 import { ProductCardSkeleton } from './Skeleton';
 import { ImageWithSkeleton, VideoWithSkeleton } from './MediaWithSkeleton';
+import { useDebouncedValue } from '../hooks/useDebouncedValue';
 
 interface MarketplaceProps {
   products: Product[];
@@ -48,6 +49,7 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
   isLoading = false
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
+  const debouncedSearchQuery = useDebouncedValue(searchQuery, 250);
   const [selectedCategory, setSelectedCategory] = useState('الكل');
   const [sortBy, setSortBy] = useState<'rating' | 'price-asc' | 'price-desc' | 'sales'>('rating');
 
@@ -86,7 +88,7 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
       const title = p.title || '';
       const desc = p.description || '';
       const sellerName = p.seller?.displayName || '';
-      const q = searchQuery.toLowerCase();
+      const q = debouncedSearchQuery.toLowerCase();
       const matchSearch = title.toLowerCase().includes(q) ||
                           desc.toLowerCase().includes(q) ||
                           sellerName.toLowerCase().includes(q);
@@ -98,7 +100,7 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
       if (sortBy === 'price-desc') return (b.price || 0) - (a.price || 0);
       return 0;
     });
-  }, [products, searchQuery, selectedCategory, sortBy]);
+  }, [products, debouncedSearchQuery, selectedCategory, sortBy]);
 
   return (
     <div className="w-full max-w-7xl mx-auto space-y-4 sm:space-y-6 pb-14 animate-fadeIn overflow-x-hidden">

@@ -8016,6 +8016,106 @@ async function suite_idempotency_pw(__suiteExit) {
           }
           await ctxGuest.close();
     
+          // P6: SocialFeed search debounce (250ms) + instant clear
+          const sfSearch = page.locator('input[placeholder*="ابحث في المنشورات"]').first();
+          const sfCard = page.locator(`[data-post-id="${p1Id}"]`);
+          if (await sfSearch.isVisible().catch(() => false) && await sfCard.isVisible().catch(() => false)) {
+            const noMatch = `__nomatch_sf_${RUN_ID}__`;
+            await sfSearch.fill(noMatch);
+            const inputVal = await sfSearch.inputValue();
+            const stillVisibleImmediately = await sfCard.isVisible().catch(() => false);
+            await sleep(400);
+            const hiddenAfterDebounce = !(await sfCard.isVisible().catch(() => false));
+            await page.locator('button[title="مسح البحث"]').first().click();
+            await sleep(100);
+            const restoredAfterClear = await sfCard.isVisible().catch(() => false);
+            record('PLAYWRIGHT', 'P6',
+              inputVal === noMatch && stillVisibleImmediately && hiddenAfterDebounce && restoredAfterClear,
+              'SocialFeed debounces search filtering (250ms) while keeping input & clear instant',
+              `inputOk=${inputVal === noMatch}, immediate=${stillVisibleImmediately}, hidden=${hiddenAfterDebounce}, restored=${restoredAfterClear}`);
+          } else {
+            record('PLAYWRIGHT', 'P6', false, 'SocialFeed search debounce', 'search input or post card not visible');
+          }
+
+          // P9a: Genuine pending debounced write flush on pagehide (in-place like toggle on p1Id keeps posts.length unchanged)
+          const likeBtnP9 = page.getByTestId(`like-btn-${p1Id}`);
+          let pagehideFlushResult = { ok: false, detail: 'like button not visible' };
+          if (await likeBtnP9.isVisible().catch(() => false)) {
+            await page.evaluate(() => localStorage.removeItem('socialcart_posts'));
+            await likeBtnP9.click();
+            const flushed = await page.evaluate(() => new Promise((resolve) => {
+              requestAnimationFrame(() => requestAnimationFrame(() => {
+                const before = localStorage.getItem('socialcart_posts');
+                window.dispatchEvent(new Event('pagehide'));
+                const after = localStorage.getItem('socialcart_posts');
+                resolve({ beforeNull: before === null, afterSaved: Boolean(after) });
+              }));
+            }));
+            pagehideFlushResult = {
+              ok: flushed.beforeNull && flushed.afterSaved,
+              detail: `beforeNull=${flushed.beforeNull}, afterSaved=${flushed.afterSaved}`
+            };
+          }
+
+          // P7: Marketplace search debounce (250ms) + instant clear
+          await page.getByTestId('nav-section-market').click({ timeout: 5000 });
+          await sleep(250);
+          await page.getByTestId('nav-tab-marketplace').click({ timeout: 5000 });
+          await sleep(800);
+          const mpSearch = page.getByTestId('market-search-input');
+          const mpCard = page.getByTestId(`product-card-${pr1Id}`);
+          if (await mpSearch.isVisible().catch(() => false) && await mpCard.isVisible().catch(() => false)) {
+            const noMatch = `__nomatch_mp_${RUN_ID}__`;
+            await mpSearch.fill(noMatch);
+            const inputVal = await mpSearch.inputValue();
+            const stillVisibleImmediately = await mpCard.isVisible().catch(() => false);
+            await sleep(400);
+            const hiddenAfterDebounce = !(await mpCard.isVisible().catch(() => false));
+            await page.locator('button[title="مسح البحث"]').first().click();
+            await sleep(100);
+            const restoredAfterClear = await mpCard.isVisible().catch(() => false);
+            record('PLAYWRIGHT', 'P7',
+              inputVal === noMatch && stillVisibleImmediately && hiddenAfterDebounce && restoredAfterClear,
+              'Marketplace debounces search filtering (250ms) while keeping input & clear instant',
+              `inputOk=${inputVal === noMatch}, immediate=${stillVisibleImmediately}, hidden=${hiddenAfterDebounce}, restored=${restoredAfterClear}`);
+          } else {
+            record('PLAYWRIGHT', 'P7', false, 'Marketplace search debounce', 'search input or product card not visible');
+          }
+
+          // P8: MessagesHub search debounce (200ms) + instant clear
+          const convDebounceId = uuid('conv');
+          createdConvIds.push(convDebounceId);
+          const convDebounceRes = await api('POST', '/api/conversations', {
+            id: convDebounceId,
+            participantId: userA.user.id,
+            type: 'social',
+            messages: [{ id: uuid('msg_init'), text: `Debounce conv ${RUN_ID}` }]
+          }, { Cookie: userB.cookie });
+          await page.getByTestId('nav-section-social').click({ timeout: 5000 });
+          await sleep(250);
+          await page.getByTestId('nav-tab-social-messages').click({ timeout: 5000 });
+          const mhSearch = page.getByTestId('messages-search-social');
+          const mhCard = page.getByTestId(`conv-card-${convDebounceId}`);
+          await mhSearch.waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
+          await mhCard.waitFor({ state: 'visible', timeout: 6000 }).catch(() => {});
+          if (await mhSearch.isVisible().catch(() => false) && await mhCard.isVisible().catch(() => false)) {
+            const noMatch = `__nomatch_mh_${RUN_ID}__`;
+            await mhSearch.fill(noMatch);
+            const inputVal = await mhSearch.inputValue();
+            const stillVisibleImmediately = await mhCard.isVisible().catch(() => false);
+            await sleep(350);
+            const hiddenAfterDebounce = !(await mhCard.isVisible().catch(() => false));
+            await page.locator('button[title="مسح البحث"]').first().click();
+            await sleep(100);
+            const restoredAfterClear = await mhCard.isVisible().catch(() => false);
+            record('PLAYWRIGHT', 'P8',
+              inputVal === noMatch && stillVisibleImmediately && hiddenAfterDebounce && restoredAfterClear,
+              'MessagesHub debounces search filtering (200ms + useMemo) while keeping input & clear instant',
+              `inputOk=${inputVal === noMatch}, immediate=${stillVisibleImmediately}, hidden=${hiddenAfterDebounce}, restored=${restoredAfterClear}`);
+          } else {
+            record('PLAYWRIGHT', 'P8', false, 'MessagesHub search debounce', `search input or conversation card not visible (createStatus=${convDebounceRes.status})`);
+          }
+
           // P5: LogoutConfirmModal rapid double-click confirm sends only 1 POST /api/auth/logout
           const logoutTrigger = page.locator('button[title="تسجيل الخروج"]').first();
           if (await logoutTrigger.isVisible().catch(() => false)) {
@@ -8034,7 +8134,21 @@ async function suite_idempotency_pw(__suiteExit) {
           } else {
             record('PLAYWRIGHT', 'P5', false, 'LogoutConfirmModal double-click', 'logout button not visible');
           }
-    
+
+          // P9: Verify genuine pagehide debounce flush AND post-logout timer cleanup preventing guest bleed
+          await sleep(350);
+          const guestAfterLogout = await page.evaluate(() => ({
+            loggedIn: localStorage.getItem('socialcart_logged_in'),
+            user: localStorage.getItem('socialcart_user'),
+            guestConvs: localStorage.getItem('socialcart_conversations_guest')
+          }));
+          const noGuestBleed = !guestAfterLogout.guestConvs || !guestAfterLogout.guestConvs.includes(convDebounceId);
+          record('PLAYWRIGHT', 'P9',
+            pagehideFlushResult.ok &&
+            guestAfterLogout.loggedIn === 'false' && !guestAfterLogout.user && noGuestBleed,
+            'pagehide flushes pending debounced write and logout cancels timers without leaking into guest storage',
+            `flush=(${pagehideFlushResult.detail}), loggedIn=${guestAfterLogout.loggedIn}, noGuestBleed=${noGuestBleed}`);
+
           await ctx.close();
         } finally {
           await browser.close();

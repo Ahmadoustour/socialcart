@@ -27,6 +27,7 @@ import { formatRelativeTime } from '../utils/dateUtils';
 import { isPostLikedByUser } from '../utils/likeUtils';
 import { PostCardSkeleton } from './Skeleton';
 import { ImageWithSkeleton, VideoWithSkeleton } from './MediaWithSkeleton';
+import { useDebouncedValue } from '../hooks/useDebouncedValue';
 
 interface SocialFeedProps {
   posts: Post[];
@@ -482,6 +483,7 @@ export const SocialFeed: React.FC<SocialFeedProps> = ({
   const [copiedPostId, setCopiedPostId] = useState<string | null>(null);
   const [activeMediaIndex, setActiveMediaIndex] = useState<Record<string, number>>({});
   const [searchQuery, setSearchQuery] = useState('');
+  const debouncedSearchQuery = useDebouncedValue(searchQuery, 250);
   const [selectedTag, setSelectedTag] = useState<string | null>(null);
 
   const callbacksRef = React.useRef({
@@ -552,9 +554,9 @@ export const SocialFeed: React.FC<SocialFeedProps> = ({
       }
 
       // 2. Search query filter
-      if (!searchQuery.trim()) return true;
+      if (!debouncedSearchQuery.trim()) return true;
 
-      const q = searchQuery.toLowerCase().trim();
+      const q = debouncedSearchQuery.toLowerCase().trim();
       const matchTitle = post.title?.toLowerCase().includes(q);
       const matchDesc = post.description?.toLowerCase().includes(q);
       const matchAuthor = post.author?.displayName?.toLowerCase().includes(q) ||
@@ -563,7 +565,7 @@ export const SocialFeed: React.FC<SocialFeedProps> = ({
 
       return Boolean(matchTitle || matchDesc || matchAuthor || matchTags);
     });
-  }, [posts, searchQuery, selectedTag]);
+  }, [posts, debouncedSearchQuery, selectedTag]);
 
   // Lightbox Modal state for full screen image/video viewing
   const [lightboxState, setLightboxState] = useState<{

@@ -5433,7 +5433,32 @@ async function suite_idempotency_api(__suiteExit) {
           wa1.status === 200 && wa2.status === 200 && wa1.json?.challenge === wa2.json?.challenge,
           'webauthn-challenge reuses challenge within 5s window',
           `wa1=${wa1.status}, wa2=${wa2.status}, same=${wa1.json?.challenge === wa2.json?.challenge}`);
-    
+
+        // A20: GET /api/cart?includeVersion=true exposes X-Cart-Version header & enforces monotonic updates
+        const cartItemV3 = [{ product: { id: pr1Id, sellerId: userA.user.id, title: 'T', price: 15 }, quantity: 3 }];
+        const cV3 = await api('POST', '/api/cart', { items: cartItemV3, version: 3 }, { Cookie: userB.cookie });
+        const cStaleV1 = await api('POST', '/api/cart', { items: [], version: 1 }, { Cookie: userB.cookie });
+        const cartGetVer = await api('GET', '/api/cart?includeVersion=true', undefined, { Cookie: userB.cookie });
+        const cartVerHeader = cartGetVer.res.headers.get('x-cart-version');
+        record('API', 'A20',
+          cV3.status === 200 && cV3.json?.version === 3 &&
+          cStaleV1.status === 200 && cStaleV1.json?.stale === true && cStaleV1.json?.version === 3 &&
+          cartGetVer.status === 200 && cartVerHeader === '3' && cartGetVer.json?.version === 3 &&
+          Array.isArray(cartGetVer.json?.items) && cartGetVer.json.items[0]?.quantity === 3,
+          'GET /api/cart exposes X-Cart-Version header matching JSON version and rejects stale writes',
+          `v3=${cV3.json?.version}, stale=${cStaleV1.json?.stale}/${cStaleV1.json?.version}, hdr=${cartVerHeader}, qty=${cartGetVer.json?.items?.[0]?.quantity}`);
+
+        // A21: Rapid concurrent /api/auth/me + /api/users/:id checks stay consistent and fast
+        const [meChk, usrChk] = await Promise.all([
+          api('GET', '/api/auth/me', undefined, { Cookie: userB.cookie }),
+          api('GET', `/api/users/${encodeURIComponent(userB.user.id)}`, undefined, { Cookie: userB.cookie })
+        ]);
+        record('API', 'A21',
+          meChk.status === 200 && meChk.json?.user?.id === userB.user.id &&
+          usrChk.status === 200 && usrChk.json?.id === userB.user.id,
+          'Session check endpoints (/api/auth/me and /api/users/:id) respond consistently under concurrent call',
+          `me=${meChk.status}/${meChk.json?.user?.id}, usr=${usrChk.status}/${usrChk.json?.id}`);
+
         // =========================================================================
       } finally {
         // Cleanup test posts/products/users from live data dir cleanly

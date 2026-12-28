@@ -812,14 +812,42 @@ export default function App() {
     };
   }, [cartItems, currentUser.id]);
 
+  const prevOrdersLengthForStorageRef = useRef<number>(orders.length);
+  const prevOrdersUserIdForStorageRef = useRef<string>(currentUser.id);
   useEffect(() => {
-    if (previousUserIdRef.current !== currentUser.id) return;
-    const key = getUserStorageKey('socialcart_orders', currentUser.id);
-    try {
-      localStorage.setItem(key, JSON.stringify(orders));
-    } catch (err) {
-      console.warn('Notice: localStorage orders save:', err);
+    const activeUserId = currentUser.id;
+    if (previousUserIdRef.current !== activeUserId) return;
+    const key = getUserStorageKey('socialcart_orders', activeUserId);
+    const snapshot = orders;
+    const persistOrders = () => {
+      try {
+        localStorage.setItem(key, JSON.stringify(snapshot));
+      } catch (err) {
+        console.warn('Notice: localStorage orders save:', err);
+      }
+    };
+
+    const userChanged = prevOrdersUserIdForStorageRef.current !== activeUserId;
+    if (userChanged) {
+      prevOrdersUserIdForStorageRef.current = activeUserId;
+      prevOrdersLengthForStorageRef.current = snapshot.length;
+      return;
     }
+
+    if (snapshot.length !== prevOrdersLengthForStorageRef.current) {
+      prevOrdersLengthForStorageRef.current = snapshot.length;
+      persistOrders();
+      return;
+    }
+
+    const timer = setTimeout(persistOrders, 250);
+    window.addEventListener('beforeunload', persistOrders);
+    window.addEventListener('pagehide', persistOrders);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener('beforeunload', persistOrders);
+      window.removeEventListener('pagehide', persistOrders);
+    };
   }, [orders, currentUser.id]);
 
   const prevPostsLengthForStorageRef = useRef<number>(posts.length);
@@ -848,53 +876,128 @@ export default function App() {
     };
   }, [posts]);
 
+  const prevProductsLengthForStorageRef = useRef<number>(products.length);
   useEffect(() => {
-    try {
-      localStorage.setItem('socialcart_products', JSON.stringify(products));
-    } catch (err) {
-      console.warn('Notice: localStorage products save:', err);
+    const snapshot = products;
+    const persistProducts = () => {
+      try {
+        localStorage.setItem('socialcart_products', JSON.stringify(snapshot));
+      } catch (err) {
+        console.warn('Notice: localStorage products save:', err);
+      }
+    };
+
+    if (snapshot.length !== prevProductsLengthForStorageRef.current) {
+      prevProductsLengthForStorageRef.current = snapshot.length;
+      persistProducts();
+      return;
     }
+
+    const timer = setTimeout(persistProducts, 250);
+    window.addEventListener('beforeunload', persistProducts);
+    window.addEventListener('pagehide', persistProducts);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener('beforeunload', persistProducts);
+      window.removeEventListener('pagehide', persistProducts);
+    };
   }, [products]);
 
+  const prevConvsLengthForStorageRef = useRef<number>(conversations.length);
+  const prevConvsUserIdForStorageRef = useRef<string>(currentUser.id);
   useEffect(() => {
     // Prevent race condition: if user just changed, do NOT save old user conversations into new user key
-    if (previousUserIdRef.current !== currentUser.id) return;
+    const activeUserId = currentUser.id;
+    if (previousUserIdRef.current !== activeUserId) return;
 
-    const key = getUserStorageKey('socialcart_conversations', currentUser.id);
-    try {
-      localStorage.setItem(key, JSON.stringify(conversations));
-    } catch (err) {
-      console.warn('Notice: localStorage conversations save:', err);
+    const key = getUserStorageKey('socialcart_conversations', activeUserId);
+    const snapshot = conversations;
+    const persistConversations = () => {
+      try {
+        localStorage.setItem(key, JSON.stringify(snapshot));
+      } catch (err) {
+        console.warn('Notice: localStorage conversations save:', err);
+      }
+
+      // Sync active conversations to shared pool strictly keyed by immutable IDs (skip deleted-account chats)
+      try {
+        const existingPoolRaw = localStorage.getItem('socialcart_shared_conversations_pool');
+        const existingPool: Conversation[] = existingPoolRaw ? JSON.parse(existingPoolRaw) : [];
+        const poolMap = new Map<string, Conversation>();
+        if (Array.isArray(existingPool)) {
+          existingPool.forEach(c => { if (c && c.id) poolMap.set(c.id, c); });
+        }
+        snapshot.forEach(c => {
+          if (!c || !c.id) return;
+          if (isConversationDeleted(c)) {
+            poolMap.delete(c.id);
+            return;
+          }
+          poolMap.set(c.id, { ...c });
+        });
+        localStorage.setItem('socialcart_shared_conversations_pool', JSON.stringify(Array.from(poolMap.values())));
+      } catch {}
+    };
+
+    const userChanged = prevConvsUserIdForStorageRef.current !== activeUserId;
+    if (userChanged) {
+      prevConvsUserIdForStorageRef.current = activeUserId;
+      prevConvsLengthForStorageRef.current = snapshot.length;
+      return;
     }
 
-    // Sync active conversations to shared pool strictly keyed by immutable IDs (skip deleted-account chats)
-    try {
-      const existingPoolRaw = localStorage.getItem('socialcart_shared_conversations_pool');
-      const existingPool: Conversation[] = existingPoolRaw ? JSON.parse(existingPoolRaw) : [];
-      const poolMap = new Map<string, Conversation>();
-      if (Array.isArray(existingPool)) {
-        existingPool.forEach(c => { if (c && c.id) poolMap.set(c.id, c); });
-      }
-      conversations.forEach(c => {
-        if (!c || !c.id) return;
-        if (isConversationDeleted(c)) {
-          poolMap.delete(c.id);
-          return;
-        }
-        poolMap.set(c.id, { ...c });
-      });
-      localStorage.setItem('socialcart_shared_conversations_pool', JSON.stringify(Array.from(poolMap.values())));
-    } catch {}
+    if (snapshot.length !== prevConvsLengthForStorageRef.current) {
+      prevConvsLengthForStorageRef.current = snapshot.length;
+      persistConversations();
+      return;
+    }
+
+    const timer = setTimeout(persistConversations, 250);
+    window.addEventListener('beforeunload', persistConversations);
+    window.addEventListener('pagehide', persistConversations);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener('beforeunload', persistConversations);
+      window.removeEventListener('pagehide', persistConversations);
+    };
   }, [conversations, currentUser.id, currentUser.username, currentUser.displayName, currentUser.avatar]);
 
+  const prevNotifsLengthForStorageRef = useRef<number>(notifications.length);
+  const prevNotifsUserIdForStorageRef = useRef<string>(currentUser.id);
   useEffect(() => {
-    if (previousUserIdRef.current !== currentUser.id) return;
-    const key = getUserStorageKey('socialcart_notifications', currentUser.id);
-    try {
-      localStorage.setItem(key, JSON.stringify(notifications));
-    } catch (err) {
-      console.warn('Notice: localStorage notifications save:', err);
+    const activeUserId = currentUser.id;
+    if (previousUserIdRef.current !== activeUserId) return;
+    const key = getUserStorageKey('socialcart_notifications', activeUserId);
+    const snapshot = notifications;
+    const persistNotifications = () => {
+      try {
+        localStorage.setItem(key, JSON.stringify(snapshot));
+      } catch (err) {
+        console.warn('Notice: localStorage notifications save:', err);
+      }
+    };
+
+    const userChanged = prevNotifsUserIdForStorageRef.current !== activeUserId;
+    if (userChanged) {
+      prevNotifsUserIdForStorageRef.current = activeUserId;
+      prevNotifsLengthForStorageRef.current = snapshot.length;
+      return;
     }
+
+    if (snapshot.length !== prevNotifsLengthForStorageRef.current) {
+      prevNotifsLengthForStorageRef.current = snapshot.length;
+      persistNotifications();
+      return;
+    }
+
+    const timer = setTimeout(persistNotifications, 250);
+    window.addEventListener('beforeunload', persistNotifications);
+    window.addEventListener('pagehide', persistNotifications);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener('beforeunload', persistNotifications);
+      window.removeEventListener('pagehide', persistNotifications);
+    };
   }, [notifications, currentUser.id]);
 
   // One-time cleanup effect to purge any legacy mock/fake items from browser storage

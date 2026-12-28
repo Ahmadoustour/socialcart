@@ -33,6 +33,7 @@ import { getConversationPartner, getConversationUnreadCount, isConversationDelet
 import { generateEntityId } from '../utils/idUtils';
 import { ConversationRowSkeleton, ChatMessageSkeleton } from './Skeleton';
 import { ImageWithSkeleton, VideoWithSkeleton } from './MediaWithSkeleton';
+import { useDebouncedValue } from '../hooks/useDebouncedValue';
 
 export { getConversationPartner };
 
@@ -93,6 +94,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
     return Boolean(initialActiveConvId && modeConversations.some(c => c.id === initialActiveConvId));
   });
   const [searchQuery, setSearchQuery] = useState('');
+  const debouncedSearchQuery = useDebouncedValue(searchQuery, 200);
   const [messageInput, setMessageInput] = useState('');
   
   // Media attachment state in chat
@@ -258,14 +260,17 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
     }
   }, [activeConvId]);
 
-  const filteredConversations = modeConversations.filter(c => {
-    const partner = getConversationPartner(c, currentUser);
-    const matchSearch = partner.displayName.toLowerCase().includes(searchQuery.toLowerCase()) ||
-                        partner.username.toLowerCase().includes(searchQuery.toLowerCase()) ||
-                        c.lastMessage.toLowerCase().includes(searchQuery.toLowerCase()) ||
-                        (c.relatedProductTitle && c.relatedProductTitle.toLowerCase().includes(searchQuery.toLowerCase()));
-    return matchSearch;
-  });
+  const filteredConversations = useMemo(() => {
+    const q = debouncedSearchQuery.toLowerCase();
+    if (!q) return modeConversations;
+    return modeConversations.filter(c => {
+      const partner = getConversationPartner(c, currentUser);
+      return partner.displayName.toLowerCase().includes(q) ||
+             partner.username.toLowerCase().includes(q) ||
+             c.lastMessage.toLowerCase().includes(q) ||
+             Boolean(c.relatedProductTitle && c.relatedProductTitle.toLowerCase().includes(q));
+    });
+  }, [modeConversations, currentUser, debouncedSearchQuery]);
 
   const handleSelectConversation = (convId: string) => {
     if (!modeConversations.some(c => c.id === convId)) return;
