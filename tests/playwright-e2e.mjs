@@ -8091,14 +8091,18 @@ async function suite_idempotency_pw(__suiteExit) {
             type: 'social',
             messages: [{ id: uuid('msg_init'), text: `Debounce conv ${RUN_ID}` }]
           }, { Cookie: userB.cookie });
+          const actualConvId = convDebounceRes.json?.id || convDebounceId;
+          if (!createdConvIds.includes(actualConvId)) createdConvIds.push(actualConvId);
           await page.getByTestId('nav-section-social').click({ timeout: 5000 });
           await sleep(250);
           await page.getByTestId('nav-tab-social-messages').click({ timeout: 5000 });
           const mhSearch = page.getByTestId('messages-search-social');
-          const mhCard = page.getByTestId(`conv-card-${convDebounceId}`);
+          const mhCard = page.getByTestId(`conv-card-${actualConvId}`);
           await mhSearch.waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
           await mhCard.waitFor({ state: 'visible', timeout: 6000 }).catch(() => {});
-          if (await mhSearch.isVisible().catch(() => false) && await mhCard.isVisible().catch(() => false)) {
+          const mhSearchVis = await mhSearch.isVisible().catch(() => false);
+          const mhCardVis = await mhCard.isVisible().catch(() => false);
+          if (mhSearchVis && mhCardVis) {
             const noMatch = `__nomatch_mh_${RUN_ID}__`;
             await mhSearch.fill(noMatch);
             const inputVal = await mhSearch.inputValue();
@@ -8113,7 +8117,7 @@ async function suite_idempotency_pw(__suiteExit) {
               'MessagesHub debounces search filtering (200ms + useMemo) while keeping input & clear instant',
               `inputOk=${inputVal === noMatch}, immediate=${stillVisibleImmediately}, hidden=${hiddenAfterDebounce}, restored=${restoredAfterClear}`);
           } else {
-            record('PLAYWRIGHT', 'P8', false, 'MessagesHub search debounce', `search input or conversation card not visible (createStatus=${convDebounceRes.status})`);
+            record('PLAYWRIGHT', 'P8', false, 'MessagesHub search debounce', `searchVis=${mhSearchVis}, cardVis=${mhCardVis}, createStatus=${convDebounceRes.status}, actualId=${actualConvId}`);
           }
 
           // P5: LogoutConfirmModal rapid double-click confirm sends only 1 POST /api/auth/logout
@@ -8142,7 +8146,7 @@ async function suite_idempotency_pw(__suiteExit) {
             user: localStorage.getItem('socialcart_user'),
             guestConvs: localStorage.getItem('socialcart_conversations_guest')
           }));
-          const noGuestBleed = !guestAfterLogout.guestConvs || !guestAfterLogout.guestConvs.includes(convDebounceId);
+          const noGuestBleed = !guestAfterLogout.guestConvs || (!guestAfterLogout.guestConvs.includes(actualConvId) && !guestAfterLogout.guestConvs.includes(convDebounceId));
           record('PLAYWRIGHT', 'P9',
             pagehideFlushResult.ok &&
             guestAfterLogout.loggedIn === 'false' && !guestAfterLogout.user && noGuestBleed,

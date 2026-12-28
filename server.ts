@@ -3216,7 +3216,15 @@ app.post(["/api/conversations", "/conversations"], (req, res) => {
         });
         addedCount += 1;
       }
+      const prevHiddenFor = Array.isArray(existing.hiddenForUserIds) ? existing.hiddenForUserIds : [];
+      const wasHiddenBySender = prevHiddenFor.includes(sessionUser.id);
+      const nextHiddenFor = wasHiddenBySender ? prevHiddenFor.filter((id: string) => id !== sessionUser.id) : prevHiddenFor;
       if (addedCount === 0) {
+        if (wasHiddenBySender) {
+          convs[existingIndex] = { ...existing, hiddenForUserIds: nextHiddenFor };
+          writeJsonFile(CONVERSATIONS_FILE, convs);
+          return res.json(convs[existingIndex]);
+        }
         return res.json(existing);
       }
       const mergedMsgs = Array.from(msgMap.values()).sort((a, b) =>
@@ -3234,6 +3242,7 @@ app.post(["/api/conversations", "/conversations"], (req, res) => {
         id: existing.id,
         creatorId: existing.creatorId,
         participantId: existing.participantId,
+        hiddenForUserIds: nextHiddenFor,
         messages: mergedMsgs,
         unreadCountById: nextUnreadById,
         lastMessage: lastMsg ? (lastMsg.text || (lastMsg.media?.length ? "ملف وسائط مرفق" : "")) : existing.lastMessage,
