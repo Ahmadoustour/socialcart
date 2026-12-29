@@ -5283,6 +5283,31 @@ async function suite_pagination_unit(__suiteExit) {
       'fetchRemoteOrdersPage runtime verifies q/AbortSignal/HTTP 500 outcomes and App.tsx keeps modals & logout synced with search state',
       `rt=${ordersRtOk} wiring=${modalAndLogoutOk}`
     );
+
+    // PG-U14: mergePostLists prepends genuinely newer posts and appends older posts (polling/pagination)
+    const ordExisting = [
+      { id: 'p_10', title: 'P10', comments: [], createdAt: '2026-02-10T00:00:00.000Z' },
+      { id: 'p_09', title: 'P09', comments: [], createdAt: '2026-02-09T00:00:00.000Z' },
+    ];
+    const ordIncoming = [
+      { id: 'p_11', title: 'P11', comments: [], createdAt: '2026-02-11T00:00:00.000Z' },
+      { id: 'p_10', title: 'P10', comments: [], createdAt: '2026-02-10T00:00:00.000Z' },
+      { id: 'p_09', title: 'P09', comments: [], createdAt: '2026-02-09T00:00:00.000Z' },
+      { id: 'p_01', title: 'P01', comments: [], createdAt: '2026-02-01T00:00:00.000Z' },
+      { id: 'p_08', title: 'P08', comments: [], createdAt: '2026-02-08T00:00:00.000Z' },
+      { id: 'p_05', title: 'P05', comments: [], createdAt: '2026-02-05T00:00:00.000Z' },
+    ];
+    const ordMerged = pu.mergePostLists(ordExisting, ordIncoming, {
+      isAuthoritativeSnapshot: true,
+      isPartialPage: false,
+    });
+    const ordMergedIds = ordMerged.map(p => p.id).join(',');
+    record(
+      'PG-U14',
+      ordMergedIds === 'p_11,p_10,p_09,p_08,p_05,p_01',
+      'mergePostLists prepends genuinely newer posts and appends older posts in descending order without jumping above newer posts',
+      `got=${ordMergedIds}`
+    );
   } finally {
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
   }

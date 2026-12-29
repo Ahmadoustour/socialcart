@@ -296,14 +296,14 @@ async function suite_social_e2e(__suiteExit) {
         const loginBtns = await page.getByRole('button', { name: /تسجيل الدخول/ }).count();
         assert(loginBtns === 0, `[${label}] Session lost on reload ${reloadIdx}/${TOTAL_RELOADS}`);
     
-        await verifyFn(reloadIdx);
+        await verifyFn(reloadIdx, 'after-reload');
     
         const targetElapsedMs = Math.round((reloadIdx / TOTAL_RELOADS) * MIN_SPAN_MS);
         const remainingMs = targetElapsedMs - (Date.now() - startTime);
         if (remainingMs > 0) {
           await page.waitForTimeout(remainingMs);
           // Re-run verification at end of interval to catch background poll flicker
-          await verifyFn(reloadIdx);
+          await verifyFn(reloadIdx, 'after-interval');
         }
       }
     
@@ -639,8 +639,18 @@ async function suite_social_e2e(__suiteExit) {
       }
     
       // Step 3: Fresh verifier account checks ALL 100 posts (10 likes + 10 comments + rendered comment DOM) across ALL 6 reloads + clean context
-      const assertAll100PostsInDOM = async (targetPage, stageLabel) => {
-        await targetPage.locator(`[data-post-id="${postIds[0]}"]`).waitFor({ timeout: 10000 });
+      const assertAll100PostsInDOM = async (targetPage, stageLabel, waitForHydration = true) => {
+        if (waitForHydration) {
+          try {
+            await targetPage.waitForFunction(
+              (ids) => ids.every(id => Boolean(document.querySelector(`[data-post-id="${id}"]`))),
+              postIds,
+              { timeout: 15000 }
+            );
+          } catch {
+            // Fall through to full assertion below so exact missing/mismatched posts are reported
+          }
+        }
         const result = await targetPage.evaluate((expected) => {
           const failures = [];
           for (const item of expected) {
@@ -692,8 +702,8 @@ async function suite_social_e2e(__suiteExit) {
         await assertAll100PostsInDOM(pageV, 'SuiteB-Initial');
     
         // Anti-flicker check across ALL 6 reloads / 15s inspecting ALL 100 posts on EVERY reload
-        await verifyAcrossSixReloads(pageV, async (reloadIdx) => {
-          await assertAll100PostsInDOM(pageV, `SuiteB-Reload#${reloadIdx}`);
+        await verifyAcrossSixReloads(pageV, async (reloadIdx, phase) => {
+          await assertAll100PostsInDOM(pageV, `SuiteB-Reload#${reloadIdx}`, phase !== 'after-interval');
         }, 'SuiteB-Verifier');
     
         // Also verify ALL 100 posts + 1000 likes + 1000 comments in a brand-new clean BrowserContext (0 localStorage)

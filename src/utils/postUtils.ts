@@ -75,7 +75,8 @@ function sortCommentsList(comments: any[]): any[] {
  * - Respects in-flight local likes/comments/creations and local deletions to guarantee zero UI flicker.
  * - Removes posts deleted remotely by another user when merging an authoritative server snapshot.
  * - STABILITY GUARANTEE: Existing posts retain their exact position in the feed;
- *   they will NEVER jump up or down. New posts are sorted deterministically and prepended.
+ *   they will NEVER jump up or down. Genuinely newer posts are sorted deterministically
+ *   and prepended, while older incoming posts (from pagination or polling) are appended.
  * - IMMUTABILITY: A post's createdAt timestamp is strictly preserved.
  */
 export function mergePostLists(
@@ -208,14 +209,39 @@ export function mergePostLists(
     }
   });
 
-  // Sort brand-new posts deterministically (newest first, with secondary tie-breaker by ID)
-  brandNewPosts.sort((a, b) => {
-    const timeA = new Date(a.createdAt || 0).getTime() || 0;
-    const timeB = new Date(b.createdAt || 0).getTime() || 0;
+  const getPostTime = (p: Post) => new Date(p.createdAt || 0).getTime() || 0;
+  const comparePostsDesc = (a: Post, b: Post) => {
+    const timeA = getPostTime(a);
+    const timeB = getPostTime(b);
     if (timeB !== timeA) return timeB - timeA;
     return String(b.id).localeCompare(String(a.id));
-  });
+  };
 
-  // Prepend genuinely new posts to the stable existing list
-  return [...brandNewPosts, ...updatedExistingPosts];
+  // Sort brand-new posts deterministically (newest first, with secondary tie-breaker by ID)
+  brandNewPosts.sort(comparePostsDesc);
+
+  if (updatedExistingPosts.length === 0) {
+    return brandNewPosts;
+  }
+
+  // Anchor on the newest existing post so genuinely new posts are prepended
+  // while older posts from pagination or polling are appended instead of jumping to the top.
+  let newestExisting = updatedExistingPosts[0];
+  for (let i = 1; i < updatedExistingPosts.length; i++) {
+    if (comparePostsDesc(updatedExistingPosts[i], newestExisting) < 0) {
+      newestExisting = updatedExistingPosts[i];
+    }
+  }
+
+  const newerPosts: Post[] = [];
+  const olderPosts: Post[] = [];
+  for (const post of brandNewPosts) {
+    if (comparePostsDesc(post, newestExisting) < 0) {
+      newerPosts.push(post);
+    } else {
+      olderPosts.push(post);
+    }
+  }
+
+  return [...newerPosts, ...updatedExistingPosts, ...olderPosts];
 }
