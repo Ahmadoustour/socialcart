@@ -8390,7 +8390,9 @@ async function suite_pagination_e2e(__suiteExit) {
         sellerId: buyer.user.id,
         sellerUsername: buyer.user.username,
         seller: { id: buyer.user.id, username: buyer.user.username, displayName: buyer.user.displayName, rating: 0, reviewsCount: 0 },
-        title: n === 1 ? 'OLDER_PAGE2_PRODUCT_MARKER' : `E2E Product ${n}`,
+        title: n === 1
+          ? 'OLDER_PAGE2_PRODUCT_MARKER'
+          : (n === 3 ? 'OLD_UNRATED_PRODUCT_SEARCH_MARKER' : `E2E Product ${n}`),
         description: `Prod Desc ${n}`,
         category: 'templates',
         price: 10 + n,
@@ -8445,6 +8447,32 @@ async function suite_pagination_e2e(__suiteExit) {
         hasRatedSeller: false,
         purchasedAt: isoAt(5),
       },
+      ...Array.from({ length: 20 }, (_, i) => ({
+        id: `ord_e2e_buy_recent_${i + 1}`,
+        buyerId: buyer.user.id,
+        sellerId: seller.user.id,
+        productId: 'prod_e2e_25',
+        productTitle: `Recent Purchase ${i + 1}`,
+        quantity: 1,
+        unitPrice: 5,
+        totalPaid: 5,
+        status: 'completed',
+        hasRatedSeller: true,
+        purchasedAt: isoAt(400 + i),
+      })),
+      {
+        id: 'ord_e2e_buy_oldest',
+        buyerId: buyer.user.id,
+        sellerId: seller.user.id,
+        productId: 'prod_e2e_01',
+        productTitle: 'OLDER_PAGE2_ORDER_SEARCH_MARKER',
+        quantity: 1,
+        unitPrice: 15,
+        totalPaid: 15,
+        status: 'completed',
+        hasRatedSeller: false,
+        purchasedAt: isoAt(1),
+      },
     ];
     fs.writeFileSync(path.join(TMP_DATA, 'orders.json'), JSON.stringify(orders, null, 2));
 
@@ -8462,7 +8490,12 @@ async function suite_pagination_e2e(__suiteExit) {
         lastMessageTime: isoAt(n),
         unreadCount: isUnreadSocialP2 ? 3 : 0,
         lastSenderId: isUnreadSocialP2 ? seller.user.id : buyer.user.id,
-        messages: [{ id: `me_${n}`, senderId: isUnreadSocialP2 ? seller.user.id : buyer.user.id, text: isUnreadSocialP2 ? 'OLDER_PAGE2_CONV_MARKER' : `Msg ${n}`, createdAt: isoAt(n), ...(isUnreadSocialP2 ? {} : { readByIds: [other.user.id] }) }],
+        messages: isUnreadSocialP2
+          ? [
+              { id: 'me_1_old', senderId: seller.user.id, text: 'SECRET_OLD_INNER_MSG', createdAt: isoAt(0) },
+              { id: 'me_1', senderId: seller.user.id, text: 'OLDER_PAGE2_CONV_MARKER', createdAt: isoAt(n) },
+            ]
+          : [{ id: `me_${n}`, senderId: buyer.user.id, text: `Msg ${n}`, createdAt: isoAt(n), readByIds: [other.user.id] }],
       };
     });
     fs.writeFileSync(path.join(TMP_DATA, 'conversations.json'), JSON.stringify(conversations, null, 2));
@@ -8515,6 +8548,8 @@ async function suite_pagination_e2e(__suiteExit) {
     await page.goto(BASE, { waitUntil: 'domcontentloaded' });
     await page.locator('[data-testid="nav-section-market"]').click();
     await page.locator('[data-testid="nav-tab-purchases"]').click();
+    await page.locator('[data-testid="load-more-orders"]').waitFor({ timeout: 10000 });
+    await page.locator('[data-testid="load-more-orders"]').click();
     await page.locator('[data-testid="order-card-ord_e2e_buy_01"]').waitFor({ timeout: 10000 });
     await page.locator('[data-testid="order-rate-ord_e2e_buy_01"]').click();
     await page.locator('[data-testid="review-star-5"]').click();
@@ -8524,6 +8559,9 @@ async function suite_pagination_e2e(__suiteExit) {
     await page.reload({ waitUntil: 'domcontentloaded' });
     await page.locator('[data-testid="nav-section-market"]').click();
     await page.locator('[data-testid="nav-tab-purchases"]').click();
+    await page.locator('[data-testid="load-more-orders"]').waitFor({ timeout: 10000 });
+    await page.locator('[data-testid="load-more-orders"]').click();
+    await page.locator('[data-testid="order-card-ord_e2e_buy_01"]').waitFor({ timeout: 10000 });
     const rateDisabledAfterReload = await page.locator('[data-testid="order-rate-ord_e2e_buy_01"]').isDisabled();
     record('PG-E03', rateDisabledAfterReload, 'PurchasesView shows buyer orders (role=buyer) and atomically rates product not on page 1');
 
@@ -8575,7 +8613,7 @@ async function suite_pagination_e2e(__suiteExit) {
       'PG-E06',
       Array.isArray(backup.posts) && backup.posts.length === 25 &&
         Array.isArray(backup.products) && backup.products.length === 24 &&
-        Array.isArray(backup.orders) && backup.orders.length === 24 &&
+        Array.isArray(backup.orders) && backup.orders.length === 45 &&
         hasCommentsCount,
       'ProfileView backup downloads full server records beyond page 1 with commentsCount',
       `posts=${backup.posts?.length} products=${backup.products?.length} orders=${backup.orders?.length} cmtCnt=${hasCommentsCount}`
@@ -8597,6 +8635,212 @@ async function suite_pagination_e2e(__suiteExit) {
     const otherBadgeCount = await otherPage.locator('[data-testid="nav-unread-social-badge"]').count();
     record('PG-E07', otherBadgeCount === 0, 'Other user session has isolated/reset unread badge state');
     await otherCtx.close();
+
+    // PG-E08..PG-E13: Server-Side Search E2E (fresh page 1 without clicking Load More)
+    const searchCtx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    await searchCtx.addCookies(buyer.cookies);
+    await searchCtx.addInitScript((u) => {
+      if (!sessionStorage.getItem('__pg_e2e_search_seeded')) {
+        sessionStorage.setItem('__pg_e2e_search_seeded', '1');
+        localStorage.setItem('socialcart_user', JSON.stringify(u));
+        localStorage.setItem('socialcart_logged_in', 'true');
+      }
+    }, buyer.user);
+    const sp = await searchCtx.newPage();
+    await sp.goto(BASE, { waitUntil: 'domcontentloaded' });
+
+    // PG-E08: SocialFeed finds off-page-1 post via server search, survives >8s polling, keeps serverTags, and clears cleanly
+    const postSearchInput = sp.locator('[data-testid="social-search-input"]');
+    await postSearchInput.waitFor({ timeout: 10000 });
+    await postSearchInput.fill('OLDER_PAGE2_POST_MARKER');
+    await sp.getByText('OLDER_PAGE2_POST_MARKER').first().waitFor({ timeout: 10000 });
+    await sp.waitForTimeout(8500);
+    const postSearchSurvived = await sp.getByText('OLDER_PAGE2_POST_MARKER').first().isVisible();
+    const postSearchNoLeak = (await sp.getByText('E2E Post 25').count()) === 0;
+    const tagStillVisible = await sp.locator('button', { hasText: 'tag_from_page2' }).first().isVisible();
+    await sp.locator('[data-testid="social-search-clear"]').click();
+    await sp.getByText('E2E Post 25').first().waitFor({ timeout: 10000 });
+    record('PG-E08', postSearchSurvived && postSearchNoLeak && tagStillVisible, 'SocialFeed searches off-page-1 post directly, survives polling without mixing, keeps serverTags, and clears');
+
+    // PG-E09: Marketplace finds off-page-1 unrated product via server search without clicking Load More
+    const marketCtx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    await marketCtx.addCookies(buyer.cookies);
+    await marketCtx.addInitScript((u) => {
+      if (!sessionStorage.getItem('__pg_e2e_market_seeded')) {
+        sessionStorage.setItem('__pg_e2e_market_seeded', '1');
+        localStorage.setItem('socialcart_user', JSON.stringify(u));
+        localStorage.setItem('socialcart_logged_in', 'true');
+      }
+    }, buyer.user);
+    const mp = await marketCtx.newPage();
+    await mp.goto(BASE, { waitUntil: 'domcontentloaded' });
+    await mp.locator('[data-testid="nav-section-market"]').click();
+    await mp.locator('[data-testid="nav-tab-marketplace"]').click();
+    const marketSearchInput = mp.locator('[data-testid="market-search-input"]');
+    await marketSearchInput.waitFor({ timeout: 10000 });
+    await mp.getByText('E2E Product 25').first().waitFor({ timeout: 10000 });
+    const initiallyAbsent = (await mp.getByText('OLD_UNRATED_PRODUCT_SEARCH_MARKER').count()) === 0;
+    const marketResPromise = mp.waitForResponse(
+      r => r.url().includes('/api/products') && r.url().includes('OLD_UNRATED_PRODUCT_SEARCH_MARKER') && r.status() === 200,
+      { timeout: 10000 }
+    );
+    await marketSearchInput.fill('OLD_UNRATED_PRODUCT_SEARCH_MARKER');
+    await marketResPromise;
+    await mp.getByText('OLD_UNRATED_PRODUCT_SEARCH_MARKER').first().waitFor({ timeout: 10000 });
+    await mp.getByText('E2E Product 25').first().waitFor({ state: 'detached', timeout: 5000 }).catch(() => {});
+    const marketNoLeak = (await mp.getByText('E2E Product 25').count()) === 0;
+    await mp.locator('[data-testid="market-search-clear"]').click();
+    await mp.getByText('E2E Product 25').first().waitFor({ timeout: 10000 });
+    await marketCtx.close();
+    record('PG-E09', initiallyAbsent && marketNoLeak, 'Marketplace searches off-page-1 unrated product directly from server without Load More and clears', `initAbsent=${initiallyAbsent} noLeak=${marketNoLeak}`);
+
+    // PG-E10: MessagesHub finds off-page-1 conversation matching OLD inner message text (SECRET_OLD_INNER_MSG)
+    await sp.locator('[data-testid="nav-section-social"]').click();
+    await sp.locator('[data-testid="nav-tab-social-messages"]').click();
+    const convSearchInput = sp.locator('[data-testid="messages-search-social"]');
+    await convSearchInput.waitFor({ timeout: 10000 });
+    await convSearchInput.fill('SECRET_OLD_INNER_MSG');
+    await sp.locator('[data-testid="conv-card-conv_e2e_01"]').waitFor({ timeout: 10000 });
+    record('PG-E10', true, 'MessagesHub searches off-page-1 conversation by old inner message text directly from server');
+
+    // PG-E11: PurchasesView finds off-page-1 purchase via purchases-search-input & clears cleanly
+    await sp.locator('[data-testid="nav-section-market"]').click();
+    await sp.locator('[data-testid="nav-tab-purchases"]').click();
+    const purSearchInput = sp.locator('[data-testid="purchases-search-input"]');
+    await purSearchInput.waitFor({ timeout: 10000 });
+    await purSearchInput.fill('OLDER_PAGE2_ORDER_SEARCH_MARKER');
+    await sp.locator('[data-testid="order-card-ord_e2e_buy_oldest"]').waitFor({ timeout: 10000 });
+    const purNoLeak = (await sp.locator('[data-testid="order-card-ord_e2e_buy_recent_20"]').count()) === 0;
+    await sp.locator('[data-testid="purchases-search-clear"]').click();
+    await sp.locator('[data-testid="order-card-ord_e2e_buy_recent_20"]').waitFor({ timeout: 10000 });
+    record('PG-E11', purNoLeak, 'PurchasesView searches off-page-1 purchase directly from server and clears back to main list');
+
+    // PG-E12: Server 500 error during search renders explicit error state (NOT empty results)
+    await sp.route('**/api/orders*q=*', async route => {
+      await route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'INTERNAL_ERROR' }) });
+    });
+    await purSearchInput.fill('TRIGGER_ERROR_500');
+    await sp.locator('[data-testid="purchases-search-error"]').waitFor({ timeout: 10000 });
+    const errNotEmpty = (await sp.locator('[data-testid="purchases-search-empty"]').count()) === 0;
+    await sp.unroute('**/api/orders*q=*');
+    await sp.locator('[data-testid="purchases-search-clear"]').click();
+    record('PG-E12', errNotEmpty, 'Search 500 error shows explicit error banner instead of false empty results');
+
+    // PG-E13: Delayed stale search response is ignored so newer query wins
+    await sp.locator('[data-testid="nav-section-social"]').click();
+    await sp.locator('[data-testid="nav-tab-feed"]').click();
+    await sp.route('**/api/posts*q=*', async route => {
+      const url = route.request().url();
+      if (url.includes('STALE_FIRST_QUERY')) {
+        await new Promise(r => setTimeout(r, 900));
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            items: [{ id: 'stale_fake', userId: seller.user.id, author: seller.user, title: 'STALE_WRONG_RESULT', description: 'bad', media: [], likesCount: 0, likedByMe: false, sharesCount: 0, comments: [], createdAt: isoAt(1), tags: [] }],
+            nextCursor: null,
+            hasMore: false,
+          })
+        });
+        return;
+      }
+      await route.continue();
+    });
+    await sp.locator('[data-testid="social-search-input"]').fill('STALE_FIRST_QUERY');
+    await sp.waitForTimeout(350);
+    await sp.locator('[data-testid="social-search-input"]').fill('OLDER_PAGE2_POST_MARKER');
+    await sp.getByText('OLDER_PAGE2_POST_MARKER').first().waitFor({ timeout: 10000 });
+    await sp.waitForTimeout(1000);
+    const staleAbsent = (await sp.getByText('STALE_WRONG_RESULT').count()) === 0;
+    const latestVisible = await sp.getByText('OLDER_PAGE2_POST_MARKER').first().isVisible();
+    await sp.unroute('**/api/posts*q=*');
+    record('PG-E13', staleAbsent && latestVisible, 'Delayed stale search response is ignored and latest query result stays rendered');
+
+    // PG-E14: Switching tabs resets ghost search results so returning shows main feed with empty input
+    const tabCtx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    await tabCtx.addCookies(buyer.cookies);
+    await tabCtx.addInitScript((u) => {
+      if (!sessionStorage.getItem('__pg_e2e_tab_seeded')) {
+        sessionStorage.setItem('__pg_e2e_tab_seeded', '1');
+        localStorage.setItem('socialcart_user', JSON.stringify(u));
+        localStorage.setItem('socialcart_logged_in', 'true');
+      }
+    }, buyer.user);
+    const tp = await tabCtx.newPage();
+    await tp.goto(BASE, { waitUntil: 'domcontentloaded' });
+    await tp.locator('[data-testid="social-search-input"]').waitFor({ timeout: 10000 });
+    await tp.locator('[data-testid="social-search-input"]').fill('OLDER_PAGE2_POST_MARKER');
+    await tp.getByText('OLDER_PAGE2_POST_MARKER').first().waitFor({ timeout: 10000 });
+    const post25HiddenDuringSearch = (await tp.getByText('E2E Post 25').count()) === 0;
+    await tp.locator('[data-testid="nav-section-market"]').click();
+    await tp.locator('[data-testid="nav-tab-marketplace"]').click();
+    await tp.locator('[data-testid="market-search-input"]').waitFor({ timeout: 8000 });
+    await tp.locator('[data-testid="nav-section-social"]').click();
+    await tp.locator('[data-testid="nav-tab-feed"]').click();
+    const feedInputVal = await tp.locator('[data-testid="social-search-input"]').inputValue();
+    await tp.getByText('E2E Post 25').first().waitFor({ timeout: 5000 }).catch(() => {});
+    const markerCnt = await tp.getByText('OLDER_PAGE2_POST_MARKER').count();
+    const post25Cnt = await tp.getByText('E2E Post 25').count();
+    const mainFeedRestored = post25HiddenDuringSearch && markerCnt === 0 && post25Cnt > 0;
+    await tabCtx.close();
+    record('PG-E14', feedInputVal === '' && mainFeedRestored, 'Switching tabs clears previous search state instead of showing ghost filtered results', `input="${feedInputVal}" hiddenDuring=${post25HiddenDuringSearch} marker=${markerCnt} post25=${post25Cnt}`);
+
+    // PG-E15: Clicking X clear then immediately clicking a hashtag pill triggers tag search without dropping it
+    let tagRequested = false;
+    await sp.route('**/api/posts*tag=*', async route => {
+      tagRequested = true;
+      await route.continue();
+    });
+    await sp.locator('[data-testid="social-search-input"]').fill('OLDER_PAGE2_POST_MARKER');
+    await sp.getByText('OLDER_PAGE2_POST_MARKER').first().waitFor({ timeout: 10000 });
+    await sp.locator('[data-testid="social-search-clear"]').click();
+    const tagBtn = sp.locator('button', { hasText: 'general' }).first();
+    await tagBtn.waitFor({ timeout: 5000 });
+    await tagBtn.click();
+    await sp.waitForTimeout(500);
+    await sp.unroute('**/api/posts*tag=*');
+    record('PG-E15', tagRequested, 'Clicking X clear then immediately clicking a hashtag pill emits tag search cleanly without race drop', `tagRequested=${tagRequested}`);
+
+    // Reset back to default feed
+    await sp.locator('[data-testid="social-search-reset"]').click().catch(() => {});
+    await sp.waitForTimeout(300);
+
+    // PG-E16: Load-more HTTP 500 during active search keeps page-1 results visible with compact inline error banner
+    await sp.route('**/api/posts*q=*', async route => {
+      const url = route.request().url();
+      if (url.includes('INLINE_ERR_QUERY') && url.includes('cursor=')) {
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'LOAD_MORE_FAIL' })
+        });
+        return;
+      }
+      if (url.includes('INLINE_ERR_QUERY')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            items: [{ id: 'p_err_1', userId: seller.user.id, author: seller.user, title: 'INLINE_PAGE1_VISIBLE_POST', description: 'page1 ok', media: [], likesCount: 0, likedByMe: false, sharesCount: 0, comments: [], createdAt: isoAt(1), tags: [] }],
+            nextCursor: 'fake_cursor_p2',
+            hasMore: true,
+          })
+        });
+        return;
+      }
+      await route.continue();
+    });
+    await sp.locator('[data-testid="social-search-input"]').fill('INLINE_ERR_QUERY');
+    await sp.getByText('INLINE_PAGE1_VISIBLE_POST').first().waitFor({ timeout: 10000 });
+    await sp.locator('[data-testid="load-more-posts"]').click();
+    await sp.locator('[data-testid="social-search-inline-error"]').waitFor({ timeout: 8000 });
+    const page1Kept = await sp.getByText('INLINE_PAGE1_VISIBLE_POST').first().isVisible();
+    const inlineVisible = await sp.locator('[data-testid="social-search-inline-error"]').isVisible();
+    const fullErrorAbsent = (await sp.locator('[data-testid="social-search-error"]').count()) === 0;
+    await sp.unroute('**/api/posts*q=*');
+    record('PG-E16', page1Kept && inlineVisible && fullErrorAbsent, 'Load-more search 500 keeps page-1 results visible and shows compact inline error banner');
+
+    await searchCtx.close();
     await context.close();
   } finally {
     if (browser) await browser.close().catch(() => {});

@@ -7,7 +7,16 @@ import nodemailer, { type Transporter } from "nodemailer";
 import dotenv from "dotenv";
 import { registerAuthSecurityRoutes, isSafeImageDataUrl, SAFE_IMAGE_DATA_URL_RX } from "./serverAuthSecurity";
 import { DANGEROUS_EXTENSIONS, SUSPICIOUS_DOMAINS, HIGH_RISK_TLDS, extractNormalizedHostname } from "./src/utils/securityLists";
-import { hasPaginationParams, parsePaginationParams, paginateKeyset, encodeCursor, toEpochMs } from "./serverPagination";
+import {
+  hasPaginationParams,
+  parsePaginationParams,
+  paginateKeyset,
+  encodeCursor,
+  toEpochMs,
+  normalizeSearchQuery,
+  stripSearchPrefix,
+  matchesOrderStatusQuery
+} from "./serverPagination";
 
 dotenv.config();
 
@@ -1921,7 +1930,7 @@ app.get("/api/posts", (req, res) => {
     .sort((a, b) => b[1] - a[1])
     .map(([tag]) => tag);
 
-  const q = typeof req.query.q === "string" ? req.query.q.trim().toLowerCase() : "";
+  const q = normalizeSearchQuery(req.query.q);
   const tagFilter = typeof req.query.tag === "string" ? req.query.tag.trim().replace(/^#/, "").toLowerCase() : "";
   const authorIdFilter = typeof req.query.authorId === "string" ? req.query.authorId.trim() : "";
 
@@ -1935,13 +1944,13 @@ app.get("/api/posts", (req, res) => {
     );
   }
   if (q) {
-    const cleanQ = q.replace(/^#/, "");
+    const cleanQ = stripSearchPrefix(q);
     filteredPosts = filteredPosts.filter(p =>
       String(p.title || "").toLowerCase().includes(q) ||
       String(p.description || "").toLowerCase().includes(q) ||
-      String(p.author?.displayName || "").toLowerCase().includes(q) ||
-      String(p.author?.username || "").toLowerCase().includes(q) ||
-      (Array.isArray(p.tags) && p.tags.some((t: any) => String(t || "").toLowerCase().includes(cleanQ)))
+      String(p.author?.displayName || p.authorDisplayName || "").toLowerCase().includes(q) ||
+      (cleanQ.length > 0 && String(p.author?.username || p.authorUsername || "").toLowerCase().includes(cleanQ)) ||
+      (cleanQ.length > 0 && Array.isArray(p.tags) && p.tags.some((t: any) => String(t || "").toLowerCase().includes(cleanQ)))
     );
   }
 
@@ -2364,7 +2373,7 @@ app.get("/api/products", (req, res) => {
       };
     });
 
-  const q = typeof req.query.q === "string" ? req.query.q.trim().toLowerCase() : "";
+  const q = normalizeSearchQuery(req.query.q);
   const category = typeof req.query.category === "string" ? req.query.category.trim() : "";
   const sellerId = typeof req.query.sellerId === "string" ? req.query.sellerId.trim() : "";
   const sortByRaw = typeof req.query.sortBy === "string" ? req.query.sortBy.trim().toLowerCase() : "";
@@ -2380,11 +2389,12 @@ app.get("/api/products", (req, res) => {
     filtered = filtered.filter(p => String(p.category || "") === category);
   }
   if (q) {
+    const cleanQ = stripSearchPrefix(q);
     filtered = filtered.filter(p =>
       String(p.title || "").toLowerCase().includes(q) ||
       String(p.description || "").toLowerCase().includes(q) ||
-      String(p.seller?.displayName || "").toLowerCase().includes(q) ||
-      String(p.seller?.username || "").toLowerCase().includes(q) ||
+      String(p.seller?.displayName || p.sellerDisplayName || "").toLowerCase().includes(q) ||
+      (cleanQ.length > 0 && String(p.seller?.username || p.sellerUsername || "").toLowerCase().includes(cleanQ)) ||
       String(p.category || "").toLowerCase().includes(q)
     );
   }
@@ -3092,6 +3102,7 @@ app.get(["/api/orders", "/orders"], (req, res) => {
   const sessionUser = requireAuthSession(req, res);
   if (!sessionUser) return;
   const { sellerId, role } = req.query;
+  const q = normalizeSearchQuery(req.query.q);
   const orders = readJsonFile<any[]>(ORDERS_FILE, []);
   const wantSeller = (typeof sellerId === "string" && sellerId.trim().length > 0) || role === "seller";
   const wantBuyer = role === "buyer";
@@ -3105,6 +3116,42 @@ app.get(["/api/orders", "/orders"], (req, res) => {
     filtered = orders.filter(
       o => o && ((o.buyerId === sessionUser.id && !o.buyerDeleted) || (o.sellerId === sessionUser.id && !o.sellerDeleted))
     );
+  }
+
+  if (q) {
+    const cleanQ = stripSearchPrefix(q);
+    const users = readJsonFile<any[]>(USERS_FILE, []);
+    const userById = new Map<string, any>();
+    users.forEach(u => { if (u && u.id) userById.set(u.id, u); });
+    filtered = filtered.filter(o => {
+      const sellerUser = !o.sellerDeleted && o.sellerId ? userById.get(o.sellerId) : undefined;
+      const buyerUser = !o.buyerDeleted && o.buyerId ? userById.get(o.buyerId) : undefined;
+      const matchSeller =
+        (cleanQ.length > 0 && (
+          String(o.sellerUsername || "").toLowerCase().includes(cleanQ) ||
+          String(sellerUser?.username || "").toLowerCase().includes(cleanQ)
+        )) ||
+        String(o.sellerDisplayName || "").toLowerCase().includes(q) ||
+        String(sellerUser?.displayName || "").toLowerCase().includes(q);
+      const matchBuyer =
+        (cleanQ.length > 0 && (
+          String(o.buyerUsername || "").toLowerCase().includes(cleanQ) ||
+          String(buyerUser?.username || "").toLowerCase().includes(cleanQ)
+        )) ||
+        String(o.buyerDisplayName || "").toLowerCase().includes(q) ||
+        String(buyerUser?.displayName || "").toLowerCase().includes(q);
+      const matchCounterparty = wantBuyer
+        ? matchSeller
+        : wantSeller
+          ? matchBuyer
+          : (o.buyerId === sessionUser.id ? matchSeller : matchBuyer);
+      return (
+        String(o.id || "").toLowerCase().includes(q) ||
+        String(o.productTitle || "").toLowerCase().includes(q) ||
+        matchCounterparty ||
+        matchesOrderStatusQuery(o.status, q)
+      );
+    });
   }
 
   const sorted = [...filtered].sort((a, b) => {
@@ -3468,22 +3515,36 @@ app.get(["/api/conversations", "/conversations"], (req, res) => {
     });
 
     const typeFilter = typeof req.query.type === "string" ? req.query.type.trim().toLowerCase() : "";
-    const q = typeof req.query.q === "string" ? req.query.q.trim().toLowerCase() : "";
+    const q = normalizeSearchQuery(req.query.q);
 
     let filtered = userConvs;
     if (typeFilter === "social" || typeFilter === "market") {
       filtered = filtered.filter(c => c.type === typeFilter);
     }
     if (q) {
-      const cleanQ = q.replace(/^@/, "");
-      filtered = filtered.filter(c =>
-        String(c.participantUsername || "").toLowerCase().includes(cleanQ) ||
-        String(c.participantDisplayName || "").toLowerCase().includes(q) ||
-        String(c.creatorUsername || "").toLowerCase().includes(cleanQ) ||
-        String(c.creatorDisplayName || "").toLowerCase().includes(q) ||
-        String(c.lastMessage || "").toLowerCase().includes(q) ||
-        String(c.relatedProductTitle || "").toLowerCase().includes(q)
-      );
+      const cleanQ = stripSearchPrefix(q);
+      const users = readJsonFile<any[]>(USERS_FILE, []);
+      const userById = new Map<string, any>();
+      users.forEach(u => { if (u && u.id) userById.set(u.id, u); });
+      filtered = filtered.filter(c => {
+        const isCreator = c.creatorId === cleanId || (!c.creatorId && c.userId === cleanId);
+        const partnerId = isCreator ? c.participantId : (c.creatorId || c.userId);
+        const partnerDeleted = isCreator ? Boolean(c.participantDeleted) : Boolean(c.creatorDeleted);
+        const partnerUser = !partnerDeleted && partnerId ? userById.get(partnerId) : undefined;
+        const partnerUsername = isCreator ? c.participantUsername : c.creatorUsername;
+        const partnerDisplayName = isCreator ? c.participantDisplayName : c.creatorDisplayName;
+        return (
+          (cleanQ.length > 0 && (
+            String(partnerUsername || "").toLowerCase().includes(cleanQ) ||
+            String(partnerUser?.username || "").toLowerCase().includes(cleanQ)
+          )) ||
+          String(partnerDisplayName || "").toLowerCase().includes(q) ||
+          String(partnerUser?.displayName || "").toLowerCase().includes(q) ||
+          String(c.lastMessage || "").toLowerCase().includes(q) ||
+          String(c.relatedProductTitle || "").toLowerCase().includes(q) ||
+          (Array.isArray(c.messages) && c.messages.some((m: any) => String(m?.text || "").toLowerCase().includes(q)))
+        );
+      });
     }
 
     const sorted = [...filtered].sort((a, b) => {

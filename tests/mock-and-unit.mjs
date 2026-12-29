@@ -5100,6 +5100,90 @@ async function suite_pagination_unit(__suiteExit) {
       guardOk,
       'App.tsx guards posts/products polling when hasMore=true and rolls back review state on explicit 4xx'
     );
+
+    // PG-U09: Search normalization, prefix stripping, and Arabic/English order status aliases
+    const longQ = '  ' + 'a'.repeat(180) + '  ';
+    const normOk =
+      pg.MAX_SEARCH_QUERY_LENGTH === 120 &&
+      pg.normalizeSearchQuery('   \t\n  ') === '' &&
+      pg.normalizeSearchQuery(longQ).length === 120 &&
+      pg.normalizeSearchQuery('  Hello World  ') === 'hello world' &&
+      pg.stripSearchPrefix('@alice') === 'alice' &&
+      pg.stripSearchPrefix('#Design') === 'Design' &&
+      pg.stripSearchPrefix('@@##test') === 'test' &&
+      pg.matchesOrderStatusQuery('completed', 'مكتمل') &&
+      pg.matchesOrderStatusQuery('completed', 'مكتملة') &&
+      pg.matchesOrderStatusQuery('completed', 'completed') &&
+      pg.matchesOrderStatusQuery('refunded', 'مسترجع') &&
+      pg.matchesOrderStatusQuery('refunded', 'refunded') &&
+      pg.matchesOrderStatusQuery('refund_requested', 'قيد المراجعة') &&
+      !pg.matchesOrderStatusQuery('completed', 'مسترجع');
+    record(
+      'PG-U09',
+      normOk,
+      'Search helpers enforce whitespace ignore, 120-char cap, @/# strip, and Arabic/English order status aliases'
+    );
+
+    // PG-U10: dataService PageFetchOutcome, AbortSignal, orders q, and separate search state wiring in App.tsx
+    const dsSearchOk =
+      dsSrc.includes('export interface PageFetchOutcome<T>') &&
+      dsSrc.includes('isAbortError(err)') &&
+      dsSrc.includes("q: cleanQ || undefined") &&
+      dsSrc.includes('signal?: AbortSignal') &&
+      appSrc.includes('postsSearchAbortRef') &&
+      appSrc.includes('productsSearchAbortRef') &&
+      appSrc.includes('convsSearchAbortRef') &&
+      appSrc.includes('ordersSearchAbortRef') &&
+      appSrc.includes("sortBy: 'rating'") &&
+      appSrc.includes('abortAllSearchRequests(true)');
+    record(
+      'PG-U10',
+      dsSearchOk,
+      'dataService exposes PageFetchOutcome/AbortSignal/orders q and App.tsx isolates search state with abort & default rating sort'
+    );
+
+    // PG-U11: matchesOrderStatusQuery rejects 1-char false positives and multi-word queries containing status words
+    const statusTightOk =
+      !pg.matchesOrderStatusQuery('completed', 'م') &&
+      !pg.matchesOrderStatusQuery('completed', 'c') &&
+      !pg.matchesOrderStatusQuery('refunded', 'ا') &&
+      !pg.matchesOrderStatusQuery('refunded', 'قالب مسترجع تصميم') &&
+      !pg.matchesOrderStatusQuery('completed', 'تم الشراء قالب') &&
+      pg.matchesOrderStatusQuery('completed', 'مك') &&
+      pg.matchesOrderStatusQuery('completed', 'مكتمل') &&
+      pg.matchesOrderStatusQuery('refunded', 'مسترجع');
+    record(
+      'PG-U11',
+      statusTightOk,
+      'matchesOrderStatusQuery rejects 1-char queries and multi-word titles containing status words'
+    );
+
+    // PG-U12: Tab-switch search reset, dual-sync gaps, race-free search emit, and inline load-more error UI wiring
+    const feedSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/SocialFeed.tsx'), 'utf8');
+    const marketSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/Marketplace.tsx'), 'utf8');
+    const msgsSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/MessagesHub.tsx'), 'utf8');
+    const purchSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/PurchasesView.tsx'), 'utf8');
+    const auditWireOk =
+      appSrc.includes("if (activeTab !== 'feed') resetPostsSearch();") &&
+      appSrc.includes("if (activeTab !== 'marketplace') resetProductsSearch();") &&
+      appSrc.includes("if (activeTab !== 'messages') resetConvsSearch();") &&
+      appSrc.includes("if (activeTab !== 'purchases') resetOrdersSearch();") &&
+      appSrc.includes('updateProductsSearchItems(applySalesUpdate);') &&
+      appSrc.includes('updatePostsSearchItems(applyAuthorUpdate);') &&
+      appSrc.includes('updateProductsSearchItems(applySellerUpdate);') &&
+      !feedSrc.includes('skipNextSearchEmitRef') &&
+      !marketSrc.includes('skipNextSearchEmitRef') &&
+      !msgsSrc.includes('skipNextSearchEmitRef') &&
+      !purchSrc.includes('skipNextSearchEmitRef') &&
+      feedSrc.includes('social-search-inline-error') &&
+      marketSrc.includes('market-search-inline-error') &&
+      msgsSrc.includes('messages-search-inline-error-') &&
+      purchSrc.includes('purchases-search-inline-error');
+    record(
+      'PG-U12',
+      auditWireOk,
+      'Tab-switch resets, dual-sync updates, race-free emit refs, and inline load-more error banners are wired across App & 4 views'
+    );
   } finally {
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
   }

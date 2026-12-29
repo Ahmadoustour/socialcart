@@ -23,7 +23,6 @@ import { MediaLightboxModal } from './MediaLightboxModal';
 import { formatRelativeTime } from '../utils/dateUtils';
 import { ProductCardSkeleton } from './Skeleton';
 import { ImageWithSkeleton, VideoWithSkeleton } from './MediaWithSkeleton';
-import { useDebouncedValue } from '../hooks/useDebouncedValue';
 
 interface MarketplaceProps {
   products: Product[];
@@ -38,6 +37,15 @@ interface MarketplaceProps {
   hasMore?: boolean;
   isLoadingMore?: boolean;
   onLoadMore?: () => void;
+  isSearchActive?: boolean;
+  isSearching?: boolean;
+  searchError?: string | null;
+  searchResetKey?: number;
+  onSearchChange?: (params: {
+    q: string;
+    category: string;
+    sortBy: 'rating' | 'sales' | 'price-asc' | 'price-desc';
+  }) => void;
 }
 
 export const Marketplace: React.FC<MarketplaceProps> = ({
@@ -52,12 +60,70 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
   isLoading = false,
   hasMore = false,
   isLoadingMore = false,
-  onLoadMore
+  onLoadMore,
+  isSearchActive = false,
+  isSearching = false,
+  searchError = null,
+  searchResetKey = 0,
+  onSearchChange
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
-  const debouncedSearchQuery = useDebouncedValue(searchQuery, 250);
+  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
+  const debounceTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const [selectedCategory, setSelectedCategory] = useState('الكل');
   const [sortBy, setSortBy] = useState<'rating' | 'price-asc' | 'price-desc' | 'sales'>('rating');
+  const defaultSearchKey = JSON.stringify({ q: '', category: 'الكل', sortBy: 'rating' });
+  const lastEmittedKeyRef = React.useRef(defaultSearchKey);
+  const prevResetKeyRef = React.useRef(searchResetKey);
+  const onSearchChangeRef = React.useRef(onSearchChange);
+  useEffect(() => { onSearchChangeRef.current = onSearchChange; }, [onSearchChange]);
+
+  useEffect(() => {
+    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    if (searchQuery.trim() === '') {
+      setDebouncedSearchQuery('');
+      return;
+    }
+    debounceTimerRef.current = setTimeout(() => {
+      setDebouncedSearchQuery(searchQuery);
+    }, 250);
+    return () => {
+      if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    };
+  }, [searchQuery]);
+
+  useEffect(() => {
+    if (searchResetKey !== prevResetKeyRef.current) {
+      prevResetKeyRef.current = searchResetKey;
+      if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+      lastEmittedKeyRef.current = defaultSearchKey;
+      setSearchQuery('');
+      setDebouncedSearchQuery('');
+      setSelectedCategory('الكل');
+      setSortBy('rating');
+    }
+  }, [searchResetKey, defaultSearchKey]);
+
+  useEffect(() => {
+    if (!onSearchChangeRef.current) return;
+    const cleanQ = searchQuery.trim() === '' ? '' : debouncedSearchQuery.trim();
+    const nextKey = JSON.stringify({ q: cleanQ, category: selectedCategory, sortBy });
+    if (nextKey === lastEmittedKeyRef.current) return;
+    lastEmittedKeyRef.current = nextKey;
+    onSearchChangeRef.current({ q: cleanQ, category: selectedCategory, sortBy });
+  }, [debouncedSearchQuery, selectedCategory, sortBy, searchQuery]);
+
+  const handleClearFilters = () => {
+    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    setSearchQuery('');
+    setDebouncedSearchQuery('');
+    setSelectedCategory('الكل');
+    setSortBy('rating');
+    if (onSearchChangeRef.current && lastEmittedKeyRef.current !== defaultSearchKey) {
+      lastEmittedKeyRef.current = defaultSearchKey;
+      onSearchChangeRef.current({ q: '', category: 'الكل', sortBy: 'rating' });
+    }
+  };
 
   const [lightboxState, setLightboxState] = useState<{
     isOpen: boolean;
@@ -88,6 +154,7 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
   };
 
   const filteredProducts = useMemo(() => {
+    if (isSearchActive && onSearchChange) return products;
     return products.filter(p => {
       if (!p) return false;
       const matchCat = selectedCategory === 'الكل' || p.category === selectedCategory;
@@ -106,7 +173,7 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
       if (sortBy === 'price-desc') return (b.price || 0) - (a.price || 0);
       return 0;
     });
-  }, [products, debouncedSearchQuery, selectedCategory, sortBy]);
+  }, [products, debouncedSearchQuery, selectedCategory, sortBy, isSearchActive, onSearchChange]);
 
   return (
     <div className="w-full max-w-7xl mx-auto space-y-4 sm:space-y-6 pb-14 animate-fadeIn overflow-x-hidden">
@@ -160,7 +227,17 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
             {searchQuery && (
               <button
                 type="button"
-                onClick={() => setSearchQuery('')}
+                data-testid="market-search-clear"
+                onClick={() => {
+                  if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+                  setSearchQuery('');
+                  setDebouncedSearchQuery('');
+                  const nextKey = JSON.stringify({ q: '', category: selectedCategory, sortBy });
+                  if (onSearchChangeRef.current && lastEmittedKeyRef.current !== nextKey) {
+                    lastEmittedKeyRef.current = nextKey;
+                    onSearchChangeRef.current({ q: '', category: selectedCategory, sortBy });
+                  }
+                }}
                 className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 p-1 rounded-full transition"
                 title="مسح البحث"
               >
@@ -206,11 +283,34 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
       </div>
 
       {/* Products Grid */}
-      {isLoading && products.length === 0 ? (
-        <div aria-busy="true" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-6">
+      {(isSearching || (isLoading && products.length === 0)) ? (
+        <div data-testid="market-search-loading" aria-busy="true" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-6">
           {Array.from({ length: 6 }).map((_, idx) => (
             <ProductCardSkeleton key={idx} />
           ))}
+        </div>
+      ) : searchError && isSearchActive && filteredProducts.length === 0 ? (
+        <div data-testid="market-search-error" className="bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 rounded-3xl p-8 text-center space-y-3 shadow-sm">
+          <div className="w-12 h-12 mx-auto rounded-2xl bg-rose-100 dark:bg-rose-900/50 text-rose-600 dark:text-rose-400 flex items-center justify-center">
+            <ShieldAlert className="w-6 h-6" />
+          </div>
+          <h3 className="text-sm font-bold text-rose-800 dark:text-rose-200">{searchError}</h3>
+          <div className="flex items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => onSearchChange?.({ q: searchQuery.trim(), category: selectedCategory, sortBy })}
+              className="bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold px-4 py-2 rounded-xl transition cursor-pointer"
+            >
+              إعادة المحاولة
+            </button>
+            <button
+              type="button"
+              onClick={handleClearFilters}
+              className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold px-4 py-2 rounded-xl transition cursor-pointer"
+            >
+              عرض كل المنتجات
+            </button>
+          </div>
         </div>
       ) : filteredProducts.length === 0 ? (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-8 sm:p-12 text-center space-y-4 shadow-sm">
@@ -227,13 +327,24 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
                 : 'كن أول بائع يطرح منتجاته الرقمية (قوالب، برمجيات، تصاميم، كتب) مع حماية الضمان المالي 100%!'}
             </p>
           </div>
-          <button
-            onClick={onOpenSellModal}
-            className="inline-flex items-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-6 py-2.5 rounded-xl text-xs shadow-md shadow-emerald-600/20 transition cursor-pointer"
-          >
-            <Sparkles className="w-4 h-4" />
-            <span>+ إضافة أول منتج للبيع</span>
-          </button>
+          {searchQuery || selectedCategory !== 'الكل' ? (
+            <button
+              type="button"
+              onClick={handleClearFilters}
+              className="inline-flex items-center gap-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold px-5 py-2.5 rounded-xl text-xs transition cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+              <span>إعادة ضبط البحث والتصنيف</span>
+            </button>
+          ) : (
+            <button
+              onClick={onOpenSellModal}
+              className="inline-flex items-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-6 py-2.5 rounded-xl text-xs shadow-md shadow-emerald-600/20 transition cursor-pointer"
+            >
+              <Sparkles className="w-4 h-4" />
+              <span>+ إضافة أول منتج للبيع</span>
+            </button>
+          )}
         </div>
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-6">
@@ -513,6 +624,20 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
           );
         })}
       </div>
+      )}
+      {searchError && isSearchActive && filteredProducts.length > 0 && (
+        <div data-testid="market-search-inline-error" className="bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 rounded-xl px-4 py-2.5 flex items-center justify-between gap-3 text-xs mt-4">
+          <span className="font-bold text-rose-700 dark:text-rose-300">{searchError}</span>
+          {onLoadMore && hasMore && (
+            <button
+              type="button"
+              onClick={onLoadMore}
+              className="shrink-0 bg-rose-600 hover:bg-rose-700 text-white font-bold px-3 py-1 rounded-lg transition cursor-pointer"
+            >
+              إعادة المحاولة
+            </button>
+          )}
+        </div>
       )}
       {hasMore && onLoadMore && (
         <div className="flex justify-center pt-4">

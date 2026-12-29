@@ -27,7 +27,6 @@ import { formatRelativeTime } from '../utils/dateUtils';
 import { isPostLikedByUser } from '../utils/likeUtils';
 import { PostCardSkeleton } from './Skeleton';
 import { ImageWithSkeleton, VideoWithSkeleton } from './MediaWithSkeleton';
-import { useDebouncedValue } from '../hooks/useDebouncedValue';
 
 interface SocialFeedProps {
   posts: Post[];
@@ -43,6 +42,12 @@ interface SocialFeedProps {
   isLoadingMore?: boolean;
   onLoadMore?: () => void;
   serverTags?: string[];
+  isSearchActive?: boolean;
+  isSearching?: boolean;
+  searchError?: string | null;
+  searchResetKey?: number;
+  onSearchChange?: (params: { q: string; tag: string | null }) => void;
+  sidebarMyPostsCount?: number;
 }
 
 interface PostCardProps {
@@ -486,13 +491,70 @@ export const SocialFeed: React.FC<SocialFeedProps> = ({
   hasMore = false,
   isLoadingMore = false,
   onLoadMore,
-  serverTags
+  serverTags,
+  isSearchActive = false,
+  isSearching = false,
+  searchError = null,
+  searchResetKey = 0,
+  onSearchChange,
+  sidebarMyPostsCount
 }) => {
   const [copiedPostId, setCopiedPostId] = useState<string | null>(null);
   const [activeMediaIndex, setActiveMediaIndex] = useState<Record<string, number>>({});
   const [searchQuery, setSearchQuery] = useState('');
-  const debouncedSearchQuery = useDebouncedValue(searchQuery, 250);
+  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [selectedTag, setSelectedTag] = useState<string | null>(null);
+  const defaultSearchKey = JSON.stringify({ q: '', tag: null });
+  const lastEmittedKeyRef = useRef(defaultSearchKey);
+  const prevResetKeyRef = useRef(searchResetKey);
+  const onSearchChangeRef = useRef(onSearchChange);
+  useEffect(() => { onSearchChangeRef.current = onSearchChange; }, [onSearchChange]);
+
+  useEffect(() => {
+    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    if (searchQuery.trim() === '') {
+      setDebouncedSearchQuery('');
+      return;
+    }
+    debounceTimerRef.current = setTimeout(() => {
+      setDebouncedSearchQuery(searchQuery);
+    }, 250);
+    return () => {
+      if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    };
+  }, [searchQuery]);
+
+  useEffect(() => {
+    if (searchResetKey !== prevResetKeyRef.current) {
+      prevResetKeyRef.current = searchResetKey;
+      if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+      lastEmittedKeyRef.current = defaultSearchKey;
+      setSearchQuery('');
+      setDebouncedSearchQuery('');
+      setSelectedTag(null);
+    }
+  }, [searchResetKey, defaultSearchKey]);
+
+  useEffect(() => {
+    if (!onSearchChangeRef.current) return;
+    const cleanQ = searchQuery.trim() === '' ? '' : debouncedSearchQuery.trim();
+    const nextKey = JSON.stringify({ q: cleanQ, tag: selectedTag });
+    if (nextKey === lastEmittedKeyRef.current) return;
+    lastEmittedKeyRef.current = nextKey;
+    onSearchChangeRef.current({ q: cleanQ, tag: selectedTag });
+  }, [debouncedSearchQuery, selectedTag, searchQuery]);
+
+  const handleClearSearch = () => {
+    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    setSearchQuery('');
+    setDebouncedSearchQuery('');
+    setSelectedTag(null);
+    if (onSearchChangeRef.current && lastEmittedKeyRef.current !== defaultSearchKey) {
+      lastEmittedKeyRef.current = defaultSearchKey;
+      onSearchChangeRef.current({ q: '', tag: null });
+    }
+  };
 
   const callbacksRef = React.useRef({
     onLikePost,
@@ -558,7 +620,9 @@ export const SocialFeed: React.FC<SocialFeedProps> = ({
   }, [posts, serverTags]);
 
   // Filter posts based on search query (title, description, author name/username, tags) and selected tag
+  // When server search is active, render server results directly to avoid hiding valid server hits
   const filteredPosts = useMemo(() => {
+    if (isSearchActive && onSearchChange) return posts;
     return posts.filter(post => {
       // 1. Tag filter
       if (selectedTag) {
@@ -578,7 +642,7 @@ export const SocialFeed: React.FC<SocialFeedProps> = ({
 
       return Boolean(matchTitle || matchDesc || matchAuthor || matchTags);
     });
-  }, [posts, debouncedSearchQuery, selectedTag]);
+  }, [posts, debouncedSearchQuery, selectedTag, isSearchActive, onSearchChange]);
 
   // Lightbox Modal state for full screen image/video viewing
   const [lightboxState, setLightboxState] = useState<{
@@ -673,6 +737,7 @@ export const SocialFeed: React.FC<SocialFeedProps> = ({
           <Search className="w-4 h-4 text-slate-400 absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             type="text"
+            data-testid="social-search-input"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="ابحث في المنشورات، الكلمات المفتاحية، الوسوم #، أو أسماء الناشرين..."
@@ -680,7 +745,18 @@ export const SocialFeed: React.FC<SocialFeedProps> = ({
           />
           {searchQuery && (
             <button
-              onClick={() => setSearchQuery('')}
+              type="button"
+              data-testid="social-search-clear"
+              onClick={() => {
+                if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+                setSearchQuery('');
+                setDebouncedSearchQuery('');
+                const nextKey = JSON.stringify({ q: '', tag: selectedTag });
+                if (onSearchChangeRef.current && lastEmittedKeyRef.current !== nextKey) {
+                  lastEmittedKeyRef.current = nextKey;
+                  onSearchChangeRef.current({ q: '', tag: selectedTag });
+                }
+              }}
               className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 p-1 rounded-full transition"
               title="مسح البحث"
             >
@@ -727,10 +803,9 @@ export const SocialFeed: React.FC<SocialFeedProps> = ({
 
           {(searchQuery || selectedTag) && (
             <button
-              onClick={() => {
-                setSearchQuery('');
-                setSelectedTag(null);
-              }}
+              type="button"
+              data-testid="social-search-reset"
+              onClick={handleClearSearch}
               className="shrink-0 text-[11px] text-rose-500 hover:underline mr-auto font-medium px-2 py-1"
             >
               إعادة ضبط الفلترة
@@ -741,11 +816,34 @@ export const SocialFeed: React.FC<SocialFeedProps> = ({
 
       {/* Posts List */}
       <div className="space-y-6">
-        {isLoading && posts.length === 0 ? (
-          <div aria-busy="true" className="space-y-6">
+        {(isSearching || (isLoading && posts.length === 0)) ? (
+          <div data-testid="social-search-loading" aria-busy="true" className="space-y-6">
             <PostCardSkeleton />
             <PostCardSkeleton />
             <PostCardSkeleton />
+          </div>
+        ) : searchError && isSearchActive && filteredPosts.length === 0 ? (
+          <div data-testid="social-search-error" className="bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 rounded-2xl p-8 text-center space-y-3 shadow-sm">
+            <div className="w-12 h-12 mx-auto rounded-2xl bg-rose-100 dark:bg-rose-900/50 text-rose-600 dark:text-rose-400 flex items-center justify-center">
+              <ShieldAlert className="w-6 h-6" />
+            </div>
+            <h3 className="text-sm font-bold text-rose-800 dark:text-rose-200">{searchError}</h3>
+            <div className="flex items-center justify-center gap-2">
+              <button
+                type="button"
+                onClick={() => onSearchChange?.({ q: searchQuery.trim(), tag: selectedTag })}
+                className="bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold px-4 py-2 rounded-xl transition cursor-pointer"
+              >
+                إعادة المحاولة
+              </button>
+              <button
+                type="button"
+                onClick={handleClearSearch}
+                className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold px-4 py-2 rounded-xl transition cursor-pointer"
+              >
+                العودة لكل المنشورات
+              </button>
+            </div>
           </div>
         ) : filteredPosts.length === 0 ? (
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-10 text-center space-y-4 shadow-sm">
@@ -764,10 +862,7 @@ export const SocialFeed: React.FC<SocialFeedProps> = ({
             </div>
             {searchQuery || selectedTag ? (
               <button
-                onClick={() => {
-                  setSearchQuery('');
-                  setSelectedTag(null);
-                }}
+                onClick={handleClearSearch}
                 className="inline-flex items-center gap-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold px-4 py-2 rounded-xl text-xs transition cursor-pointer"
               >
                 <X className="w-3.5 h-3.5" />
@@ -803,6 +898,20 @@ export const SocialFeed: React.FC<SocialFeedProps> = ({
               onShare={handleShare}
             />
           ))
+        )}
+        {searchError && isSearchActive && filteredPosts.length > 0 && (
+          <div data-testid="social-search-inline-error" className="bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 rounded-xl px-4 py-2.5 flex items-center justify-between gap-3 text-xs">
+            <span className="font-bold text-rose-700 dark:text-rose-300">{searchError}</span>
+            {onLoadMore && hasMore && (
+              <button
+                type="button"
+                onClick={onLoadMore}
+                className="shrink-0 bg-rose-600 hover:bg-rose-700 text-white font-bold px-3 py-1 rounded-lg transition cursor-pointer"
+              >
+                إعادة المحاولة
+              </button>
+            )}
+          </div>
         )}
         {hasMore && onLoadMore && (
           <div className="flex justify-center pt-2">
@@ -852,7 +961,9 @@ export const SocialFeed: React.FC<SocialFeedProps> = ({
               </div>
               <div>
                 <span className="block text-xs font-black text-slate-900 dark:text-white">
-                  {posts.filter(p => p.author?.id === currentUser.id || p.userId === currentUser.id).length}
+                  {typeof sidebarMyPostsCount === 'number'
+                    ? sidebarMyPostsCount
+                    : posts.filter(p => p.author?.id === currentUser.id || p.userId === currentUser.id).length}
                 </span>
                 <span className="text-[10px] text-slate-400">المنشورات</span>
               </div>

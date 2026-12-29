@@ -175,3 +175,35 @@ export function toEpochMs(value: unknown): number {
   const ms = new Date(String(value || 0)).getTime();
   return Number.isFinite(ms) ? ms : 0;
 }
+
+export const MAX_SEARCH_QUERY_LENGTH = 120;
+
+export function normalizeSearchQuery(raw: unknown, maxLen = MAX_SEARCH_QUERY_LENGTH): string {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  return trimmed.slice(0, maxLen).toLowerCase();
+}
+
+export function stripSearchPrefix(q: string): string {
+  return q.replace(/^[#@]+/, "").trim();
+}
+
+const ORDER_STATUS_ALIASES: Record<string, string[]> = {
+  completed: ["completed", "مكتمل", "مكتملة", "تم الشراء", "ناجح"],
+  refund_requested: ["refund_requested", "قيد المراجعة", "طلب استرجاع", "استرجاع", "مراجعة"],
+  refunded: ["refunded", "مسترجع", "مسترد", "تم الاسترجاع"],
+  pending: ["pending", "معلق", "قيد الانتظار"],
+  cancelled: ["cancelled", "canceled", "ملغي", "ملغى"]
+};
+
+export function matchesOrderStatusQuery(status: unknown, q: string): boolean {
+  const s = String(status || "").toLowerCase();
+  if (!s || !q) return false;
+  if (s === q || (q.length >= 2 && s.includes(q))) return true;
+  const aliases = ORDER_STATUS_ALIASES[s];
+  if (aliases) {
+    return aliases.some(a => a === q || (q.length >= 2 && a.includes(q)));
+  }
+  return false;
+}

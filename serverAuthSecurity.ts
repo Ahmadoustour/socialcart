@@ -2,7 +2,7 @@ import type express from "express";
 import crypto from "crypto";
 import fs from "fs";
 import { StandardBloomFilter, CountingBloomFilter } from "./serverBloomFilters";
-import { hasPaginationParams, parsePaginationParams, paginateKeyset, toEpochMs } from "./serverPagination";
+import { hasPaginationParams, parsePaginationParams, paginateKeyset, toEpochMs, normalizeSearchQuery, stripSearchPrefix } from "./serverPagination";
 
 export interface AuthSecurityDeps {
   USERS_FILE: string;
@@ -4889,17 +4889,21 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     if (!session.user) {
       return res.status(401).json({ error: "UNAUTHORIZED", message: "يرجى تسجيل الدخول لعرض المستخدمين." });
     }
-    const q = typeof req.query.q === "string" ? req.query.q.trim().toLowerCase() : "";
+    const q = normalizeSearchQuery(req.query.q);
     let cleanUsers = users
       .filter(u => u && !SERVER_FAKE_USERNAMES.has(u.username?.toLowerCase()) && !u.id?.startsWith("demo_") && !revokedDeletedUserIds.has(u.id))
       .map(stripPublicUserFields);
 
     if (q) {
-      const normQ = q.replace(/^@/, "");
-      cleanUsers = cleanUsers.filter(u =>
-        String(u.username || "").toLowerCase().includes(normQ) ||
-        String(u.displayName || "").toLowerCase().includes(normQ)
-      );
+      const normQ = stripSearchPrefix(q);
+      if (!normQ) {
+        cleanUsers = [];
+      } else {
+        cleanUsers = cleanUsers.filter(u =>
+          String(u.username || "").toLowerCase().includes(normQ) ||
+          String(u.displayName || "").toLowerCase().includes(normQ)
+        );
+      }
     }
 
     if (hasPaginationParams(req.query as Record<string, any>)) {

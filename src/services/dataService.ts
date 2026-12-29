@@ -16,17 +16,17 @@ import {
 } from 'firebase/firestore';
 import { Post, Product, Conversation, Message, Order, User, CartItem, Comment, SellerReview, PaginatedResponse } from '../types';
 
-const inFlightGetJson = new Map<string, Promise<{ ok: boolean; data: any }>>();
+const inFlightGetJson = new Map<string, Promise<{ ok: boolean; data: any; status?: number }>>();
 
 async function dedupedGetJson(
   url: string,
   init?: RequestInit
-): Promise<{ ok: boolean; data: any }> {
+): Promise<{ ok: boolean; data: any; status?: number }> {
   if (init?.signal) {
     const res = await fetch(url, init);
-    if (!res.ok) return { ok: false, data: null };
+    if (!res.ok) return { ok: false, data: null, status: res.status };
     const data = await res.json().catch(() => null);
-    return { ok: true, data };
+    return { ok: true, data, status: res.status };
   }
   const key = `${init?.credentials || 'same-origin'}:${url}`;
   const existing = inFlightGetJson.get(key);
@@ -34,9 +34,9 @@ async function dedupedGetJson(
   const promise = (async () => {
     try {
       const res = await fetch(url, init);
-      if (!res.ok) return { ok: false, data: null };
+      if (!res.ok) return { ok: false, data: null, status: res.status };
       const data = await res.json().catch(() => null);
-      return { ok: true, data };
+      return { ok: true, data, status: res.status };
     } finally {
       inFlightGetJson.delete(key);
     }
@@ -1419,31 +1419,52 @@ function normalizePaginated<T>(data: any, fallbackLimit: number): PaginatedRespo
   return null;
 }
 
+function isAbortError(err: any): boolean {
+  return Boolean(err && (err.name === 'AbortError' || String(err?.message || '').toLowerCase().includes('abort')));
+}
+
+export interface PageFetchOutcome<T> {
+  ok: boolean;
+  page: PaginatedResponse<T> | null;
+  error?: string;
+  aborted?: boolean;
+  status?: number;
+}
+
 export async function fetchRemotePostsPage(options: {
   limit?: number;
   cursor?: string | null;
   q?: string;
   tag?: string;
   authorId?: string;
-} = {}): Promise<{ page: PaginatedResponse<Post> | null; epoch: number }> {
+  signal?: AbortSignal;
+} = {}): Promise<PageFetchOutcome<Post> & { epoch: number }> {
   const epoch = postMutationEpoch;
+  if (options.signal?.aborted) return { ok: false, page: null, aborted: true, epoch };
   const limit = options.limit ?? 20;
+  const cleanQ = typeof options.q === 'string' ? options.q.trim() : '';
   const qs = buildQueryString({
     limit,
     cursor: options.cursor || undefined,
-    q: options.q || undefined,
+    q: cleanQ || undefined,
     tag: options.tag || undefined,
     authorId: options.authorId || undefined
   });
   try {
-    const { ok, data } = await dedupedGetJson(`/api/posts${qs}`);
-    if (!ok) return { page: null, epoch };
+    const { ok, data, status } = await dedupedGetJson(
+      `/api/posts${qs}`,
+      options.signal ? { signal: options.signal } : undefined
+    );
+    if (!ok) return { ok: false, page: null, error: 'HTTP_ERROR', status, epoch };
     const normalized = normalizePaginated<Post>(data, limit);
-    if (!normalized) return { page: null, epoch };
+    if (!normalized) return { ok: false, page: null, error: 'INVALID_RESPONSE', status, epoch };
     normalized.items = normalized.items.filter(p => p && p.id && !deletedPostIds.has(p.id));
-    return { page: normalized, epoch };
-  } catch {
-    return { page: null, epoch };
+    return { ok: true, page: normalized, status, epoch };
+  } catch (err: any) {
+    if (isAbortError(err) || options.signal?.aborted) {
+      return { ok: false, page: null, aborted: true, epoch };
+    }
+    return { ok: false, page: null, error: 'NETWORK_ERROR', epoch };
   }
 }
 
@@ -1454,28 +1475,37 @@ export async function fetchRemoteProductsPage(options: {
   category?: string;
   sortBy?: 'rating' | 'sales' | 'price-asc' | 'price-desc' | 'newest';
   sellerId?: string;
-} = {}): Promise<{ page: PaginatedResponse<Product> | null; epoch: number }> {
+  signal?: AbortSignal;
+} = {}): Promise<PageFetchOutcome<Product> & { epoch: number }> {
   const epoch = productMutationEpoch;
+  if (options.signal?.aborted) return { ok: false, page: null, aborted: true, epoch };
   const limit = options.limit ?? 20;
+  const cleanQ = typeof options.q === 'string' ? options.q.trim() : '';
   const qs = buildQueryString({
     limit,
     cursor: options.cursor || undefined,
-    q: options.q || undefined,
+    q: cleanQ || undefined,
     category: options.category && options.category !== 'الكل' ? options.category : undefined,
     sortBy: options.sortBy || undefined,
     sellerId: options.sellerId || undefined
   });
   try {
-    const { ok, data } = await dedupedGetJson(`/api/products${qs}`);
-    if (!ok) return { page: null, epoch };
+    const { ok, data, status } = await dedupedGetJson(
+      `/api/products${qs}`,
+      options.signal ? { signal: options.signal } : undefined
+    );
+    if (!ok) return { ok: false, page: null, error: 'HTTP_ERROR', status, epoch };
     const normalized = normalizePaginated<Product>(data, limit);
-    if (!normalized) return { page: null, epoch };
+    if (!normalized) return { ok: false, page: null, error: 'INVALID_RESPONSE', status, epoch };
     normalized.items = normalized.items
       .filter(p => p && p.id && !deletedProductIds.has(p.id))
       .map(p => sanitizeProductReviews(p));
-    return { page: normalized, epoch };
-  } catch {
-    return { page: null, epoch };
+    return { ok: true, page: normalized, status, epoch };
+  } catch (err: any) {
+    if (isAbortError(err) || options.signal?.aborted) {
+      return { ok: false, page: null, aborted: true, epoch };
+    }
+    return { ok: false, page: null, error: 'NETWORK_ERROR', epoch };
   }
 }
 
@@ -1484,20 +1514,31 @@ export async function fetchRemoteConversationsPage(options: {
   cursor?: string | null;
   type?: 'social' | 'market';
   q?: string;
-} = {}): Promise<PaginatedResponse<Conversation> | null> {
+  signal?: AbortSignal;
+} = {}): Promise<PageFetchOutcome<Conversation>> {
+  if (options.signal?.aborted) return { ok: false, page: null, aborted: true };
   const limit = options.limit ?? 20;
+  const cleanQ = typeof options.q === 'string' ? options.q.trim() : '';
   const qs = buildQueryString({
     limit,
     cursor: options.cursor || undefined,
     type: options.type || undefined,
-    q: options.q || undefined
+    q: cleanQ || undefined
   });
   try {
-    const { ok, data } = await dedupedGetJson(`/api/conversations${qs}`, { credentials: 'include' });
-    if (!ok) return null;
-    return normalizePaginated<Conversation>(data, limit);
-  } catch {
-    return null;
+    const init: RequestInit = options.signal
+      ? { credentials: 'include', signal: options.signal }
+      : { credentials: 'include' };
+    const { ok, data, status } = await dedupedGetJson(`/api/conversations${qs}`, init);
+    if (!ok) return { ok: false, page: null, error: 'HTTP_ERROR', status };
+    const normalized = normalizePaginated<Conversation>(data, limit);
+    if (!normalized) return { ok: false, page: null, error: 'INVALID_RESPONSE', status };
+    return { ok: true, page: normalized, status };
+  } catch (err: any) {
+    if (isAbortError(err) || options.signal?.aborted) {
+      return { ok: false, page: null, aborted: true };
+    }
+    return { ok: false, page: null, error: 'NETWORK_ERROR' };
   }
 }
 
@@ -1505,19 +1546,32 @@ export async function fetchRemoteOrdersPage(options: {
   limit?: number;
   cursor?: string | null;
   role?: 'buyer' | 'seller' | 'all';
-} = {}): Promise<PaginatedResponse<Order> | null> {
+  q?: string;
+  signal?: AbortSignal;
+} = {}): Promise<PageFetchOutcome<Order>> {
+  if (options.signal?.aborted) return { ok: false, page: null, aborted: true };
   const limit = options.limit ?? 20;
+  const cleanQ = typeof options.q === 'string' ? options.q.trim() : '';
   const qs = buildQueryString({
     limit,
     cursor: options.cursor || undefined,
-    role: options.role || undefined
+    role: options.role || undefined,
+    q: cleanQ || undefined
   });
   try {
-    const { ok, data } = await dedupedGetJson(`/api/orders${qs}`, { credentials: 'include' });
-    if (!ok) return null;
-    return normalizePaginated<Order>(data, limit);
-  } catch {
-    return null;
+    const init: RequestInit = options.signal
+      ? { credentials: 'include', signal: options.signal }
+      : { credentials: 'include' };
+    const { ok, data, status } = await dedupedGetJson(`/api/orders${qs}`, init);
+    if (!ok) return { ok: false, page: null, error: 'HTTP_ERROR', status };
+    const normalized = normalizePaginated<Order>(data, limit);
+    if (!normalized) return { ok: false, page: null, error: 'INVALID_RESPONSE', status };
+    return { ok: true, page: normalized, status };
+  } catch (err: any) {
+    if (isAbortError(err) || options.signal?.aborted) {
+      return { ok: false, page: null, aborted: true };
+    }
+    return { ok: false, page: null, error: 'NETWORK_ERROR' };
   }
 }
 

@@ -33,7 +33,6 @@ import { getConversationPartner, getConversationUnreadCount, isConversationDelet
 import { generateEntityId } from '../utils/idUtils';
 import { ConversationRowSkeleton, ChatMessageSkeleton } from './Skeleton';
 import { ImageWithSkeleton, VideoWithSkeleton } from './MediaWithSkeleton';
-import { useDebouncedValue } from '../hooks/useDebouncedValue';
 
 export { getConversationPartner };
 
@@ -56,6 +55,11 @@ interface MessagesHubProps {
   hasMore?: boolean;
   isLoadingMore?: boolean;
   onLoadMore?: () => void;
+  isSearchActive?: boolean;
+  isSearching?: boolean;
+  searchError?: string | null;
+  onSearchChange?: (params: { q: string; type: 'social' | 'market' }) => void;
+  unreadSendersCountOverride?: number;
 }
 
 export const MessagesHub: React.FC<MessagesHubProps> = ({
@@ -76,7 +80,12 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
   isLoading = false,
   hasMore = false,
   isLoadingMore = false,
-  onLoadMore
+  onLoadMore,
+  isSearchActive = false,
+  isSearching = false,
+  searchError = null,
+  onSearchChange,
+  unreadSendersCountOverride
 }) => {
   const isMarket = mode === 'market';
   // Strictly filter conversations by the current mode ONLY using useMemo
@@ -100,8 +109,26 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
     return Boolean(initialActiveConvId && modeConversations.some(c => c.id === initialActiveConvId));
   });
   const [searchQuery, setSearchQuery] = useState('');
-  const debouncedSearchQuery = useDebouncedValue(searchQuery, 200);
+  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [messageInput, setMessageInput] = useState('');
+  const lastEmittedKeyRef = useRef(JSON.stringify({ q: '', type: mode }));
+  const onSearchChangeRef = useRef(onSearchChange);
+  useEffect(() => { onSearchChangeRef.current = onSearchChange; }, [onSearchChange]);
+
+  useEffect(() => {
+    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    if (searchQuery.trim() === '') {
+      setDebouncedSearchQuery('');
+      return;
+    }
+    debounceTimerRef.current = setTimeout(() => {
+      setDebouncedSearchQuery(searchQuery);
+    }, 200);
+    return () => {
+      if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    };
+  }, [searchQuery]);
   
   // Media attachment state in chat
   const [attachedMedia, setAttachedMedia] = useState<MediaItem[]>([]);
@@ -201,7 +228,35 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
       setShowMobileChat(false);
       setActiveConvId('');
     }
+    if (isModeChanged) {
+      if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+      setSearchQuery('');
+      setDebouncedSearchQuery('');
+      const modeDefaultKey = JSON.stringify({ q: '', type: mode });
+      lastEmittedKeyRef.current = modeDefaultKey;
+      onSearchChangeRef.current?.({ q: '', type: mode });
+    }
   }, [mode, initialActiveConvId, modeConversations]);
+
+  useEffect(() => {
+    if (!onSearchChangeRef.current) return;
+    const cleanQ = searchQuery.trim() === '' ? '' : debouncedSearchQuery.trim();
+    const nextKey = JSON.stringify({ q: cleanQ, type: mode });
+    if (nextKey === lastEmittedKeyRef.current) return;
+    lastEmittedKeyRef.current = nextKey;
+    onSearchChangeRef.current({ q: cleanQ, type: mode });
+  }, [debouncedSearchQuery, mode, searchQuery]);
+
+  const handleClearSearch = () => {
+    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    setSearchQuery('');
+    setDebouncedSearchQuery('');
+    const modeDefaultKey = JSON.stringify({ q: '', type: mode });
+    if (onSearchChangeRef.current && lastEmittedKeyRef.current !== modeDefaultKey) {
+      lastEmittedKeyRef.current = modeDefaultKey;
+      onSearchChangeRef.current({ q: '', type: mode });
+    }
+  };
 
   // Controlled scroll effect: only scroll within the message container, NEVER the whole page!
   const activeConversation = modeConversations.find(c => c.id === activeConvId);
@@ -267,6 +322,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
   }, [activeConvId]);
 
   const filteredConversations = useMemo(() => {
+    if (isSearchActive && onSearchChange) return modeConversations;
     const q = debouncedSearchQuery.toLowerCase();
     if (!q) return modeConversations;
     return modeConversations.filter(c => {
@@ -276,7 +332,7 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
              c.lastMessage.toLowerCase().includes(q) ||
              Boolean(c.relatedProductTitle && c.relatedProductTitle.toLowerCase().includes(q));
     });
-  }, [modeConversations, currentUser, debouncedSearchQuery]);
+  }, [modeConversations, currentUser, debouncedSearchQuery, isSearchActive, onSearchChange]);
 
   const handleSelectConversation = (convId: string) => {
     if (!modeConversations.some(c => c.id === convId)) return;
@@ -394,9 +450,12 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
     setChatToDelete(null);
   };
 
-  const unreadSectionSendersCount = useMemo(() => {
+  const localUnreadSectionSendersCount = useMemo(() => {
     return modeConversations.filter(c => getConversationUnreadCount(c, currentUser?.username, activeConvId, currentUser?.id) > 0).length;
   }, [modeConversations, currentUser?.username, currentUser?.id, activeConvId]);
+  const unreadSectionSendersCount = typeof unreadSendersCountOverride === 'number'
+    ? unreadSendersCountOverride
+    : localUnreadSectionSendersCount;
 
   return (
     <div data-testid={`messages-hub-${mode}`} className="max-w-6xl mx-auto pb-16 animate-fadeIn">
@@ -499,7 +558,8 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
               {searchQuery && (
                 <button
                   type="button"
-                  onClick={() => setSearchQuery('')}
+                  data-testid={`messages-search-clear-${mode}`}
+                  onClick={handleClearSearch}
                   className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 p-1 rounded-full transition"
                   title="مسح البحث"
                 >
@@ -511,13 +571,33 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
 
           {/* Conversations List */}
           <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/60 p-2 space-y-1">
-            {isLoading && modeConversations.length === 0 ? (
-              <div aria-busy="true" className="space-y-1 p-1">
+            {(isSearching || (isLoading && modeConversations.length === 0)) ? (
+              <div data-testid={`messages-search-loading-${mode}`} aria-busy="true" className="space-y-1 p-1">
                 <ConversationRowSkeleton />
                 <ConversationRowSkeleton />
                 <ConversationRowSkeleton />
                 <ConversationRowSkeleton />
                 <ConversationRowSkeleton />
+              </div>
+            ) : searchError && isSearchActive && filteredConversations.length === 0 ? (
+              <div data-testid={`messages-search-error-${mode}`} className="text-center py-12 px-4 space-y-3">
+                <p className="text-xs font-bold text-rose-600 dark:text-rose-400">{searchError}</p>
+                <div className="flex items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onSearchChange?.({ q: searchQuery.trim(), type: mode })}
+                    className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition"
+                  >
+                    إعادة المحاولة
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleClearSearch}
+                    className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold transition"
+                  >
+                    مسح البحث
+                  </button>
+                </div>
               </div>
             ) : filteredConversations.length === 0 ? (
               <div className="text-center py-16 px-4 space-y-3">
@@ -736,6 +816,20 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                   </div>
                 );
               })
+            )}
+            {searchError && isSearchActive && filteredConversations.length > 0 && (
+              <div data-testid={`messages-search-inline-error-${mode}`} className="mx-2 my-1 bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 rounded-xl px-3 py-2 flex items-center justify-between gap-2 text-[11px]">
+                <span className="font-bold text-rose-700 dark:text-rose-300">{searchError}</span>
+                {onLoadMore && hasMore && (
+                  <button
+                    type="button"
+                    onClick={onLoadMore}
+                    className="shrink-0 bg-rose-600 hover:bg-rose-700 text-white font-bold px-2.5 py-1 rounded-lg transition"
+                  >
+                    إعادة المحاولة
+                  </button>
+                )}
+              </div>
             )}
             {hasMore && onLoadMore && (
               <div className="p-3 flex justify-center">

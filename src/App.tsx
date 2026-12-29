@@ -590,6 +590,164 @@ export default function App() {
   const [ordersHasMore, setOrdersHasMore] = useState<boolean>(false);
   const [isLoadingMoreOrders, setIsLoadingMoreOrders] = useState<boolean>(false);
 
+  // Separate Server-Side Search State (never overwrites main lists, localStorage, ProfileView, or unread badges)
+  interface ServerSearchState<T> {
+    items: T[];
+    cursor: string | null;
+    hasMore: boolean;
+    isLoading: boolean;
+    isLoadingMore: boolean;
+    error: string | null;
+    active: boolean;
+  }
+  const createEmptySearch = <T,>(): ServerSearchState<T> => ({
+    items: [],
+    cursor: null,
+    hasMore: false,
+    isLoading: false,
+    isLoadingMore: false,
+    error: null,
+    active: false
+  });
+
+  const [postsSearch, setPostsSearch] = useState<ServerSearchState<Post>>(() => createEmptySearch<Post>());
+  const postsSearchRef = useRef<ServerSearchState<Post>>(postsSearch);
+  useEffect(() => { postsSearchRef.current = postsSearch; }, [postsSearch]);
+  const postsSearchSeqRef = useRef(0);
+  const postsSearchAbortRef = useRef<AbortController | null>(null);
+  const postsSearchParamsRef = useRef<{ q: string; tag: string | null }>({ q: '', tag: null });
+  const [postsSearchResetKey, setPostsSearchResetKey] = useState(0);
+
+  const [productsSearch, setProductsSearch] = useState<ServerSearchState<Product>>(() => createEmptySearch<Product>());
+  const productsSearchRef = useRef<ServerSearchState<Product>>(productsSearch);
+  useEffect(() => { productsSearchRef.current = productsSearch; }, [productsSearch]);
+  const productsSearchSeqRef = useRef(0);
+  const productsSearchAbortRef = useRef<AbortController | null>(null);
+  const productsSearchParamsRef = useRef<{ q: string; category: string; sortBy: 'rating' | 'sales' | 'price-asc' | 'price-desc' }>({
+    q: '',
+    category: 'الكل',
+    sortBy: 'rating'
+  });
+  const [productsSearchResetKey, setProductsSearchResetKey] = useState(0);
+
+  const [convsSearch, setConvsSearch] = useState<ServerSearchState<Conversation>>(() => createEmptySearch<Conversation>());
+  const convsSearchRef = useRef<ServerSearchState<Conversation>>(convsSearch);
+  useEffect(() => { convsSearchRef.current = convsSearch; }, [convsSearch]);
+  const convsSearchSeqRef = useRef(0);
+  const convsSearchAbortRef = useRef<AbortController | null>(null);
+  const convsSearchParamsRef = useRef<{ q: string; type: 'social' | 'market' }>({ q: '', type: 'social' });
+
+  const [ordersSearch, setOrdersSearch] = useState<ServerSearchState<Order>>(() => createEmptySearch<Order>());
+  const ordersSearchRef = useRef<ServerSearchState<Order>>(ordersSearch);
+  useEffect(() => { ordersSearchRef.current = ordersSearch; }, [ordersSearch]);
+  const ordersSearchSeqRef = useRef(0);
+  const ordersSearchAbortRef = useRef<AbortController | null>(null);
+  const ordersSearchParamsRef = useRef<{ q: string }>({ q: '' });
+
+  const resetPostsSearch = useCallback(() => {
+    postsSearchSeqRef.current += 1;
+    postsSearchAbortRef.current?.abort();
+    postsSearchAbortRef.current = null;
+    postsSearchParamsRef.current = { q: '', tag: null };
+    const empty = createEmptySearch<Post>();
+    postsSearchRef.current = empty;
+    setPostsSearch(prev => (prev.active || prev.isLoading || prev.isLoadingMore || prev.error || prev.items.length > 0 ? empty : prev));
+  }, []);
+
+  const resetProductsSearch = useCallback(() => {
+    productsSearchSeqRef.current += 1;
+    productsSearchAbortRef.current?.abort();
+    productsSearchAbortRef.current = null;
+    productsSearchParamsRef.current = { q: '', category: 'الكل', sortBy: 'rating' };
+    const empty = createEmptySearch<Product>();
+    productsSearchRef.current = empty;
+    setProductsSearch(prev => (prev.active || prev.isLoading || prev.isLoadingMore || prev.error || prev.items.length > 0 ? empty : prev));
+  }, []);
+
+  const resetConvsSearch = useCallback(() => {
+    convsSearchSeqRef.current += 1;
+    convsSearchAbortRef.current?.abort();
+    convsSearchAbortRef.current = null;
+    convsSearchParamsRef.current = { q: '', type: 'social' };
+    const empty = createEmptySearch<Conversation>();
+    convsSearchRef.current = empty;
+    setConvsSearch(prev => (prev.active || prev.isLoading || prev.isLoadingMore || prev.error || prev.items.length > 0 ? empty : prev));
+  }, []);
+
+  const resetOrdersSearch = useCallback(() => {
+    ordersSearchSeqRef.current += 1;
+    ordersSearchAbortRef.current?.abort();
+    ordersSearchAbortRef.current = null;
+    ordersSearchParamsRef.current = { q: '' };
+    const empty = createEmptySearch<Order>();
+    ordersSearchRef.current = empty;
+    setOrdersSearch(prev => (prev.active || prev.isLoading || prev.isLoadingMore || prev.error || prev.items.length > 0 ? empty : prev));
+  }, []);
+
+  const abortAllSearchRequests = useCallback((resetPrivateOnly = false) => {
+    resetConvsSearch();
+    resetOrdersSearch();
+    if (!resetPrivateOnly) {
+      resetPostsSearch();
+      resetProductsSearch();
+    }
+  }, [resetConvsSearch, resetOrdersSearch, resetPostsSearch, resetProductsSearch]);
+
+  useEffect(() => {
+    if (activeTab !== 'feed') resetPostsSearch();
+    if (activeTab !== 'marketplace') resetProductsSearch();
+    if (activeTab !== 'messages') resetConvsSearch();
+    if (activeTab !== 'purchases') resetOrdersSearch();
+  }, [activeTab, resetPostsSearch, resetProductsSearch, resetConvsSearch, resetOrdersSearch]);
+
+  const updatePostsSearchItems = useCallback((updater: (items: Post[]) => Post[]) => {
+    const cur = postsSearchRef.current;
+    if (!cur.active && cur.items.length === 0) return;
+    const nextItems = updater(cur.items);
+    const nextState = { ...cur, items: nextItems };
+    postsSearchRef.current = nextState;
+    setPostsSearch(prev => (prev.active || prev.items.length > 0 ? { ...prev, items: updater(prev.items) } : prev));
+  }, []);
+
+  const updateProductsSearchItems = useCallback((updater: (items: Product[]) => Product[]) => {
+    const cur = productsSearchRef.current;
+    if (!cur.active && cur.items.length === 0) return;
+    const nextItems = updater(cur.items);
+    const nextState = { ...cur, items: nextItems };
+    productsSearchRef.current = nextState;
+    setProductsSearch(prev => (prev.active || prev.items.length > 0 ? { ...prev, items: updater(prev.items) } : prev));
+  }, []);
+
+  const updateConvsSearchItems = useCallback((updater: (items: Conversation[]) => Conversation[]) => {
+    const cur = convsSearchRef.current;
+    if (!cur.active && cur.items.length === 0) return;
+    const nextItems = updater(cur.items);
+    const nextState = { ...cur, items: nextItems };
+    convsSearchRef.current = nextState;
+    setConvsSearch(prev => (prev.active || prev.items.length > 0 ? { ...prev, items: updater(prev.items) } : prev));
+  }, []);
+
+  const updateOrdersSearchItems = useCallback((updater: (items: Order[]) => Order[]) => {
+    const cur = ordersSearchRef.current;
+    if (!cur.active && cur.items.length === 0) return;
+    const nextItems = updater(cur.items);
+    const nextState = { ...cur, items: nextItems };
+    ordersSearchRef.current = nextState;
+    setOrdersSearch(prev => (prev.active || prev.items.length > 0 ? { ...prev, items: updater(prev.items) } : prev));
+  }, []);
+
+  const findPostInAll = useCallback((postId: string): Post | undefined => {
+    return postsRef.current.find(p => p.id === postId) || postsSearchRef.current.items.find(p => p.id === postId);
+  }, []);
+
+  const findConvInAll = useCallback((convId: string): Conversation | undefined => {
+    return conversationsRef.current.find(c => c.id === convId) || convsSearchRef.current.items.find(c => c.id === convId);
+  }, []);
+
+  const findOrderInAll = useCallback((orderId: string): Order | undefined => {
+    return ordersRef.current.find(o => o.id === orderId) || ordersSearchRef.current.items.find(o => o.id === orderId);
+  }, []);
+
   // Track user switches to smoothly swap cart, orders, and messages
   const previousUserIdRef = useRef<string>(currentUser.id);
   const cartSyncedUserIdRef = useRef<string | null>(null);
@@ -1175,6 +1333,112 @@ export default function App() {
     }
   }, [postsHasMore, postsCursor, isLoadingMorePosts, getMergePostOptions]);
 
+  const handleSearchPosts = useCallback(async (params: { q: string; tag: string | null }) => {
+    const cleanQ = (params.q || '').trim();
+    const cleanTag = params.tag ? params.tag.trim().replace(/^#/, '') : '';
+    postsSearchParamsRef.current = { q: cleanQ, tag: cleanTag || null };
+    postsSearchAbortRef.current?.abort();
+
+    if (!cleanQ && !cleanTag) {
+      postsSearchSeqRef.current += 1;
+      postsSearchAbortRef.current = null;
+      const empty = createEmptySearch<Post>();
+      postsSearchRef.current = empty;
+      setPostsSearch(empty);
+      return;
+    }
+
+    const seq = ++postsSearchSeqRef.current;
+    const controller = new AbortController();
+    postsSearchAbortRef.current = controller;
+    setPostsSearch(prev => ({
+      ...prev,
+      active: true,
+      isLoading: true,
+      isLoadingMore: false,
+      error: null,
+      items: prev.active ? prev.items : []
+    }));
+
+    const res = await fetchRemotePostsPage({
+      limit: PAGE_LIMIT,
+      q: cleanQ || undefined,
+      tag: cleanTag || undefined,
+      signal: controller.signal
+    });
+    if (res.aborted || seq !== postsSearchSeqRef.current) return;
+
+    if (!res.ok || !res.page) {
+      const errState: ServerSearchState<Post> = {
+        items: [],
+        cursor: null,
+        hasMore: false,
+        isLoading: false,
+        isLoadingMore: false,
+        error: 'تعذر البحث في المنشورات حالياً. يرجى المحاولة مرة أخرى.',
+        active: true
+      };
+      postsSearchRef.current = errState;
+      setPostsSearch(errState);
+      return;
+    }
+
+    const nextState: ServerSearchState<Post> = {
+      items: res.page.items,
+      cursor: res.page.nextCursor,
+      hasMore: res.page.hasMore,
+      isLoading: false,
+      isLoadingMore: false,
+      error: null,
+      active: true
+    };
+    postsSearchRef.current = nextState;
+    setPostsSearch(nextState);
+  }, []);
+
+  const handleLoadMorePostsSearch = useCallback(async () => {
+    const cur = postsSearchRef.current;
+    if (!cur.active || !cur.hasMore || !cur.cursor || cur.isLoadingMore || cur.isLoading) return;
+    const seq = postsSearchSeqRef.current;
+    const controller = new AbortController();
+    postsSearchAbortRef.current = controller;
+    setPostsSearch(prev => ({ ...prev, isLoadingMore: true, error: null }));
+
+    const res = await fetchRemotePostsPage({
+      limit: PAGE_LIMIT,
+      cursor: cur.cursor,
+      q: postsSearchParamsRef.current.q || undefined,
+      tag: postsSearchParamsRef.current.tag || undefined,
+      signal: controller.signal
+    });
+    if (res.aborted || seq !== postsSearchSeqRef.current) return;
+
+    if (!res.ok || !res.page) {
+      setPostsSearch(prev => ({
+        ...prev,
+        isLoadingMore: false,
+        error: 'تعذر تحميل المزيد من نتائج البحث.'
+      }));
+      return;
+    }
+
+    setPostsSearch(prev => {
+      const map = new Map<string, Post>();
+      prev.items.forEach(p => { if (p && p.id) map.set(p.id, p); });
+      res.page!.items.forEach(p => { if (p && p.id && !map.has(p.id)) map.set(p.id, p); });
+      const next: ServerSearchState<Post> = {
+        ...prev,
+        items: Array.from(map.values()),
+        cursor: res.page!.nextCursor,
+        hasMore: res.page!.hasMore,
+        isLoadingMore: false,
+        error: null
+      };
+      postsSearchRef.current = next;
+      return next;
+    });
+  }, []);
+
   // 2. Real-time Subscription and Remote Synchronization for Products
   const mergeProductLists = useCallback((prev: Product[], remote: Product[], isAuthoritative: boolean): Product[] => {
     const deletedProds = getDeletedProductIds();
@@ -1232,7 +1496,7 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
-    fetchRemoteProductsPage({ limit: PAGE_LIMIT })
+    fetchRemoteProductsPage({ limit: PAGE_LIMIT, sortBy: 'rating' })
       .then(({ page, epoch }) => {
         if (!active || !page || epoch !== getProductMutationEpoch()) return;
         setProductsCursor(page.nextCursor);
@@ -1261,7 +1525,7 @@ export default function App() {
     if (!productsHasMore || !productsCursor || isLoadingMoreProducts) return;
     setIsLoadingMoreProducts(true);
     try {
-      const { page, epoch } = await fetchRemoteProductsPage({ limit: PAGE_LIMIT, cursor: productsCursor });
+      const { page, epoch } = await fetchRemoteProductsPage({ limit: PAGE_LIMIT, cursor: productsCursor, sortBy: 'rating' });
       if (!page || epoch !== getProductMutationEpoch()) return;
       setProductsCursor(page.nextCursor);
       setProductsHasMore(page.hasMore);
@@ -1271,8 +1535,123 @@ export default function App() {
     }
   }, [productsHasMore, productsCursor, isLoadingMoreProducts, mergeProductLists]);
 
+  const handleSearchProducts = useCallback(async (params: {
+    q: string;
+    category: string;
+    sortBy: 'rating' | 'sales' | 'price-asc' | 'price-desc';
+  }) => {
+    const cleanQ = (params.q || '').trim();
+    const cleanCat = params.category || 'الكل';
+    const sortBy = params.sortBy || 'rating';
+    productsSearchParamsRef.current = { q: cleanQ, category: cleanCat, sortBy };
+    productsSearchAbortRef.current?.abort();
+
+    if (!cleanQ && cleanCat === 'الكل' && sortBy === 'rating') {
+      productsSearchSeqRef.current += 1;
+      productsSearchAbortRef.current = null;
+      const empty = createEmptySearch<Product>();
+      productsSearchRef.current = empty;
+      setProductsSearch(empty);
+      return;
+    }
+
+    const seq = ++productsSearchSeqRef.current;
+    const controller = new AbortController();
+    productsSearchAbortRef.current = controller;
+    setProductsSearch(prev => ({
+      ...prev,
+      active: true,
+      isLoading: true,
+      isLoadingMore: false,
+      error: null,
+      items: prev.active ? prev.items : []
+    }));
+
+    const res = await fetchRemoteProductsPage({
+      limit: PAGE_LIMIT,
+      q: cleanQ || undefined,
+      category: cleanCat !== 'الكل' ? cleanCat : undefined,
+      sortBy,
+      signal: controller.signal
+    });
+    if (res.aborted || seq !== productsSearchSeqRef.current) return;
+
+    if (!res.ok || !res.page) {
+      const errState: ServerSearchState<Product> = {
+        items: [],
+        cursor: null,
+        hasMore: false,
+        isLoading: false,
+        isLoadingMore: false,
+        error: 'تعذر البحث في منتجات المتجر حالياً. يرجى المحاولة مرة أخرى.',
+        active: true
+      };
+      productsSearchRef.current = errState;
+      setProductsSearch(errState);
+      return;
+    }
+
+    const nextState: ServerSearchState<Product> = {
+      items: res.page.items,
+      cursor: res.page.nextCursor,
+      hasMore: res.page.hasMore,
+      isLoading: false,
+      isLoadingMore: false,
+      error: null,
+      active: true
+    };
+    productsSearchRef.current = nextState;
+    setProductsSearch(nextState);
+  }, []);
+
+  const handleLoadMoreProductsSearch = useCallback(async () => {
+    const cur = productsSearchRef.current;
+    if (!cur.active || !cur.hasMore || !cur.cursor || cur.isLoadingMore || cur.isLoading) return;
+    const seq = productsSearchSeqRef.current;
+    const controller = new AbortController();
+    productsSearchAbortRef.current = controller;
+    setProductsSearch(prev => ({ ...prev, isLoadingMore: true, error: null }));
+
+    const p = productsSearchParamsRef.current;
+    const res = await fetchRemoteProductsPage({
+      limit: PAGE_LIMIT,
+      cursor: cur.cursor,
+      q: p.q || undefined,
+      category: p.category !== 'الكل' ? p.category : undefined,
+      sortBy: p.sortBy,
+      signal: controller.signal
+    });
+    if (res.aborted || seq !== productsSearchSeqRef.current) return;
+
+    if (!res.ok || !res.page) {
+      setProductsSearch(prev => ({
+        ...prev,
+        isLoadingMore: false,
+        error: 'تعذر تحميل المزيد من نتائج البحث.'
+      }));
+      return;
+    }
+
+    setProductsSearch(prev => {
+      const map = new Map<string, Product>();
+      prev.items.forEach(item => { if (item && item.id) map.set(item.id, item); });
+      res.page!.items.forEach(item => { if (item && item.id && !map.has(item.id)) map.set(item.id, item); });
+      const next: ServerSearchState<Product> = {
+        ...prev,
+        items: Array.from(map.values()),
+        cursor: res.page!.nextCursor,
+        hasMore: res.page!.hasMore,
+        isLoadingMore: false,
+        error: null
+      };
+      productsSearchRef.current = next;
+      return next;
+    });
+  }, []);
+
   // 3. Real-time Subscription and Cross-Browser Sync for Conversations & Inquiries
   useEffect(() => {
+    abortAllSearchRequests(true);
     setConvsCursor(null);
     setConvsHasMore(false);
     setServerUnreadSocialCount(null);
@@ -1287,7 +1666,7 @@ export default function App() {
     const syncUsername = currentUserRef.current.username;
     setIsConversationsLoading(true);
     fetchRemoteConversationsPage({ limit: PAGE_LIMIT })
-      .then(page => {
+      .then(({ page }) => {
         if (!active || !page) return;
         setConvsCursor(page.nextCursor);
         setConvsHasMore(page.hasMore);
@@ -1403,7 +1782,7 @@ export default function App() {
     if (!convsHasMore || !convsCursor || isLoadingMoreConvs) return;
     setIsLoadingMoreConvs(true);
     try {
-      const page = await fetchRemoteConversationsPage({ limit: PAGE_LIMIT, cursor: convsCursor });
+      const { page } = await fetchRemoteConversationsPage({ limit: PAGE_LIMIT, cursor: convsCursor });
       if (!page) return;
       setConvsCursor(page.nextCursor);
       setConvsHasMore(page.hasMore);
@@ -1426,13 +1805,123 @@ export default function App() {
     }
   }, [convsHasMore, convsCursor, isLoadingMoreConvs]);
 
+  const handleSearchConversations = useCallback(async (params: { q: string; type: 'social' | 'market' }) => {
+    const cleanQ = (params.q || '').trim();
+    const convType = params.type || 'social';
+    convsSearchParamsRef.current = { q: cleanQ, type: convType };
+    convsSearchAbortRef.current?.abort();
+
+    if (!cleanQ || !currentUserRef.current.id || currentUserRef.current.id === 'guest') {
+      convsSearchSeqRef.current += 1;
+      convsSearchAbortRef.current = null;
+      const empty = createEmptySearch<Conversation>();
+      convsSearchRef.current = empty;
+      setConvsSearch(empty);
+      return;
+    }
+
+    const seq = ++convsSearchSeqRef.current;
+    const ownerIdAtStart = currentUserRef.current.id;
+    const controller = new AbortController();
+    convsSearchAbortRef.current = controller;
+    setConvsSearch(prev => ({
+      ...prev,
+      active: true,
+      isLoading: true,
+      isLoadingMore: false,
+      error: null,
+      items: prev.active ? prev.items : []
+    }));
+
+    const res = await fetchRemoteConversationsPage({
+      limit: PAGE_LIMIT,
+      type: convType,
+      q: cleanQ,
+      signal: controller.signal
+    });
+    if (res.aborted || seq !== convsSearchSeqRef.current || currentUserRef.current.id !== ownerIdAtStart) return;
+
+    if (!res.ok || !res.page) {
+      const errState: ServerSearchState<Conversation> = {
+        items: [],
+        cursor: null,
+        hasMore: false,
+        isLoading: false,
+        isLoadingMore: false,
+        error: 'تعذر البحث في المحادثات حالياً. يرجى المحاولة مرة أخرى.',
+        active: true
+      };
+      convsSearchRef.current = errState;
+      setConvsSearch(errState);
+      return;
+    }
+
+    const nextState: ServerSearchState<Conversation> = {
+      items: res.page.items,
+      cursor: res.page.nextCursor,
+      hasMore: res.page.hasMore,
+      isLoading: false,
+      isLoadingMore: false,
+      error: null,
+      active: true
+    };
+    convsSearchRef.current = nextState;
+    setConvsSearch(nextState);
+  }, []);
+
+  const handleLoadMoreConversationsSearch = useCallback(async () => {
+    const cur = convsSearchRef.current;
+    if (!cur.active || !cur.hasMore || !cur.cursor || cur.isLoadingMore || cur.isLoading) return;
+    if (!currentUserRef.current.id || currentUserRef.current.id === 'guest') return;
+    const seq = convsSearchSeqRef.current;
+    const ownerIdAtStart = currentUserRef.current.id;
+    const controller = new AbortController();
+    convsSearchAbortRef.current = controller;
+    setConvsSearch(prev => ({ ...prev, isLoadingMore: true, error: null }));
+
+    const p = convsSearchParamsRef.current;
+    const res = await fetchRemoteConversationsPage({
+      limit: PAGE_LIMIT,
+      cursor: cur.cursor,
+      type: p.type,
+      q: p.q,
+      signal: controller.signal
+    });
+    if (res.aborted || seq !== convsSearchSeqRef.current || currentUserRef.current.id !== ownerIdAtStart) return;
+
+    if (!res.ok || !res.page) {
+      setConvsSearch(prev => ({
+        ...prev,
+        isLoadingMore: false,
+        error: 'تعذر تحميل المزيد من المحادثات.'
+      }));
+      return;
+    }
+
+    setConvsSearch(prev => {
+      const map = new Map<string, Conversation>();
+      prev.items.forEach(c => { if (c && c.id) map.set(c.id, c); });
+      res.page!.items.forEach(c => { if (c && c.id && !map.has(c.id)) map.set(c.id, c); });
+      const next: ServerSearchState<Conversation> = {
+        ...prev,
+        items: Array.from(map.values()),
+        cursor: res.page!.nextCursor,
+        hasMore: res.page!.hasMore,
+        isLoadingMore: false,
+        error: null
+      };
+      convsSearchRef.current = next;
+      return next;
+    });
+  }, []);
+
   // 4. Remote Persistence for User Orders (cursor-paginated, strict session isolation)
   useEffect(() => {
     if (currentUser.id && currentUser.id !== 'guest') {
       let active = true;
       setIsOrdersLoading(true);
       fetchRemoteOrdersPage({ limit: PAGE_LIMIT, role: 'buyer' })
-        .then(page => {
+        .then(({ page }) => {
           if (!active || !page) return;
           setOrdersCursor(page.nextCursor);
           setOrdersHasMore(page.hasMore);
@@ -1464,6 +1953,133 @@ export default function App() {
       setIsOrdersLoading(false);
     }
   }, [currentUser.id]);
+
+  const handleLoadMoreOrders = useCallback(async () => {
+    if (!ordersHasMore || !ordersCursor || isLoadingMoreOrders) return;
+    setIsLoadingMoreOrders(true);
+    try {
+      const { page } = await fetchRemoteOrdersPage({ limit: PAGE_LIMIT, cursor: ordersCursor, role: 'buyer' });
+      if (!page) return;
+      setOrdersCursor(page.nextCursor);
+      setOrdersHasMore(page.hasMore);
+      setOrders(prev => {
+        const map = new Map<string, Order>();
+        prev.forEach(o => { if (o && o.id) map.set(o.id, o); });
+        page.items.forEach(o => { if (o && o.id && !map.has(o.id)) map.set(o.id, o); });
+        return Array.from(map.values());
+      });
+    } finally {
+      setIsLoadingMoreOrders(false);
+    }
+  }, [ordersHasMore, ordersCursor, isLoadingMoreOrders]);
+
+  const handleSearchOrders = useCallback(async (params: { q: string }) => {
+    const cleanQ = (params.q || '').trim();
+    ordersSearchParamsRef.current = { q: cleanQ };
+    ordersSearchAbortRef.current?.abort();
+
+    if (!cleanQ || !currentUserRef.current.id || currentUserRef.current.id === 'guest') {
+      ordersSearchSeqRef.current += 1;
+      ordersSearchAbortRef.current = null;
+      const empty = createEmptySearch<Order>();
+      ordersSearchRef.current = empty;
+      setOrdersSearch(empty);
+      return;
+    }
+
+    const seq = ++ordersSearchSeqRef.current;
+    const ownerIdAtStart = currentUserRef.current.id;
+    const controller = new AbortController();
+    ordersSearchAbortRef.current = controller;
+    setOrdersSearch(prev => ({
+      ...prev,
+      active: true,
+      isLoading: true,
+      isLoadingMore: false,
+      error: null,
+      items: prev.active ? prev.items : []
+    }));
+
+    const res = await fetchRemoteOrdersPage({
+      limit: PAGE_LIMIT,
+      role: 'buyer',
+      q: cleanQ,
+      signal: controller.signal
+    });
+    if (res.aborted || seq !== ordersSearchSeqRef.current || currentUserRef.current.id !== ownerIdAtStart) return;
+
+    if (!res.ok || !res.page) {
+      const errState: ServerSearchState<Order> = {
+        items: [],
+        cursor: null,
+        hasMore: false,
+        isLoading: false,
+        isLoadingMore: false,
+        error: 'تعذر البحث في سجل المشتريات حالياً. يرجى المحاولة مرة أخرى.',
+        active: true
+      };
+      ordersSearchRef.current = errState;
+      setOrdersSearch(errState);
+      return;
+    }
+
+    const nextState: ServerSearchState<Order> = {
+      items: res.page.items,
+      cursor: res.page.nextCursor,
+      hasMore: res.page.hasMore,
+      isLoading: false,
+      isLoadingMore: false,
+      error: null,
+      active: true
+    };
+    ordersSearchRef.current = nextState;
+    setOrdersSearch(nextState);
+  }, []);
+
+  const handleLoadMoreOrdersSearch = useCallback(async () => {
+    const cur = ordersSearchRef.current;
+    if (!cur.active || !cur.hasMore || !cur.cursor || cur.isLoadingMore || cur.isLoading) return;
+    if (!currentUserRef.current.id || currentUserRef.current.id === 'guest') return;
+    const seq = ordersSearchSeqRef.current;
+    const ownerIdAtStart = currentUserRef.current.id;
+    const controller = new AbortController();
+    ordersSearchAbortRef.current = controller;
+    setOrdersSearch(prev => ({ ...prev, isLoadingMore: true, error: null }));
+
+    const res = await fetchRemoteOrdersPage({
+      limit: PAGE_LIMIT,
+      cursor: cur.cursor,
+      role: 'buyer',
+      q: ordersSearchParamsRef.current.q,
+      signal: controller.signal
+    });
+    if (res.aborted || seq !== ordersSearchSeqRef.current || currentUserRef.current.id !== ownerIdAtStart) return;
+
+    if (!res.ok || !res.page) {
+      setOrdersSearch(prev => ({
+        ...prev,
+        isLoadingMore: false,
+        error: 'تعذر تحميل المزيد من نتائج المشتريات.'
+      }));
+      return;
+    }
+
+    setOrdersSearch(prev => {
+      const map = new Map<string, Order>();
+      prev.items.forEach(o => { if (o && o.id) map.set(o.id, o); });
+      res.page!.items.forEach(o => { if (o && o.id && !map.has(o.id)) map.set(o.id, o); });
+      const next: ServerSearchState<Order> = {
+        ...prev,
+        items: Array.from(map.values()),
+        cursor: res.page!.nextCursor,
+        hasMore: res.page!.hasMore,
+        isLoadingMore: false,
+        error: null
+      };
+      ordersSearchRef.current = next;
+      return next;
+    });
+  }, []);
 
   // Sync Firebase Auth state & merge with local/server profiles to preserve password, card, bio, etc.
   useEffect(() => {
@@ -1887,6 +2503,7 @@ export default function App() {
   ) => {
     const delEmail = (delEmailRaw || '').trim().toLowerCase();
     const delUsername = (delUsernameRaw || '').trim().toLowerCase();
+    abortAllSearchRequests(false);
     cancelPendingBackgroundSync();
 
     // Broadcast immediate forced logout to all other open tabs before clearing state
@@ -2213,9 +2830,33 @@ export default function App() {
     if (!convId) return;
     const myId = currentUser.id && currentUser.id !== 'guest' ? currentUser.id : '';
     const userKey = normalizeUsername(currentUser.username);
-    const existingConv = conversationsRef.current.find(c => c.id === convId);
+    const existingConv = findConvInAll(convId);
     if (existingConv && !needsConversationReadSync(existingConv, myId, userKey)) {
       return;
+    }
+    const convUnreadCount = existingConv
+      ? getConversationUnreadCount(existingConv, currentUser.username, '', myId)
+      : 0;
+    if (existingConv && convUnreadCount > 0) {
+      const convType = existingConv.type || 'social';
+      const partner = getConversationPartner(existingConv, currentUser);
+      const partnerKey = normalizeUsername(partner.username) || partner.id || existingConv.id;
+      const combinedMap = new Map<string, Conversation>();
+      conversationsRef.current.forEach(c => { if (c && c.id) combinedMap.set(c.id, c); });
+      convsSearchRef.current.items.forEach(c => { if (c && c.id && !combinedMap.has(c.id)) combinedMap.set(c.id, c); });
+      const hasOtherUnreadSamePartner = Array.from(combinedMap.values()).some(c => {
+        if (c.id === convId || (c.type || 'social') !== convType) return false;
+        const otherPartner = getConversationPartner(c, currentUser);
+        const otherKey = normalizeUsername(otherPartner.username) || otherPartner.id || c.id;
+        return otherKey === partnerKey && getConversationUnreadCount(c, currentUser.username, '', myId) > 0;
+      });
+      if (!hasOtherUnreadSamePartner) {
+        if (convType === 'market') {
+          setServerUnreadMarketCount(prev => (prev === null ? null : Math.max(0, prev - 1)));
+        } else {
+          setServerUnreadSocialCount(prev => (prev === null ? null : Math.max(0, prev - 1)));
+        }
+      }
     }
     const nowIso = new Date().toISOString();
     const applyRead = (list: Conversation[]) => list.map(c => {
@@ -2259,6 +2900,7 @@ export default function App() {
     });
     // Update ref synchronously so rapid duplicate calls skip redundant PUT /read requests
     conversationsRef.current = applyRead(conversationsRef.current);
+    updateConvsSearchItems(applyRead);
     markRemoteConversationRead(convId, currentUser.username, myId);
 
     setConversations(prev => {
@@ -2267,7 +2909,7 @@ export default function App() {
       try { localStorage.setItem(key, JSON.stringify(next)); } catch {}
       return next;
     });
-  }, [currentUser.id, currentUser.username, needsConversationReadSync]);
+  }, [currentUser, needsConversationReadSync, findConvInAll, updateConvsSearchItems]);
 
   const handleMarkAllConversationsRead = useCallback((type?: 'social' | 'market') => {
     const targetType = type || activeSection;
@@ -2275,15 +2917,20 @@ export default function App() {
     const userKey = normalizeUsername(currentUser.username);
     const nowIso = new Date().toISOString();
 
-    const unreadConvIds = conversationsRef.current
+    const combinedMap = new Map<string, Conversation>();
+    conversationsRef.current.forEach(c => { if (c && c.id) combinedMap.set(c.id, c); });
+    convsSearchRef.current.items.forEach(c => { if (c && c.id && !combinedMap.has(c.id)) combinedMap.set(c.id, c); });
+    const combinedConvs = Array.from(combinedMap.values());
+
+    const unreadConvIds = combinedConvs
       .filter(c => c.type === targetType && needsConversationReadSync(c, myId, userKey))
       .map(c => c.id);
 
     if (unreadConvIds.length === 0) return;
 
     const readSenders = new Set<string>();
-    conversationsRef.current.forEach(c => {
-      if (c.type === targetType && unreadConvIds.includes(c.id)) {
+    combinedConvs.forEach(c => {
+      if (c.type === targetType && unreadConvIds.includes(c.id) && getConversationUnreadCount(c, currentUser.username, '', myId) > 0) {
         const partner = getConversationPartner(c, currentUser);
         readSenders.add(normalizeUsername(partner.username) || partner.id || c.id);
       }
@@ -2338,6 +2985,7 @@ export default function App() {
     });
     // Update ref synchronously so rapid duplicate clicks don't re-send PUT /read
     conversationsRef.current = applyReadAll(conversationsRef.current);
+    updateConvsSearchItems(applyReadAll);
     setConversations(prev => {
       const next = applyReadAll(prev);
       const key = getUserStorageKey('socialcart_conversations', currentUser.id);
@@ -2348,7 +2996,7 @@ export default function App() {
     unreadConvIds.forEach(convId => {
       markRemoteConversationRead(convId, currentUser.username, myId);
     });
-  }, [activeSection, currentUser.id, currentUser.username, needsConversationReadSync]);
+  }, [activeSection, currentUser.id, currentUser.username, needsConversationReadSync, updateConvsSearchItems]);
 
   // 1. Social Interactions Handlers
   const handleLikePost = async (postId: string) => {
@@ -2360,7 +3008,7 @@ export default function App() {
     const currentUserId = user.id;
     const currentUsername = (user.username || '').toLowerCase().trim().replace(/^@/, '');
 
-    const currentPost = postsRef.current.find(p => p.id === postId);
+    const currentPost = findPostInAll(postId);
     if (!currentPost) return;
 
     const isCurrentlyLiked = isPostLikedByUser(currentPost, user);
@@ -2391,19 +3039,18 @@ export default function App() {
       likesCount: newLikesCount
     };
 
-    // Update ref & state synchronously for instant, flicker-free UI
+    // Update ref & state synchronously for instant, flicker-free UI (both main & search lists)
     bumpPostMutationEpoch();
     pendingLikeCountsRef.current.set(postId, (pendingLikeCountsRef.current.get(postId) || 0) + 1);
-    postsRef.current = postsRef.current.map(p => (p.id === postId ? optimisticPost : p));
-    setPosts(prev => prev.map(p => {
-      if (p.id !== postId) return p;
-      return {
-        ...p,
-        likedUserIds: newLikedUserIds,
-        likedByMe: willBeLiked,
-        likesCount: newLikesCount
-      };
-    }));
+    const applyOptimisticLike = (list: Post[]) => list.map(p => (p.id === postId ? {
+      ...p,
+      likedUserIds: newLikedUserIds,
+      likedByMe: willBeLiked,
+      likesCount: newLikesCount
+    } : p));
+    postsRef.current = applyOptimisticLike(postsRef.current);
+    setPosts(applyOptimisticLike);
+    updatePostsSearchItems(applyOptimisticLike);
 
     // Serialize like toggles per postId so rapid clicks always resolve in exact order
     const prevQueue = likeQueueRef.current.get(postId) || Promise.resolve();
@@ -2439,6 +3086,7 @@ export default function App() {
             };
             postsRef.current = postsRef.current.map(syncLikes);
             setPosts(prev => prev.map(syncLikes));
+            updatePostsSearchItems(list => list.map(syncLikes));
           }
         } catch (err) {
           const remaining = Math.max(0, (pendingLikeCountsRef.current.get(postId) || 1) - 1);
@@ -2465,7 +3113,7 @@ export default function App() {
       return;
     }
 
-    const currentPost = postsRef.current.find(p => p.id === postId);
+    const currentPost = findPostInAll(postId);
     if (!currentPost) return;
 
     const newComment = {
@@ -2485,15 +3133,17 @@ export default function App() {
 
     bumpPostMutationEpoch();
     pendingCommentCountsRef.current.set(postId, (pendingCommentCountsRef.current.get(postId) || 0) + 1);
-    postsRef.current = postsRef.current.map(p => (p.id === postId ? updatedPost : p));
-    setPosts(prev => prev.map(p => {
+    const applyOptimisticComment = (list: Post[]) => list.map(p => {
       if (p.id !== postId) return p;
       const prevComments = Array.isArray(p.comments) ? p.comments : [];
       return {
         ...p,
         comments: [newComment, ...prevComments.filter(c => c.id !== newComment.id)]
       };
-    }));
+    });
+    postsRef.current = applyOptimisticComment(postsRef.current);
+    setPosts(applyOptimisticComment);
+    updatePostsSearchItems(applyOptimisticComment);
 
     const prevQueue = commentQueueRef.current.get(postId) || Promise.resolve();
     const nextQueue = prevQueue
@@ -2529,6 +3179,7 @@ export default function App() {
             };
             postsRef.current = postsRef.current.map(reconcileComments);
             setPosts(prev => prev.map(reconcileComments));
+            updatePostsSearchItems(list => list.map(reconcileComments));
           }
         } catch (err) {
           const remaining = Math.max(0, (pendingCommentCountsRef.current.get(postId) || 1) - 1);
@@ -2548,7 +3199,7 @@ export default function App() {
   const handleDeleteComment = async (postId: string, commentId: string) => {
     const user = currentUserRef.current;
     // Check authorization: only the actual comment author can delete their comment
-    const postObj = postsRef.current.find(p => p.id === postId);
+    const postObj = findPostInAll(postId);
     const commentObj = postObj?.comments?.find(c => c.id === commentId);
     if (!commentObj) return;
 
@@ -2563,18 +3214,12 @@ export default function App() {
 
     bumpPostMutationEpoch();
     pendingCommentCountsRef.current.set(postId, (pendingCommentCountsRef.current.get(postId) || 0) + 1);
-    postsRef.current = postsRef.current.map(p => (
+    const removeComment = (list: Post[]) => list.map(p => (
       p.id === postId ? { ...p, comments: (p.comments || []).filter(c => c.id !== commentId) } : p
     ));
-    setPosts(prev => prev.map(p => {
-      if (p.id === postId) {
-        return {
-          ...p,
-          comments: (p.comments || []).filter(c => c.id !== commentId)
-        };
-      }
-      return p;
-    }));
+    postsRef.current = removeComment(postsRef.current);
+    setPosts(removeComment);
+    updatePostsSearchItems(removeComment);
 
     const prevQueue = commentQueueRef.current.get(postId) || Promise.resolve();
     const nextQueue = prevQueue
@@ -2632,6 +3277,16 @@ export default function App() {
       bumpPostMutationEpoch();
       postsRef.current = [newPost, ...postsRef.current];
       setPosts(prev => [newPost, ...prev.filter(p => p.id !== newPost.id)]);
+      if (postsSearchRef.current.active) {
+        postsSearchSeqRef.current += 1;
+        postsSearchAbortRef.current?.abort();
+        postsSearchAbortRef.current = null;
+        postsSearchParamsRef.current = { q: '', tag: null };
+        const empty = createEmptySearch<Post>();
+        postsSearchRef.current = empty;
+        setPostsSearch(empty);
+        setPostsSearchResetKey(k => k + 1);
+      }
       setActiveSection('social');
       setActiveTab('feed');
 
@@ -2650,6 +3305,7 @@ export default function App() {
       bumpPostMutationEpoch();
       postsRef.current = postsRef.current.filter(p => p.id !== postId);
       setPosts(prev => prev.filter(p => p.id !== postId));
+      updatePostsSearchItems(list => list.filter(p => p.id !== postId));
       await deleteRemotePost(postId, currentUser?.id && currentUser.id !== 'guest' ? currentUser.id : undefined);
     } finally {
       deletingPostIdsRef.current.delete(postId);
@@ -2771,7 +3427,18 @@ export default function App() {
     bumpProductMutationEpoch();
 
     // Optimistic UI update
+    productsRef.current = [newProduct, ...productsRef.current];
     setProducts(prev => [newProduct, ...prev]);
+    if (productsSearchRef.current.active) {
+      productsSearchSeqRef.current += 1;
+      productsSearchAbortRef.current?.abort();
+      productsSearchAbortRef.current = null;
+      productsSearchParamsRef.current = { q: '', category: 'الكل', sortBy: 'rating' };
+      const empty = createEmptySearch<Product>();
+      productsSearchRef.current = empty;
+      setProductsSearch(empty);
+      setProductsSearchResetKey(k => k + 1);
+    }
     setActiveSection('market');
     setActiveTab('marketplace');
 
@@ -2791,6 +3458,7 @@ export default function App() {
       bumpProductMutationEpoch();
       productsRef.current = productsRef.current.filter(p => p.id !== productId);
       setProducts(prev => prev.filter(p => p.id !== productId));
+      updateProductsSearchItems(list => list.filter(p => p.id !== productId));
       await deleteRemoteProduct(productId, currentUser?.id && currentUser.id !== 'guest' ? currentUser.id : undefined);
     } finally {
       deletingProductIdsRef.current.delete(productId);
@@ -2883,8 +3551,7 @@ export default function App() {
       boughtQtyMap.set(it.product.id, (boughtQtyMap.get(it.product.id) || 0) + it.quantity);
     });
 
-    bumpProductMutationEpoch();
-    const nextProducts = (productsRef.current.length > 0 ? productsRef.current : products).map(p => {
+    const applySalesUpdate = (list: Product[]) => list.map(p => {
       const addQty = boughtQtyMap.get(p.id);
       if (addQty) {
         return {
@@ -2898,8 +3565,11 @@ export default function App() {
       }
       return p;
     });
+    bumpProductMutationEpoch();
+    const nextProducts = applySalesUpdate(productsRef.current.length > 0 ? productsRef.current : products);
     productsRef.current = nextProducts;
     setProducts(nextProducts);
+    updateProductsSearchItems(applySalesUpdate);
 
     // ACCURATE REVENUE & SELLER SALES UPDATE IF CURRENT USER IS THE SELLER
     let userSalesAdded = 0;
@@ -2970,14 +3640,16 @@ export default function App() {
 
   // 5. Rate seller handler
   const handleRateSellerSubmit = async (orderId: string, rating: number, comment: string) => {
-    const targetOrder = ordersRef.current.find(o => o.id === orderId) || orders.find(o => o.id === orderId);
+    const targetOrder = findOrderInAll(orderId);
     if (!targetOrder || targetOrder.hasRatedSeller || ratingOrderIdsRef.current.has(orderId)) return;
     ratingOrderIdsRef.current.add(orderId);
 
     try {
       const updatedOrder: Order = { ...targetOrder, hasRatedSeller: true };
-      ordersRef.current = ordersRef.current.map(o => (o.id === orderId ? updatedOrder : o));
-      setOrders(prev => prev.map(o => (o.id === orderId ? updatedOrder : o)));
+      const applyOrderUpdate = (list: Order[]) => list.map(o => (o.id === orderId ? updatedOrder : o));
+      ordersRef.current = applyOrderUpdate(ordersRef.current);
+      setOrders(applyOrderUpdate);
+      updateOrdersSearchItems(applyOrderUpdate);
 
       const newReview: SellerReview = {
         id: generateEntityId('rev'),
@@ -2994,28 +3666,31 @@ export default function App() {
 
       // Attach review strictly to the purchased product so each rev_<uuid> is unique across all products
       const updatedProductsToSync: Product[] = [];
-      const nextProducts = (productsRef.current.length > 0 ? productsRef.current : products).map(p => {
-        const isMatch = p.id === targetOrder.productId;
-        if (isMatch) {
-          const updatedReviews = [newReview, ...(p.reviews || [])];
-          const avg = Number((updatedReviews.reduce((s, r) => s + Number(r.rating || 0), 0) / updatedReviews.length).toFixed(1));
-          const updatedProd = {
-            ...p,
+      const applyReviewToProduct = (p: Product): Product => {
+        if (p.id !== targetOrder.productId) return p;
+        const existingRevs = p.reviews || [];
+        if (existingRevs.some(r => r.id === newReview.id)) return p;
+        const updatedReviews = [newReview, ...existingRevs];
+        const avg = Number((updatedReviews.reduce((s, r) => s + Number(r.rating || 0), 0) / updatedReviews.length).toFixed(1));
+        const updatedProd = {
+          ...p,
+          rating: avg,
+          reviews: updatedReviews,
+          seller: {
+            ...p.seller,
             rating: avg,
-            reviews: updatedReviews,
-            seller: {
-              ...p.seller,
-              rating: avg,
-              reviewsCount: updatedReviews.length
-            }
-          };
+            reviewsCount: updatedReviews.length
+          }
+        };
+        if (!updatedProductsToSync.some(up => up.id === updatedProd.id)) {
           updatedProductsToSync.push(updatedProd);
-          return updatedProd;
         }
-        return p;
-      });
+        return updatedProd;
+      };
+      const nextProducts = (productsRef.current.length > 0 ? productsRef.current : products).map(applyReviewToProduct);
       productsRef.current = nextProducts;
       setProducts(nextProducts);
+      updateProductsSearchItems(list => list.map(applyReviewToProduct));
 
       // If target seller is the current logged in user (strict immutable sellerId check), update their sellerRating & reviewsCount
       if (currentUser && targetOrder.sellerId && !targetOrder.sellerDeleted && targetOrder.sellerId === currentUser.id) {
@@ -3042,17 +3717,24 @@ export default function App() {
       });
       if (serverRevRes.ok) {
         if (serverRevRes.product) {
-          setProducts(prev => prev.map(p => (p.id === serverRevRes.product!.id ? serverRevRes.product! : p)));
+          const applyServerProd = (list: Product[]) => list.map(p => (p.id === serverRevRes.product!.id ? serverRevRes.product! : p));
+          productsRef.current = applyServerProd(productsRef.current);
+          setProducts(applyServerProd);
+          updateProductsSearchItems(applyServerProd);
         }
         if (serverRevRes.order) {
-          ordersRef.current = ordersRef.current.map(o => (o.id === orderId ? serverRevRes.order! : o));
-          setOrders(prev => prev.map(o => (o.id === orderId ? serverRevRes.order! : o)));
+          const applyServerOrder = (list: Order[]) => list.map(o => (o.id === orderId ? serverRevRes.order! : o));
+          ordersRef.current = applyServerOrder(ordersRef.current);
+          setOrders(applyServerOrder);
+          updateOrdersSearchItems(applyServerOrder);
         }
       } else if (serverRevRes.status && serverRevRes.status >= 400 && serverRevRes.status < 500) {
         // Explicit server rejection (e.g. 409 already rated / 403 forbidden / 404 missing) -> roll back optimistic order flag
-        ordersRef.current = ordersRef.current.map(o => (o.id === orderId ? targetOrder : o));
-        setOrders(prev => prev.map(o => (o.id === orderId ? targetOrder : o)));
-        const revertedProducts = productsRef.current.map(p => {
+        const revertOrder = (list: Order[]) => list.map(o => (o.id === orderId ? targetOrder : o));
+        ordersRef.current = revertOrder(ordersRef.current);
+        setOrders(revertOrder);
+        updateOrdersSearchItems(revertOrder);
+        const revertReview = (p: Product): Product => {
           if (p.id !== targetOrder.productId) return p;
           const revertedReviews = (p.reviews || []).filter(r => r.id !== newReview.id);
           const avg = revertedReviews.length > 0
@@ -3065,9 +3747,11 @@ export default function App() {
             reviews: revertedReviews,
             seller: p.seller ? { ...p.seller, rating: avg, reviewsCount: revertedReviews.length } : p.seller
           };
-        });
+        };
+        const revertedProducts = productsRef.current.map(revertReview);
         productsRef.current = revertedProducts;
         setProducts(revertedProducts);
+        updateProductsSearchItems(list => list.map(revertReview));
       } else {
         // Network/legacy fallback when atomic endpoint is unreachable
         await saveRemoteOrder(updatedOrder);
@@ -3087,27 +3771,27 @@ export default function App() {
 
     try {
       bumpProductMutationEpoch();
-      const nextProducts = (productsRef.current.length > 0 ? productsRef.current : products).map(p => {
-        if (p.id === productId) {
-          const nextReviews = (p.reviews || []).filter(r => r.id !== reviewId);
-          const avg = nextReviews.length > 0
-            ? Number((nextReviews.reduce((s, r) => s + Number(r.rating || 0), 0) / nextReviews.length).toFixed(1))
-            : 0;
-          return {
-            ...p,
+      const applyDeleteReview = (p: Product): Product => {
+        if (p.id !== productId) return p;
+        const nextReviews = (p.reviews || []).filter(r => r.id !== reviewId);
+        const avg = nextReviews.length > 0
+          ? Number((nextReviews.reduce((s, r) => s + Number(r.rating || 0), 0) / nextReviews.length).toFixed(1))
+          : 0;
+        return {
+          ...p,
+          rating: avg,
+          reviews: nextReviews,
+          seller: {
+            ...p.seller,
             rating: avg,
-            reviews: nextReviews,
-            seller: {
-              ...p.seller,
-              rating: avg,
-              reviewsCount: nextReviews.length
-            }
-          };
-        }
-        return p;
-      });
+            reviewsCount: nextReviews.length
+          }
+        };
+      };
+      const nextProducts = (productsRef.current.length > 0 ? productsRef.current : products).map(applyDeleteReview);
       productsRef.current = nextProducts;
       setProducts(nextProducts);
+      updateProductsSearchItems(list => list.map(applyDeleteReview));
 
       await deleteRemoteReview(productId, reviewId, currentUser?.id && currentUser.id !== 'guest' ? currentUser.id : undefined);
     } finally {
@@ -3124,7 +3808,7 @@ export default function App() {
     requestRefund: boolean;
   }) => {
     if (data.targetType === 'order' && data.requestRefund) {
-      const targetOrder = ordersRef.current.find(o => o.id === data.targetId) || orders.find(o => o.id === data.targetId);
+      const targetOrder = findOrderInAll(data.targetId);
       if (targetOrder && (targetOrder.status === 'refunded' || refundingOrderIdsRef.current.has(data.targetId))) {
         return;
       }
@@ -3132,11 +3816,15 @@ export default function App() {
       try {
         if (targetOrder) {
           const refundedOrder: Order = { ...targetOrder, status: 'refunded' };
-          ordersRef.current = ordersRef.current.map(o => (o.id === data.targetId ? refundedOrder : o));
-          setOrders(prev => prev.map(o => (o.id === data.targetId ? refundedOrder : o)));
+          const applyRefund = (list: Order[]) => list.map(o => (o.id === data.targetId ? refundedOrder : o));
+          ordersRef.current = applyRefund(ordersRef.current);
+          setOrders(applyRefund);
+          updateOrdersSearchItems(applyRefund);
           await saveRemoteOrder(refundedOrder);
         } else {
-          setOrders(prev => prev.map(o => o.id === data.targetId ? { ...o, status: 'refunded' } : o));
+          const applyRefundFlag = (list: Order[]) => list.map(o => o.id === data.targetId ? { ...o, status: 'refunded' as const } : o);
+          setOrders(applyRefundFlag);
+          updateOrdersSearchItems(applyRefundFlag);
         }
       } finally {
         refundingOrderIdsRef.current.delete(data.targetId);
@@ -3163,7 +3851,7 @@ export default function App() {
 
   // 7. Messages Handlers
   const handleSendMessage = (conversationId: string, text: string, media?: MediaItem[]) => {
-    const targetConv = conversationsRef.current.find(c => c.id === conversationId) || conversations.find(c => c.id === conversationId);
+    const targetConv = findConvInAll(conversationId);
     if (!targetConv) {
       return;
     }
@@ -3242,6 +3930,7 @@ export default function App() {
 
     // Update ref synchronously so rapid sequential messages never drop message #1 or unread counts
     conversationsRef.current = conversationsRef.current.map(c => c.id === conversationId ? updatedConv : c);
+    updateConvsSearchItems(list => list.map(c => c.id === conversationId ? updatedConv : c));
     sendRemoteMessage(conversationId, newMsg, nextUnreadBy, updatedConv, nextUnreadById);
 
     setConversations(prev => {
@@ -3261,6 +3950,7 @@ export default function App() {
 
     // Update ref synchronously
     conversationsRef.current = conversationsRef.current.filter(c => c.id !== conversationId);
+    updateConvsSearchItems(list => list.filter(c => c.id !== conversationId));
 
     // Hide per-user on the server so the other party keeps their conversation history intact
     deleteRemoteConversation(conversationId, currentUser.id).finally(() => {
@@ -3300,7 +3990,7 @@ export default function App() {
   };
 
   const handleToggleConversationUnread = (conversationId: string) => {
-    const target = conversationsRef.current.find(c => c.id === conversationId);
+    const target = findConvInAll(conversationId);
     if (!target) return;
     const userKey = (currentUser.username || '').toLowerCase().trim().replace(/^@/, '');
     const currentStoredUnread = getConversationUnreadCount(target, currentUser.username, null, currentUser.id);
@@ -3334,6 +4024,7 @@ export default function App() {
     });
 
     conversationsRef.current = applyToggle(conversationsRef.current);
+    updateConvsSearchItems(applyToggle);
     markRemoteConversationUnread(conversationId, currentUser.username, newUnread, currentUser.id);
 
     setConversations(prev => {
@@ -3391,8 +4082,12 @@ export default function App() {
         }
 
         // Strict matching ONLY by active (non-deleted) immutable userId pair — NEVER reuse deleted conversations!
+        const allKnownConvs = [
+          ...conversationsRef.current,
+          ...convsSearchRef.current.items.filter(sc => !conversationsRef.current.some(mc => mc.id === sc.id))
+        ];
         const existing = resolvedTargetId
-          ? conversationsRef.current.find(c => {
+          ? allKnownConvs.find(c => {
               if (c.type !== type) return false;
               if (isConversationDeleted(c)) return false;
               const c1 = (c.creatorId || c.userId || '').trim();
@@ -3411,7 +4106,11 @@ export default function App() {
             handleSendMessage(existing.id, initialMessage.trim());
           }
           if (productTitle && existing.relatedProductTitle !== productTitle) {
-            setConversations(prev => prev.map(c => c.id === existing.id ? { ...c, relatedProductTitle: productTitle, type } : c));
+            const applyTitle = (list: Conversation[]) =>
+              list.map(c => c.id === existing.id ? { ...c, relatedProductTitle: productTitle, type } : c);
+            conversationsRef.current = applyTitle(conversationsRef.current);
+            setConversations(prev => applyTitle(prev));
+            updateConvsSearchItems(applyTitle);
           }
           if (type === 'market') {
             setSelectedMarketConvId(existing.id);
@@ -3691,6 +4390,7 @@ export default function App() {
       bumpPostMutationEpoch();
       postsRef.current = applyAuthorUpdate(postsRef.current);
       setPosts(prevPosts => applyAuthorUpdate(prevPosts));
+      updatePostsSearchItems(applyAuthorUpdate);
       void saveUserPromise.then(savedUser => {
         if (!savedUser || syncSignal?.aborted) return;
         return syncRemoteAuthorProfile({
@@ -3703,7 +4403,10 @@ export default function App() {
       });
 
       const currentProductsList = productsRef.current;
-      const updatedProds = currentProductsList
+      const combinedProductsMap = new Map<string, Product>();
+      currentProductsList.forEach(p => { if (p && p.id) combinedProductsMap.set(p.id, p); });
+      productsSearchRef.current.items.forEach(p => { if (p && p.id && !combinedProductsMap.has(p.id)) combinedProductsMap.set(p.id, p); });
+      const updatedProds = Array.from(combinedProductsMap.values())
         .filter(prod =>
           prod.sellerId &&
           prod.sellerId === activeUser.id &&
@@ -3723,8 +4426,10 @@ export default function App() {
 
       if (updatedProds.length > 0) {
         const updatedMap = new Map(updatedProds.map(p => [p.id, p]));
-        productsRef.current = currentProductsList.map(p => updatedMap.get(p.id) || p);
-        setProducts(prevProducts => prevProducts.map(p => updatedMap.get(p.id) || p));
+        const applySellerUpdate = (list: Product[]) => list.map(p => updatedMap.get(p.id) || p);
+        productsRef.current = applySellerUpdate(currentProductsList);
+        setProducts(prevProducts => applySellerUpdate(prevProducts));
+        updateProductsSearchItems(applySellerUpdate);
         updatedProds.forEach(p => {
           void saveRemoteProduct(p);
         });
@@ -3797,7 +4502,7 @@ export default function App() {
         {/* TAB: Social Feed */}
         {activeTab === 'feed' && (
           <SocialFeed
-            posts={posts}
+            posts={postsSearch.active ? postsSearch.items : posts}
             currentUser={currentUser}
             isLoading={isPostsLoading}
             onLikePost={(id) => {
@@ -3826,17 +4531,23 @@ export default function App() {
               setReportTarget({ type: targetType, id: targetId, title: targetName });
             }}
             onOpenDirectChat={handleOpenDirectChat}
-            hasMore={postsHasMore}
-            isLoadingMore={isLoadingMorePosts}
-            onLoadMore={handleLoadMorePosts}
+            hasMore={postsSearch.active ? postsSearch.hasMore : postsHasMore}
+            isLoadingMore={postsSearch.active ? postsSearch.isLoadingMore : isLoadingMorePosts}
+            onLoadMore={postsSearch.active ? handleLoadMorePostsSearch : handleLoadMorePosts}
             serverTags={serverAvailableTags}
+            isSearchActive={postsSearch.active}
+            isSearching={postsSearch.isLoading}
+            searchError={postsSearch.error}
+            searchResetKey={postsSearchResetKey}
+            onSearchChange={handleSearchPosts}
+            sidebarMyPostsCount={posts.filter(p => p.author?.id === currentUser.id || p.userId === currentUser.id).length}
           />
         )}
 
         {/* TAB: Marketplace Catalog */}
         {activeTab === 'marketplace' && (
           <Marketplace
-            products={products}
+            products={productsSearch.active ? productsSearch.items : products}
             currentUser={currentUser}
             isLoading={isProductsLoading}
             onAddToCart={(prod) => {
@@ -3865,9 +4576,14 @@ export default function App() {
             }}
             onOpenDirectChat={handleOpenDirectChat}
             onViewProductReviews={(product) => setReviewsTargetProduct(product)}
-            hasMore={productsHasMore}
-            isLoadingMore={isLoadingMoreProducts}
-            onLoadMore={handleLoadMoreProducts}
+            hasMore={productsSearch.active ? productsSearch.hasMore : productsHasMore}
+            isLoadingMore={productsSearch.active ? productsSearch.isLoadingMore : isLoadingMoreProducts}
+            onLoadMore={productsSearch.active ? handleLoadMoreProductsSearch : handleLoadMoreProducts}
+            isSearchActive={productsSearch.active}
+            isSearching={productsSearch.isLoading}
+            searchError={productsSearch.error}
+            searchResetKey={productsSearchResetKey}
+            onSearchChange={handleSearchProducts}
           />
         )}
 
@@ -3875,7 +4591,7 @@ export default function App() {
         {activeTab === 'messages' && (
           isLoggedIn ? (
             <MessagesHub
-              conversations={conversations}
+              conversations={convsSearch.active ? convsSearch.items : conversations}
               currentUser={currentUser}
               mode={activeSection}
               isLoading={isConversationsLoading}
@@ -3909,9 +4625,16 @@ export default function App() {
                 setActiveSection('social');
                 setActiveTab('feed');
               }}
-              hasMore={convsHasMore}
-              isLoadingMore={isLoadingMoreConvs}
-              onLoadMore={handleLoadMoreConversations}
+              hasMore={convsSearch.active ? convsSearch.hasMore : convsHasMore}
+              isLoadingMore={convsSearch.active ? convsSearch.isLoadingMore : isLoadingMoreConvs}
+              onLoadMore={convsSearch.active ? handleLoadMoreConversationsSearch : handleLoadMoreConversations}
+              isSearchActive={convsSearch.active}
+              isSearching={convsSearch.isLoading}
+              searchError={convsSearch.error}
+              onSearchChange={handleSearchConversations}
+              unreadSendersCountOverride={convsSearch.active
+                ? (activeSection === 'market' ? unreadMarketSendersCount : unreadSocialSendersCount)
+                : undefined}
             />
           ) : (
             <div className="max-w-md mx-auto my-14 p-8 bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 shadow-xl text-center animate-fadeIn">
@@ -3992,7 +4715,7 @@ export default function App() {
         {activeTab === 'purchases' && (
           isLoggedIn ? (
             <PurchasesView
-              orders={orders.filter(o => o && o.buyerId === currentUser.id && !o.buyerDeleted)}
+              orders={(ordersSearch.active ? ordersSearch.items : orders).filter(o => o && o.buyerId === currentUser.id && !o.buyerDeleted)}
               isLoading={isOrdersLoading}
               onDownloadFile={handleDownloadFile}
               onRateSeller={(order) => setReviewOrderTarget(order)}
@@ -4004,26 +4727,13 @@ export default function App() {
                 setActiveTab('marketplace');
               }}
               onOpenDirectChat={handleOpenDirectChat}
-              hasMore={ordersHasMore}
-              isLoadingMore={isLoadingMoreOrders}
-              onLoadMore={async () => {
-                if (!ordersHasMore || !ordersCursor || isLoadingMoreOrders) return;
-                setIsLoadingMoreOrders(true);
-                try {
-                  const page = await fetchRemoteOrdersPage({ limit: PAGE_LIMIT, cursor: ordersCursor, role: 'buyer' });
-                  if (!page) return;
-                  setOrdersCursor(page.nextCursor);
-                  setOrdersHasMore(page.hasMore);
-                  setOrders(prev => {
-                    const map = new Map<string, Order>();
-                    prev.forEach(o => { if (o && o.id) map.set(o.id, o); });
-                    page.items.forEach(o => { if (o && o.id && !map.has(o.id)) map.set(o.id, o); });
-                    return Array.from(map.values());
-                  });
-                } finally {
-                  setIsLoadingMoreOrders(false);
-                }
-              }}
+              hasMore={ordersSearch.active ? ordersSearch.hasMore : ordersHasMore}
+              isLoadingMore={ordersSearch.active ? ordersSearch.isLoadingMore : isLoadingMoreOrders}
+              onLoadMore={ordersSearch.active ? handleLoadMoreOrdersSearch : handleLoadMoreOrders}
+              isSearchActive={ordersSearch.active}
+              isSearching={ordersSearch.isLoading}
+              searchError={ordersSearch.error}
+              onSearchChange={handleSearchOrders}
             />
           ) : (
             <div className="max-w-md mx-auto my-14 p-8 bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 shadow-xl text-center animate-fadeIn">

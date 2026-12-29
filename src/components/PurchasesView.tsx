@@ -9,7 +9,9 @@ import {
   CheckCircle2, 
   Store,
   MessageSquare,
-  Play
+  Play,
+  Search,
+  X
 } from 'lucide-react';
 import { Order } from '../types';
 import { formatRelativeTime } from '../utils/dateUtils';
@@ -27,6 +29,10 @@ interface PurchasesViewProps {
   hasMore?: boolean;
   isLoadingMore?: boolean;
   onLoadMore?: () => void;
+  isSearchActive?: boolean;
+  isSearching?: boolean;
+  searchError?: string | null;
+  onSearchChange?: (params: { q: string }) => void;
 }
 
 export const PurchasesView: React.FC<PurchasesViewProps> = ({
@@ -39,8 +45,51 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
   isLoading = false,
   hasMore = false,
   isLoadingMore = false,
-  onLoadMore
+  onLoadMore,
+  isSearchActive = false,
+  isSearching = false,
+  searchError = null,
+  onSearchChange
 }) => {
+  const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
+  const debounceTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastEmittedKeyRef = React.useRef('');
+  const onSearchChangeRef = React.useRef(onSearchChange);
+  useEffect(() => { onSearchChangeRef.current = onSearchChange; }, [onSearchChange]);
+
+  useEffect(() => {
+    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    if (searchQuery.trim() === '') {
+      setDebouncedSearchQuery('');
+      return;
+    }
+    debounceTimerRef.current = setTimeout(() => {
+      setDebouncedSearchQuery(searchQuery);
+    }, 250);
+    return () => {
+      if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    };
+  }, [searchQuery]);
+
+  useEffect(() => {
+    if (!onSearchChangeRef.current) return;
+    const cleanQ = searchQuery.trim() === '' ? '' : debouncedSearchQuery.trim();
+    if (cleanQ === lastEmittedKeyRef.current) return;
+    lastEmittedKeyRef.current = cleanQ;
+    onSearchChangeRef.current({ q: cleanQ });
+  }, [debouncedSearchQuery, searchQuery]);
+
+  const handleClearSearch = () => {
+    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    setSearchQuery('');
+    setDebouncedSearchQuery('');
+    if (onSearchChangeRef.current && lastEmittedKeyRef.current !== '') {
+      lastEmittedKeyRef.current = '';
+      onSearchChangeRef.current({ q: '' });
+    }
+  };
+
   // Auto-refresh relative timestamps periodically
   const [, setTimeTick] = useState(0);
   useEffect(() => {
@@ -74,11 +123,80 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
         </button>
       </div>
 
-      {isLoading && orders.length === 0 ? (
-        <div aria-busy="true" className="space-y-4">
+      {/* Search Bar */}
+      {onSearchChange && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-3 sm:p-4 shadow-sm mb-4">
+          <div className="relative">
+            <Search className="w-4 h-4 text-slate-400 absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              data-testid="purchases-search-input"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="ابحث برقم الطلب، اسم المنتج، البائع (@username)، أو الحالة (مكتمل / مسترجع)..."
+              className="w-full pr-10 pl-10 py-2 sm:py-2.5 bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-xl text-xs outline-none focus:ring-2 focus:ring-emerald-500 dark:text-white transition"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                data-testid="purchases-search-clear"
+                onClick={handleClearSearch}
+                className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 p-1 rounded-full transition"
+                title="مسح البحث"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {(isSearching || (isLoading && orders.length === 0)) ? (
+        <div data-testid="purchases-search-loading" aria-busy="true" className="space-y-4">
           <OrderCardSkeleton />
           <OrderCardSkeleton />
           <OrderCardSkeleton />
+        </div>
+      ) : searchError && isSearchActive && orders.length === 0 ? (
+        <div data-testid="purchases-search-error" className="bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 rounded-3xl p-8 text-center space-y-3 shadow-sm">
+          <div className="w-12 h-12 mx-auto rounded-2xl bg-rose-100 dark:bg-rose-900/50 text-rose-600 dark:text-rose-400 flex items-center justify-center">
+            <ShieldAlert className="w-6 h-6" />
+          </div>
+          <h3 className="text-sm font-bold text-rose-800 dark:text-rose-200">{searchError}</h3>
+          <div className="flex items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => onSearchChange?.({ q: searchQuery.trim() })}
+              className="bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold px-4 py-2 rounded-xl transition cursor-pointer"
+            >
+              إعادة المحاولة
+            </button>
+            <button
+              type="button"
+              onClick={handleClearSearch}
+              className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold px-4 py-2 rounded-xl transition cursor-pointer"
+            >
+              عرض كل المشتريات
+            </button>
+          </div>
+        </div>
+      ) : orders.length === 0 && isSearchActive ? (
+        <div data-testid="purchases-search-empty" className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-10 text-center space-y-3 shadow-sm">
+          <div className="w-14 h-14 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-400 flex items-center justify-center mx-auto">
+            <Search className="w-6 h-6" />
+          </div>
+          <h3 className="text-base font-bold text-slate-800 dark:text-slate-200">لا توجد مشتريات مطابقة لبحثك</h3>
+          <p className="text-xs text-slate-500 dark:text-slate-400 max-w-sm mx-auto">
+            لم نجد أي طلب يطابق &quot;{searchQuery.trim()}&quot;. جرب البحث برقم الطلب أو اسم المنتج أو البائع أو الحالة.
+          </p>
+          <button
+            type="button"
+            onClick={handleClearSearch}
+            className="inline-flex items-center gap-1.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold px-4 py-2 rounded-xl transition cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+            <span>إلغاء البحث وعرض كل المشتريات</span>
+          </button>
         </div>
       ) : orders.length === 0 ? (
         <div data-testid="purchases-empty" className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-12 text-center space-y-4 shadow-sm">
@@ -285,6 +403,20 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
               </div>
             </div>
           ))}
+        </div>
+      )}
+      {searchError && isSearchActive && orders.length > 0 && (
+        <div data-testid="purchases-search-inline-error" className="bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 rounded-xl px-4 py-2.5 flex items-center justify-between gap-3 text-xs mt-4">
+          <span className="font-bold text-rose-700 dark:text-rose-300">{searchError}</span>
+          {onLoadMore && hasMore && (
+            <button
+              type="button"
+              onClick={onLoadMore}
+              className="shrink-0 bg-rose-600 hover:bg-rose-700 text-white font-bold px-3 py-1 rounded-lg transition cursor-pointer"
+            >
+              إعادة المحاولة
+            </button>
+          )}
         </div>
       )}
       {hasMore && onLoadMore && (
