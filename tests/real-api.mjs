@@ -6000,9 +6000,10 @@ async function suite_pagination_api(__suiteExit) {
       `all=${uScan.all.length} search=${uSearch.json?.items?.length}`
     );
 
-    // PG-A11: GET /api/orders?role=buyer&q= (Arabic status, @sellerUsername, whitespace, 120-char cap, user isolation)
-    const ordSearchTitle = await req('GET', '/api/orders?limit=20&role=buyer&q=' + encodeURIComponent('prod_pg_01'), undefined, { Cookie: buyer.cookieHeader });
+    // PG-A11: GET /api/orders?role=buyer&q= (title, ID, @sellerUsername, Arabic status, whitespace, 120-char cap, user isolation)
+    const ordSearchTitle = await req('GET', '/api/orders?limit=20&role=buyer&q=' + encodeURIComponent('Oldest Target Product'), undefined, { Cookie: buyer.cookieHeader });
     const ordSearchById = await req('GET', '/api/orders?limit=20&role=buyer&q=ord_buy_01', undefined, { Cookie: buyer.cookieHeader });
+    const ordSearchAtSeller = await req('GET', '/api/orders?limit=20&role=buyer&q=' + encodeURIComponent('@' + seller.user.username), undefined, { Cookie: buyer.cookieHeader });
     const ordSearchArStatus = await req('GET', '/api/orders?limit=20&role=buyer&q=' + encodeURIComponent('مكتمل'), undefined, { Cookie: buyer.cookieHeader });
     const ordSearchNoRefund = await req('GET', '/api/orders?limit=20&role=buyer&q=' + encodeURIComponent('مسترجع'), undefined, { Cookie: buyer.cookieHeader });
     const ordSearchWhitespace = await req('GET', '/api/orders?limit=20&role=buyer&q=%20%20%20', undefined, { Cookie: buyer.cookieHeader });
@@ -6013,14 +6014,19 @@ async function suite_pagination_api(__suiteExit) {
       ordSearchById.status === 200 &&
         ordSearchById.json?.items?.length === 1 &&
         ordSearchById.json.items[0].id === 'ord_buy_01' &&
+        ordSearchTitle.status === 200 &&
+        ordSearchTitle.json?.items?.length === 1 &&
+        ordSearchTitle.json.items[0].id === 'ord_buy_01' &&
+        ordSearchAtSeller.status === 200 &&
+        ordSearchAtSeller.json?.items?.length === 2 &&
         ordSearchArStatus.json?.items?.length === 2 &&
         ordSearchNoRefund.json?.items?.length === 0 &&
         ordSearchWhitespace.json?.items?.length === 2 &&
         ordSearchIsolated.json?.items?.length === 0 &&
         ordSearchLong.status === 200 &&
         ordSearchLong.json?.items?.length === 0,
-      'GET /api/orders?role=buyer&q= supports ID, Arabic status aliases, whitespace ignore, 120-char cap, and strict user isolation',
-      `byId=${ordSearchById.json?.items?.length} ar=${ordSearchArStatus.json?.items?.length} refund=${ordSearchNoRefund.json?.items?.length} iso=${ordSearchIsolated.json?.items?.length} title=${ordSearchTitle.json?.items?.length}`
+      'GET /api/orders?role=buyer&q= supports ID, @sellerUsername, Arabic status aliases, whitespace ignore, 120-char cap, and strict user isolation',
+      `byId=${ordSearchById.json?.items?.length} atSeller=${ordSearchAtSeller.json?.items?.length} ar=${ordSearchArStatus.json?.items?.length} refund=${ordSearchNoRefund.json?.items?.length} iso=${ordSearchIsolated.json?.items?.length} title=${ordSearchTitle.json?.items?.length}`
     );
 
     // PG-A12: GET /api/posts?q=@username, #tag, whitespace, and global availableTags preserved when filtered

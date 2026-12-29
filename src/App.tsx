@@ -740,6 +740,10 @@ export default function App() {
     return postsRef.current.find(p => p.id === postId) || postsSearchRef.current.items.find(p => p.id === postId);
   }, []);
 
+  const findProductInAll = useCallback((productId: string): Product | undefined => {
+    return productsRef.current.find(p => p.id === productId) || productsSearchRef.current.items.find(p => p.id === productId);
+  }, []);
+
   const findConvInAll = useCallback((convId: string): Conversation | undefined => {
     return conversationsRef.current.find(c => c.id === convId) || convsSearchRef.current.items.find(c => c.id === convId);
   }, []);
@@ -2447,7 +2451,8 @@ export default function App() {
     const activeUserId = currentUser.id;
     setIsLoggingOut(true);
     try {
-      // Immediately abort any pending background sync/save requests so stale responses cannot overwrite state (3.7)
+      // Immediately abort any pending search requests & background sync/save requests so stale responses cannot overwrite state (3.7)
+      abortAllSearchRequests(false);
       cancelPendingBackgroundSync();
       try {
         await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
@@ -4880,7 +4885,7 @@ export default function App() {
       <ReviewModal
         isOpen={!!reviewOrderTarget}
         onClose={() => setReviewOrderTarget(null)}
-        order={reviewOrderTarget}
+        order={reviewOrderTarget ? (orders.find(o => o.id === reviewOrderTarget.id) || ordersSearch.items.find(o => o.id === reviewOrderTarget.id) || reviewOrderTarget) : null}
         onSubmitReview={handleRateSellerSubmit}
       />
 
@@ -4898,7 +4903,7 @@ export default function App() {
       <ProductReviewsModal
         isOpen={!!reviewsTargetProduct}
         onClose={() => setReviewsTargetProduct(null)}
-        product={reviewsTargetProduct ? (products.find(p => p.id === reviewsTargetProduct.id) || reviewsTargetProduct) : null}
+        product={reviewsTargetProduct ? (products.find(p => p.id === reviewsTargetProduct.id) || productsSearch.items.find(p => p.id === reviewsTargetProduct.id) || reviewsTargetProduct) : null}
         currentUser={currentUser}
         onDeleteReview={handleDeleteReview}
         onOpenDirectChat={handleOpenDirectChat}

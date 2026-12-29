@@ -4829,16 +4829,21 @@ async function suite_debounce_and_throttle() {
     record('UNIT', 'D01', false, 'useDebouncedValue runtime test', e.message);
   }
 
-  // D02: New search debounce wiring
+  // D02: Search debounce wiring (supports both useDebouncedValue and cancellable debounceTimerRef)
   try {
     const sf = read('src/components/SocialFeed.tsx');
     const mp = read('src/components/Marketplace.tsx');
     const mh = read('src/components/MessagesHub.tsx');
-    const sfOk = sf.includes('useDebouncedValue(searchQuery, 250)') && sf.includes('debouncedSearchQuery.toLowerCase().trim()') && sf.includes('[posts, debouncedSearchQuery, selectedTag]');
-    const mpOk = mp.includes('useDebouncedValue(searchQuery, 250)') && mp.includes('debouncedSearchQuery.toLowerCase()') && mp.includes('[products, debouncedSearchQuery, selectedCategory, sortBy]');
-    const mhOk = mh.includes('useDebouncedValue(searchQuery, 200)') && /const\s+filteredConversations\s*=\s*useMemo\(/.test(mh) && mh.includes('[modeConversations, currentUser, debouncedSearchQuery]');
-    record('WIRING', 'D02', sfOk && mpOk && mhOk, 'Search debounce wired in SocialFeed (250ms), Marketplace (250ms), and MessagesHub (200ms + useMemo)',
-      `social=${sfOk} market=${mpOk} messages=${mhOk}`);
+    const pv = read('src/components/PurchasesView.tsx');
+    const hasDebounce = (src, ms) =>
+      src.includes(`useDebouncedValue(searchQuery, ${ms})`) ||
+      (src.includes('clearTimeout(debounceTimerRef.current)') && src.includes(`}, ${ms});`));
+    const sfOk = hasDebounce(sf, 250) && sf.includes('debouncedSearchQuery.toLowerCase().trim()') && sf.includes('[posts, debouncedSearchQuery, selectedTag, isSearchActive, onSearchChange]');
+    const mpOk = hasDebounce(mp, 250) && mp.includes('debouncedSearchQuery.toLowerCase()') && mp.includes('[products, debouncedSearchQuery, selectedCategory, sortBy, isSearchActive, onSearchChange]');
+    const mhOk = hasDebounce(mh, 200) && /const\s+filteredConversations\s*=\s*useMemo\(/.test(mh) && mh.includes('[modeConversations, currentUser, debouncedSearchQuery, isSearchActive, onSearchChange]');
+    const pvOk = hasDebounce(pv, 250) && pv.includes('purchases-search-input');
+    record('WIRING', 'D02', sfOk && mpOk && mhOk && pvOk, 'Search debounce wired in SocialFeed (250ms), Marketplace (250ms), MessagesHub (200ms + useMemo), and PurchasesView (250ms)',
+      `social=${sfOk} market=${mpOk} messages=${mhOk} purchases=${pvOk}`);
   } catch (e) {
     record('WIRING', 'D02', false, 'Search debounce wiring check', e.message);
   }
@@ -5183,6 +5188,100 @@ async function suite_pagination_unit(__suiteExit) {
       'PG-U12',
       auditWireOk,
       'Tab-switch resets, dual-sync updates, race-free emit refs, and inline load-more error banners are wired across App & 4 views'
+    );
+
+    // PG-U13: Runtime verification of fetchRemoteOrdersPage (q, AbortSignal, HTTP 500) + modal/logout wiring
+    const dsOut = path.join(tmpDir, 'dataService.mjs');
+    const stubPlugin = {
+      name: 'firebase-stub',
+      setup(build) {
+        build.onResolve({ filter: /^(\.\.\/lib\/firebase|firebase\/firestore)$/ }, args => ({ path: args.path, namespace: 'fb-stub' }));
+        build.onLoad({ filter: /.*/, namespace: 'fb-stub' }, () => ({
+          contents: `
+            export const db = null;
+            export const collection = () => null;
+            export const doc = () => null;
+            export const getDocs = async () => ({ empty: true, forEach: () => {} });
+            export const getDoc = async () => ({ exists: () => false, data: () => ({}) });
+            export const setDoc = async () => {};
+            export const updateDoc = async () => {};
+            export const deleteDoc = async () => {};
+            export const onSnapshot = () => () => {};
+            export const arrayUnion = (v) => v;
+            export const runTransaction = async (_db, fn) => fn({});
+            export const query = () => null;
+            export const where = () => null;
+          `,
+          loader: 'js'
+        }));
+      }
+    };
+    await esbuildBuild({
+      entryPoints: [path.resolve('src/services/dataService.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      outfile: dsOut,
+      plugins: [stubPlugin]
+    });
+    const dsMod = await import(`file://${dsOut}`);
+    const origFetch = globalThis.fetch;
+    const seenUrls = [];
+    let fetchMode = 'ok';
+    globalThis.fetch = async (url, init) => {
+      seenUrls.push({ url: String(url), hasSignal: Boolean(init?.signal) });
+      if (fetchMode === 'abort') {
+        const err = new Error('The operation was aborted');
+        err.name = 'AbortError';
+        throw err;
+      }
+      if (fetchMode === '500') {
+        return { ok: false, status: 500, json: async () => ({ error: 'BOOM' }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ items: [{ id: 'ord_test_1' }], nextCursor: null, hasMore: false })
+      };
+    };
+    let ordersRtOk = false;
+    try {
+      const okRes = await dsMod.fetchRemoteOrdersPage({ limit: 10, role: 'buyer', q: '  مكتمل  ' });
+      const ac = new AbortController();
+      fetchMode = 'abort';
+      const abortRes = await dsMod.fetchRemoteOrdersPage({ limit: 10, role: 'buyer', q: 'test', signal: ac.signal });
+      ac.abort();
+      const preAbortRes = await dsMod.fetchRemoteOrdersPage({ limit: 10, role: 'buyer', q: 'test', signal: ac.signal });
+      fetchMode = '500';
+      const errRes = await dsMod.fetchRemoteOrdersPage({ limit: 10, role: 'buyer', q: 'fail' });
+      ordersRtOk =
+        okRes.ok === true &&
+        okRes.page?.items?.length === 1 &&
+        seenUrls[0]?.url.includes('role=buyer') &&
+        seenUrls[0]?.url.includes('q=' + encodeURIComponent('مكتمل')) &&
+        seenUrls[1]?.hasSignal === true &&
+        abortRes.ok === false &&
+        abortRes.aborted === true &&
+        preAbortRes.ok === false &&
+        preAbortRes.aborted === true &&
+        errRes.ok === false &&
+        errRes.page === null &&
+        errRes.error === 'HTTP_ERROR' &&
+        errRes.status === 500;
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+    const modalAndLogoutOk =
+      appSrc.includes('const findProductInAll =') &&
+      appSrc.includes('productsSearch.items.find(p => p.id === reviewsTargetProduct.id)') &&
+      appSrc.includes('ordersSearch.items.find(o => o.id === reviewOrderTarget.id)') &&
+      appSrc.includes('abortAllSearchRequests(false);') &&
+      marketSrc.includes('b.seller?.rating ?? b.rating ?? 0');
+    record(
+      'PG-U13',
+      ordersRtOk && modalAndLogoutOk,
+      'fetchRemoteOrdersPage runtime verifies q/AbortSignal/HTTP 500 outcomes and App.tsx keeps modals & logout synced with search state',
+      `rt=${ordersRtOk} wiring=${modalAndLogoutOk}`
     );
   } finally {
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}

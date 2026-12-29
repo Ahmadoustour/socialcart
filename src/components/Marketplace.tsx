@@ -167,11 +167,14 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
                           sellerName.toLowerCase().includes(q);
       return matchCat && matchSearch;
     }).sort((a, b) => {
-      if (sortBy === 'rating') return (b.seller?.rating || 0) - (a.seller?.rating || 0);
-      if (sortBy === 'sales') return (b.salesCount || 0) - (a.salesCount || 0);
-      if (sortBy === 'price-asc') return (a.price || 0) - (b.price || 0);
-      if (sortBy === 'price-desc') return (b.price || 0) - (a.price || 0);
-      return 0;
+      let diff = 0;
+      if (sortBy === 'rating') diff = (b.seller?.rating ?? b.rating ?? 0) - (a.seller?.rating ?? a.rating ?? 0);
+      else if (sortBy === 'sales') diff = (b.salesCount || 0) - (a.salesCount || 0);
+      else if (sortBy === 'price-asc') diff = (a.price || 0) - (b.price || 0);
+      else if (sortBy === 'price-desc') diff = (b.price || 0) - (a.price || 0);
+      if (diff !== 0) return diff;
+      const idCmp = String(a.id || '').localeCompare(String(b.id || ''));
+      return sortBy === 'price-asc' ? idCmp : -idCmp;
     });
   }, [products, debouncedSearchQuery, selectedCategory, sortBy, isSearchActive, onSearchChange]);
 
