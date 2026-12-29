@@ -39,6 +39,10 @@ interface SocialFeedProps {
   onOpenReportModal: (targetType: 'post' | 'product', targetId: string, targetName: string) => void;
   onOpenDirectChat: (username: string, displayName: string, avatar: string, productTitle?: string, targetUserId?: string) => void;
   isLoading?: boolean;
+  hasMore?: boolean;
+  isLoadingMore?: boolean;
+  onLoadMore?: () => void;
+  serverTags?: string[];
 }
 
 interface PostCardProps {
@@ -478,7 +482,11 @@ export const SocialFeed: React.FC<SocialFeedProps> = ({
   onOpenCreatePost,
   onOpenReportModal,
   onOpenDirectChat,
-  isLoading = false
+  isLoading = false,
+  hasMore = false,
+  isLoadingMore = false,
+  onLoadMore,
+  serverTags
 }) => {
   const [copiedPostId, setCopiedPostId] = useState<string | null>(null);
   const [activeMediaIndex, setActiveMediaIndex] = useState<Record<string, number>>({});
@@ -539,10 +547,15 @@ export const SocialFeed: React.FC<SocialFeedProps> = ({
         });
       }
     });
+    if (Array.isArray(serverTags) && serverTags.length > 0) {
+      const merged = new Set<string>(serverTags);
+      Object.keys(tagCountMap).forEach(t => merged.add(t));
+      return Array.from(merged);
+    }
     return Object.entries(tagCountMap)
       .sort((a, b) => b[1] - a[1])
       .map(([tag]) => tag);
-  }, [posts]);
+  }, [posts, serverTags]);
 
   // Filter posts based on search query (title, description, author name/username, tags) and selected tag
   const filteredPosts = useMemo(() => {
@@ -790,6 +803,19 @@ export const SocialFeed: React.FC<SocialFeedProps> = ({
               onShare={handleShare}
             />
           ))
+        )}
+        {hasMore && onLoadMore && (
+          <div className="flex justify-center pt-2">
+            <button
+              type="button"
+              data-testid="load-more-posts"
+              onClick={onLoadMore}
+              disabled={isLoadingMore}
+              className="px-6 py-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-bold text-slate-700 dark:text-slate-200 shadow-xs transition disabled:opacity-60"
+            >
+              {isLoadingMore ? 'جاري تحميل المزيد...' : 'عرض المزيد من المنشورات'}
+            </button>
+          </div>
         )}
           </div>
         </div>

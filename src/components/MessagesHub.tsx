@@ -53,6 +53,9 @@ interface MessagesHubProps {
   onNavigateToMarket?: () => void;
   onNavigateToFeed?: () => void;
   isLoading?: boolean;
+  hasMore?: boolean;
+  isLoadingMore?: boolean;
+  onLoadMore?: () => void;
 }
 
 export const MessagesHub: React.FC<MessagesHubProps> = ({
@@ -70,7 +73,10 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
   onToggleUnread,
   onNavigateToMarket,
   onNavigateToFeed,
-  isLoading = false
+  isLoading = false,
+  hasMore = false,
+  isLoadingMore = false,
+  onLoadMore
 }) => {
   const isMarket = mode === 'market';
   // Strictly filter conversations by the current mode ONLY using useMemo
@@ -730,6 +736,19 @@ export const MessagesHub: React.FC<MessagesHubProps> = ({
                   </div>
                 );
               })
+            )}
+            {hasMore && onLoadMore && (
+              <div className="p-3 flex justify-center">
+                <button
+                  type="button"
+                  data-testid="load-more-conversations"
+                  onClick={onLoadMore}
+                  disabled={isLoadingMore}
+                  className="w-full py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 transition disabled:opacity-60"
+                >
+                  {isLoadingMore ? 'جاري التحميل...' : 'تحميل محادثات أقدم'}
+                </button>
+              </div>
             )}
           </div>
         </div>

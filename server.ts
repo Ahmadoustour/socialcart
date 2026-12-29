@@ -7,6 +7,7 @@ import nodemailer, { type Transporter } from "nodemailer";
 import dotenv from "dotenv";
 import { registerAuthSecurityRoutes, isSafeImageDataUrl, SAFE_IMAGE_DATA_URL_RX } from "./serverAuthSecurity";
 import { DANGEROUS_EXTENSIONS, SUSPICIOUS_DOMAINS, HIGH_RISK_TLDS, extractNormalizedHostname } from "./src/utils/securityLists";
+import { hasPaginationParams, parsePaginationParams, paginateKeyset, encodeCursor, toEpochMs } from "./serverPagination";
 
 dotenv.config();
 
@@ -229,7 +230,7 @@ app.use((req, res, next) => {
     "Access-Control-Allow-Headers",
     "Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Handshake-Token, X-Registration-Session-Token, X-Device-Id, X-Step-Up-Token, X-Bot-Token, X-Live-Test-Secret, X-Bypass-Cooldown, X-User-Id"
   );
-  res.header("Access-Control-Expose-Headers", "X-Cart-Version");
+  res.header("Access-Control-Expose-Headers", "X-Cart-Version, X-Next-Cursor, X-Has-More");
 
   // Baseline security headers on every response
   res.setHeader("X-Content-Type-Options", "nosniff");
@@ -1882,7 +1883,7 @@ function isActiveRegisteredUser(userId: string): boolean {
 app.get("/api/posts", (req, res) => {
   const posts = getPostsStore();
   // Filter out any fake posts and fake comments
-  const cleanPosts = sortPostsDeterministic(
+  const allCleanPosts = sortPostsDeterministic(
     posts
       .filter(p => !isServerFakePost(p))
       .map(p => {
@@ -1899,13 +1900,105 @@ app.get("/api/posts", (req, res) => {
         return {
           ...p,
           comments: cleanComments,
+          commentsCount: cleanComments.length,
           likedUserIds: cleanLikes,
           likesCount: cleanLikes.length
         };
       })
   );
 
-  res.json(cleanPosts);
+  // Compute global availableTags across all posts before filtering/slicing
+  const tagCountMap: Record<string, number> = {};
+  allCleanPosts.forEach(p => {
+    if (Array.isArray(p.tags)) {
+      p.tags.forEach((t: any) => {
+        const clean = String(t || "").trim().replace(/^#/, "");
+        if (clean) tagCountMap[clean] = (tagCountMap[clean] || 0) + 1;
+      });
+    }
+  });
+  const availableTags = Object.entries(tagCountMap)
+    .sort((a, b) => b[1] - a[1])
+    .map(([tag]) => tag);
+
+  const q = typeof req.query.q === "string" ? req.query.q.trim().toLowerCase() : "";
+  const tagFilter = typeof req.query.tag === "string" ? req.query.tag.trim().replace(/^#/, "").toLowerCase() : "";
+  const authorIdFilter = typeof req.query.authorId === "string" ? req.query.authorId.trim() : "";
+
+  let filteredPosts = allCleanPosts;
+  if (authorIdFilter) {
+    filteredPosts = filteredPosts.filter(p => p.userId === authorIdFilter || p.author?.id === authorIdFilter);
+  }
+  if (tagFilter) {
+    filteredPosts = filteredPosts.filter(p =>
+      Array.isArray(p.tags) && p.tags.some((t: any) => String(t || "").trim().replace(/^#/, "").toLowerCase() === tagFilter)
+    );
+  }
+  if (q) {
+    const cleanQ = q.replace(/^#/, "");
+    filteredPosts = filteredPosts.filter(p =>
+      String(p.title || "").toLowerCase().includes(q) ||
+      String(p.description || "").toLowerCase().includes(q) ||
+      String(p.author?.displayName || "").toLowerCase().includes(q) ||
+      String(p.author?.username || "").toLowerCase().includes(q) ||
+      (Array.isArray(p.tags) && p.tags.some((t: any) => String(t || "").toLowerCase().includes(cleanQ)))
+    );
+  }
+
+  if (hasPaginationParams(req.query as Record<string, any>)) {
+    const parsed = parsePaginationParams(req.query as Record<string, any>, 20);
+    if (!parsed.ok) {
+      return res.status(400).json({ error: parsed.error, message: parsed.message });
+    }
+    const page = paginateKeyset({
+      items: filteredPosts,
+      limit: parsed.params.limit,
+      cursor: parsed.params.cursor,
+      getSortKey: p => toEpochMs(p.createdAt),
+      getId: p => String(p.id || ""),
+      direction: "desc",
+      extraMeta: {
+        availableTags,
+        totalAllPosts: allCleanPosts.length
+      }
+    });
+    if (page.nextCursor) res.setHeader("X-Next-Cursor", page.nextCursor);
+    res.setHeader("X-Has-More", String(page.hasMore));
+    return res.json(page);
+  }
+
+  res.json(filteredPosts);
+});
+
+// Paginated comments reader for a single post
+app.get("/api/posts/:id/comments", (req, res) => {
+  const { id } = req.params;
+  const posts = getPostsStore();
+  const post = posts.find(p => p && p.id === id && !isServerFakePost(p));
+  if (!post) {
+    return res.status(404).json({ error: "Post not found" });
+  }
+  const cleanComments = sortCommentsDeterministic(
+    (Array.isArray(post.comments) ? post.comments : []).filter((c: any) => !isServerFakeComment(c))
+  );
+  if (hasPaginationParams(req.query as Record<string, any>)) {
+    const parsed = parsePaginationParams(req.query as Record<string, any>, 20);
+    if (!parsed.ok) {
+      return res.status(400).json({ error: parsed.error, message: parsed.message });
+    }
+    const page = paginateKeyset({
+      items: cleanComments,
+      limit: parsed.params.limit,
+      cursor: parsed.params.cursor,
+      getSortKey: c => toEpochMs(c.createdAt),
+      getId: c => String(c.id || ""),
+      direction: "desc"
+    });
+    if (page.nextCursor) res.setHeader("X-Next-Cursor", page.nextCursor);
+    res.setHeader("X-Has-More", String(page.hasMore));
+    return res.json(page);
+  }
+  res.json(cleanComments);
 });
 
 app.post("/api/posts", (req, res) => {
@@ -2242,19 +2335,117 @@ app.delete("/api/posts/:id", (req, res) => {
 });
 
 // 7. Products Persistence APIs
-app.get("/api/products", (_req, res) => {
+app.get("/api/products", (req, res) => {
   const products = readJsonFile<any[]>(PRODUCTS_FILE, []);
-  const cleanProducts = products
+  const allCleanProducts = products
     .filter(p => !isServerFakeProduct(p))
-    .map(p => ({
-      ...p,
-      reviews: (Array.isArray(p.reviews) ? p.reviews : []).filter((r: any) => {
+    .map(p => {
+      const revs = (Array.isArray(p.reviews) ? p.reviews : []).filter((r: any) => {
         if (!r || !r.id) return false;
-        const buyer = (r.buyerUsername || '').toLowerCase();
-        return !SERVER_FAKE_USERNAMES.has(buyer) && !r.id.startsWith('rev_demo_');
-      })
-    }));
-  res.json(cleanProducts);
+        const buyer = (r.buyerUsername || "").toLowerCase();
+        return !SERVER_FAKE_USERNAMES.has(buyer) && !r.id.startsWith("rev_demo_");
+      });
+      const reviewsCount = revs.length;
+      const avgRating = reviewsCount > 0
+        ? Number((revs.reduce((s: number, r: any) => s + Number(r.rating || 0), 0) / reviewsCount).toFixed(1))
+        : (typeof p.rating === "number" && Number.isFinite(p.rating) ? p.rating : 0);
+      return {
+        ...p,
+        rating: avgRating,
+        reviewsCount,
+        reviews: revs,
+        seller: p.seller
+          ? {
+              ...p.seller,
+              rating: avgRating,
+              reviewsCount
+            }
+          : p.seller
+      };
+    });
+
+  const q = typeof req.query.q === "string" ? req.query.q.trim().toLowerCase() : "";
+  const category = typeof req.query.category === "string" ? req.query.category.trim() : "";
+  const sellerId = typeof req.query.sellerId === "string" ? req.query.sellerId.trim() : "";
+  const sortByRaw = typeof req.query.sortBy === "string" ? req.query.sortBy.trim().toLowerCase() : "";
+  const sortBy = ["rating", "sales", "price-asc", "price-desc", "newest"].includes(sortByRaw)
+    ? sortByRaw
+    : "newest";
+
+  let filtered = allCleanProducts;
+  if (sellerId) {
+    filtered = filtered.filter(p => p.sellerId === sellerId);
+  }
+  if (category && category !== "الكل" && category.toLowerCase() !== "all") {
+    filtered = filtered.filter(p => String(p.category || "") === category);
+  }
+  if (q) {
+    filtered = filtered.filter(p =>
+      String(p.title || "").toLowerCase().includes(q) ||
+      String(p.description || "").toLowerCase().includes(q) ||
+      String(p.seller?.displayName || "").toLowerCase().includes(q) ||
+      String(p.seller?.username || "").toLowerCase().includes(q) ||
+      String(p.category || "").toLowerCase().includes(q)
+    );
+  }
+
+  const toFiniteNum = (v: unknown): number => {
+    const n = Number(v ?? 0);
+    return Number.isFinite(n) ? n : 0;
+  };
+  const getProductSortKey = (p: any): number => {
+    if (sortBy === "rating") return toFiniteNum(p.seller?.rating ?? p.rating ?? 0);
+    if (sortBy === "sales") return toFiniteNum(p.salesCount ?? 0);
+    if (sortBy === "price-asc" || sortBy === "price-desc") return toFiniteNum(p.price ?? 0);
+    return toEpochMs(p.createdAt);
+  };
+  const direction: "asc" | "desc" = sortBy === "price-asc" ? "asc" : "desc";
+
+  const sorted = [...filtered].sort((a, b) => {
+    const kA = getProductSortKey(a);
+    const kB = getProductSortKey(b);
+    if (kA !== kB) return direction === "asc" ? kA - kB : kB - kA;
+    const idCmp = String(a.id || "").localeCompare(String(b.id || ""));
+    return direction === "asc" ? idCmp : -idCmp;
+  });
+
+  if (hasPaginationParams(req.query as Record<string, any>)) {
+    const parsed = parsePaginationParams(req.query as Record<string, any>, 20);
+    if (!parsed.ok) {
+      return res.status(400).json({ error: parsed.error, message: parsed.message });
+    }
+    const extraMeta: Record<string, any> = {
+      sortBy,
+      totalAllProducts: allCleanProducts.length
+    };
+    if (sellerId) {
+      const sellerProds = allCleanProducts.filter(p => p.sellerId === sellerId);
+      const sellerRevs = sellerProds.flatMap(p => (Array.isArray(p.reviews) ? p.reviews : []));
+      extraMeta.sellerSummary = {
+        productsCount: sellerProds.length,
+        totalSales: sellerProds.reduce((s, p) => s + Number(p.salesCount || 0), 0),
+        totalRevenue: sellerProds.reduce((s, p) => s + Number(p.price || 0) * Number(p.salesCount || 0), 0),
+        reviewsCount: sellerRevs.length,
+        avgRating: sellerRevs.length > 0
+          ? Number((sellerRevs.reduce((s, r) => s + Number(r.rating || 0), 0) / sellerRevs.length).toFixed(1))
+          : 0
+      };
+    }
+    const page = paginateKeyset({
+      items: sorted,
+      limit: parsed.params.limit,
+      cursor: parsed.params.cursor,
+      getSortKey: getProductSortKey,
+      getId: p => String(p.id || ""),
+      direction,
+      extraMeta
+    });
+    if (page.nextCursor) res.setHeader("X-Next-Cursor", page.nextCursor);
+    res.setHeader("X-Has-More", String(page.hasMore));
+    return res.json(page);
+  }
+
+  res.json(sorted);
 });
 
 app.post("/api/products", (req, res) => {
@@ -2515,6 +2706,121 @@ app.delete("/api/products/:productId/reviews/:reviewId", (req, res) => {
     res.status(404).json({ error: "Product not found" });
   } catch (error: any) {
     res.status(500).json({ error: error.message || "Failed to delete review" });
+  }
+});
+
+// Paginated product reviews reader
+app.get("/api/products/:id/reviews", (req, res) => {
+  const { id } = req.params;
+  const products = readJsonFile<any[]>(PRODUCTS_FILE, []);
+  const prod = products.find(p => p && p.id === id && !isServerFakeProduct(p));
+  if (!prod) {
+    return res.status(404).json({ error: "Product not found" });
+  }
+  const cleanReviews: any[] = (Array.isArray(prod.reviews) ? prod.reviews : [])
+    .filter((r: any) => {
+      if (!r || !r.id) return false;
+      const buyer = (r.buyerUsername || "").toLowerCase();
+      return !SERVER_FAKE_USERNAMES.has(buyer) && !r.id.startsWith("rev_demo_");
+    })
+    .sort((a: any, b: any) => {
+      const tA = toEpochMs(a.createdAt || a.date);
+      const tB = toEpochMs(b.createdAt || b.date);
+      if (tB !== tA) return tB - tA;
+      return String(b.id || "").localeCompare(String(a.id || ""));
+    });
+
+  const avgRating = cleanReviews.length > 0
+    ? Number((cleanReviews.reduce((s: number, r: any) => s + Number(r.rating || 0), 0) / cleanReviews.length).toFixed(1))
+    : 0;
+
+  if (hasPaginationParams(req.query as Record<string, any>)) {
+    const parsed = parsePaginationParams(req.query as Record<string, any>, 20);
+    if (!parsed.ok) {
+      return res.status(400).json({ error: parsed.error, message: parsed.message });
+    }
+    const page = paginateKeyset({
+      items: cleanReviews,
+      limit: parsed.params.limit,
+      cursor: parsed.params.cursor,
+      getSortKey: r => toEpochMs(r.createdAt || r.date),
+      getId: r => String(r.id || ""),
+      direction: "desc",
+      extraMeta: { avgRating, reviewsCount: cleanReviews.length }
+    });
+    if (page.nextCursor) res.setHeader("X-Next-Cursor", page.nextCursor);
+    res.setHeader("X-Has-More", String(page.hasMore));
+    return res.json(page);
+  }
+  res.json(cleanReviews);
+});
+
+// Atomic server-side review creation (works even when product is not loaded on page 1)
+app.post("/api/products/:id/reviews", (req, res) => {
+  const sessionUser = requireAuthSession(req, res);
+  if (!sessionUser) return;
+  try {
+    const productId = req.params.id;
+    const { orderId, rating, comment, reviewId } = req.body || {};
+    const numRating = Number(rating);
+    if (!Number.isFinite(numRating) || numRating < 1 || numRating > 5) {
+      return res.status(400).json({ error: "INVALID_RATING", message: "التقييم يجب أن يكون بين 1 و 5." });
+    }
+    const orders = readJsonFile<any[]>(ORDERS_FILE, []);
+    const orderIdx = orderId ? orders.findIndex(o => o && o.id === orderId) : -1;
+    if (orderIdx < 0) {
+      return res.status(404).json({ error: "ORDER_NOT_FOUND", message: "الطلب غير موجود." });
+    }
+    const targetOrder = orders[orderIdx];
+    if (targetOrder.buyerId !== sessionUser.id) {
+      return res.status(403).json({ error: "FORBIDDEN", message: "لا يمكنك تقييم طلب لا يخصك." });
+    }
+    if (targetOrder.productId !== productId) {
+      return res.status(400).json({ error: "PRODUCT_MISMATCH", message: "الطلب لا يطابق هذا المنتج." });
+    }
+    if (targetOrder.hasRatedSeller) {
+      return res.status(409).json({ error: "ALREADY_RATED", message: "تم تقييم هذا الطلب مسبقاً." });
+    }
+    const products = readJsonFile<any[]>(PRODUCTS_FILE, []);
+    const prodIdx = products.findIndex(p => p && p.id === productId);
+    if (prodIdx < 0) {
+      return res.status(404).json({ error: "Product not found" });
+    }
+    const revIdRes = resolveEntityId(reviewId, "rev");
+    if (!revIdRes.ok) {
+      return res.status(400).json({ error: "INVALID_ID_FORMAT", message: revIdRes.error });
+    }
+    const nowIso = new Date().toISOString();
+    const newReview = {
+      id: revIdRes.id,
+      buyerId: sessionUser.id,
+      buyerUsername: sessionUser.username,
+      buyerAvatar: sessionUser.avatar || "",
+      rating: Math.round(numRating),
+      comment: typeof comment === "string" ? sanitizeStringValue(comment.trim()).slice(0, 1000) : "",
+      date: nowIso,
+      createdAt: nowIso,
+      productTitle: products[prodIdx].title || targetOrder.productTitle || ""
+    };
+    const prevReviews = Array.isArray(products[prodIdx].reviews) ? products[prodIdx].reviews : [];
+    const updatedReviews = [newReview, ...prevReviews.filter((r: any) => r && r.id !== newReview.id)];
+    const reviewsCount = updatedReviews.length;
+    const avgRating = Number((updatedReviews.reduce((acc: number, r: any) => acc + Number(r.rating || 0), 0) / reviewsCount).toFixed(1));
+    products[prodIdx] = {
+      ...products[prodIdx],
+      rating: avgRating,
+      reviewsCount,
+      reviews: updatedReviews,
+      seller: products[prodIdx].seller
+        ? { ...products[prodIdx].seller, rating: avgRating, reviewsCount }
+        : products[prodIdx].seller
+    };
+    orders[orderIdx] = { ...targetOrder, hasRatedSeller: true };
+    writeJsonFile(PRODUCTS_FILE, products);
+    writeJsonFile(ORDERS_FILE, orders);
+    return res.json({ success: true, review: newReview, product: products[prodIdx], order: orders[orderIdx] });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message || "Failed to add review" });
   }
 });
 
@@ -2785,18 +3091,48 @@ authHelpers = registerAuthSecurityRoutes(app, {
 app.get(["/api/orders", "/orders"], (req, res) => {
   const sessionUser = requireAuthSession(req, res);
   if (!sessionUser) return;
-  const { sellerId } = req.query;
+  const { sellerId, role } = req.query;
   const orders = readJsonFile<any[]>(ORDERS_FILE, []);
-  const wantSeller = typeof sellerId === "string" && sellerId.trim().length > 0;
+  const wantSeller = (typeof sellerId === "string" && sellerId.trim().length > 0) || role === "seller";
+  const wantBuyer = role === "buyer";
 
+  let filtered: any[];
   if (wantSeller) {
-    const filtered = orders.filter(o => o && o.sellerId === sessionUser.id && !o.sellerDeleted);
-    return res.json(filtered);
+    filtered = orders.filter(o => o && o.sellerId === sessionUser.id && !o.sellerDeleted);
+  } else if (wantBuyer) {
+    filtered = orders.filter(o => o && o.buyerId === sessionUser.id && !o.buyerDeleted);
+  } else {
+    filtered = orders.filter(
+      o => o && ((o.buyerId === sessionUser.id && !o.buyerDeleted) || (o.sellerId === sessionUser.id && !o.sellerDeleted))
+    );
   }
-  const filtered = orders.filter(
-    o => o && ((o.buyerId === sessionUser.id && !o.buyerDeleted) || (o.sellerId === sessionUser.id && !o.sellerDeleted))
-  );
-  res.json(filtered);
+
+  const sorted = [...filtered].sort((a, b) => {
+    const tA = toEpochMs(a.purchasedAt || a.createdAt);
+    const tB = toEpochMs(b.purchasedAt || b.createdAt);
+    if (tB !== tA) return tB - tA;
+    return String(b.id || "").localeCompare(String(a.id || ""));
+  });
+
+  if (hasPaginationParams(req.query as Record<string, any>)) {
+    const parsed = parsePaginationParams(req.query as Record<string, any>, 20);
+    if (!parsed.ok) {
+      return res.status(400).json({ error: parsed.error, message: parsed.message });
+    }
+    const page = paginateKeyset({
+      items: sorted,
+      limit: parsed.params.limit,
+      cursor: parsed.params.cursor,
+      getSortKey: o => toEpochMs(o.purchasedAt || o.createdAt),
+      getId: o => String(o.id || ""),
+      direction: "desc"
+    });
+    if (page.nextCursor) res.setHeader("X-Next-Cursor", page.nextCursor);
+    res.setHeader("X-Has-More", String(page.hasMore));
+    return res.json(page);
+  }
+
+  res.json(sorted);
 });
 
 app.post(["/api/orders", "/orders"], (req, res) => {
@@ -3092,7 +3428,7 @@ app.get(["/api/conversations", "/conversations"], (req, res) => {
     const cleanUser = safeLowerAsciiHandle(sessionUser.username);
     const convs = readJsonFile<any[]>(CONVERSATIONS_FILE, []);
 
-    const filtered = convs.filter(c => {
+    const userConvs = convs.filter(c => {
       if (!c || !c.id) return false;
       const hiddenFor = Array.isArray(c.hiddenForUserIds) ? c.hiddenForUserIds : [];
       const deletedFor = Array.isArray(c.deletedParticipantIds) ? c.deletedParticipantIds : [];
@@ -3114,12 +3450,134 @@ app.get(["/api/conversations", "/conversations"], (req, res) => {
           return !readIds.includes(cleanId);
         }).length;
       }
-      return { ...c, unreadCount: userUnread };
+      const msgs = Array.isArray(c.messages) ? c.messages : [];
+      return { ...c, unreadCount: userUnread, messagesCount: msgs.length };
     });
 
-    return res.json(filtered);
+    // Compute distinct unread sender counts across ALL user conversations before filtering/slicing
+    const unreadSocialSenders = new Set<string>();
+    const unreadMarketSenders = new Set<string>();
+    userConvs.forEach(c => {
+      if ((c.unreadCount || 0) <= 0) return;
+      const isCreator = c.creatorId === cleanId || (!c.creatorId && c.userId === cleanId);
+      const partnerKey = isCreator
+        ? String(c.participantId || c.participantUsername || c.id).toLowerCase()
+        : String(c.creatorId || c.userId || c.creatorUsername || c.id).toLowerCase();
+      if (c.type === "market") unreadMarketSenders.add(partnerKey);
+      else unreadSocialSenders.add(partnerKey);
+    });
+
+    const typeFilter = typeof req.query.type === "string" ? req.query.type.trim().toLowerCase() : "";
+    const q = typeof req.query.q === "string" ? req.query.q.trim().toLowerCase() : "";
+
+    let filtered = userConvs;
+    if (typeFilter === "social" || typeFilter === "market") {
+      filtered = filtered.filter(c => c.type === typeFilter);
+    }
+    if (q) {
+      const cleanQ = q.replace(/^@/, "");
+      filtered = filtered.filter(c =>
+        String(c.participantUsername || "").toLowerCase().includes(cleanQ) ||
+        String(c.participantDisplayName || "").toLowerCase().includes(q) ||
+        String(c.creatorUsername || "").toLowerCase().includes(cleanQ) ||
+        String(c.creatorDisplayName || "").toLowerCase().includes(q) ||
+        String(c.lastMessage || "").toLowerCase().includes(q) ||
+        String(c.relatedProductTitle || "").toLowerCase().includes(q)
+      );
+    }
+
+    const sorted = [...filtered].sort((a, b) => {
+      const tA = toEpochMs(a.lastMessageTime || a.createdAt);
+      const tB = toEpochMs(b.lastMessageTime || b.createdAt);
+      if (tB !== tA) return tB - tA;
+      return String(b.id || "").localeCompare(String(a.id || ""));
+    });
+
+    if (hasPaginationParams(req.query as Record<string, any>)) {
+      const parsed = parsePaginationParams(req.query as Record<string, any>, 20);
+      if (!parsed.ok) {
+        return res.status(400).json({ error: parsed.error, message: parsed.message });
+      }
+      const page = paginateKeyset({
+        items: sorted,
+        limit: parsed.params.limit,
+        cursor: parsed.params.cursor,
+        getSortKey: c => toEpochMs(c.lastMessageTime || c.createdAt),
+        getId: c => String(c.id || ""),
+        direction: "desc",
+        extraMeta: {
+          unreadSocialSendersCount: unreadSocialSenders.size,
+          unreadMarketSendersCount: unreadMarketSenders.size,
+          totalAllConversations: userConvs.length
+        }
+      });
+      if (page.nextCursor) res.setHeader("X-Next-Cursor", page.nextCursor);
+      res.setHeader("X-Has-More", String(page.hasMore));
+      return res.json(page);
+    }
+
+    return res.json(sorted);
   } catch (error: any) {
     res.status(500).json({ error: error.message || "Failed to read conversations" });
+  }
+});
+
+// Paginated messages reader for a single conversation (supports ?before=<cursor>&limit=<n>)
+app.get(["/api/conversations/:id/messages", "/conversations/:id/messages"], (req, res) => {
+  const sessionUser = requireAuthSession(req, res);
+  if (!sessionUser) return;
+  try {
+    const { id } = req.params;
+    const convs = readJsonFile<any[]>(CONVERSATIONS_FILE, []);
+    const conv = convs.find(c => c && c.id === id);
+    if (!conv) {
+      return res.status(404).json({ error: "Conversation not found" });
+    }
+    if (!isConversationParticipant(conv, sessionUser.id)) {
+      return res.status(403).json({ error: "FORBIDDEN", message: "لا تملك صلاحية الوصول إلى هذه المحادثة." });
+    }
+    // Sort newest first for keyset slicing with "before" cursor, then reverse to chronological ascending order
+    const descMsgs: any[] = (Array.isArray(conv.messages) ? conv.messages : [])
+      .filter((m: any) => m && m.id)
+      .slice()
+      .sort((a: any, b: any) => {
+        const tA = toEpochMs(a.createdAt);
+        const tB = toEpochMs(b.createdAt);
+        if (tB !== tA) return tB - tA;
+        return String(b.id || "").localeCompare(String(a.id || ""));
+      });
+
+    if (hasPaginationParams(req.query as Record<string, any>)) {
+      const parsed = parsePaginationParams(req.query as Record<string, any>, 30, "before");
+      if (!parsed.ok) {
+        return res.status(400).json({ error: parsed.error, message: parsed.message });
+      }
+      const page = paginateKeyset({
+        items: descMsgs,
+        limit: parsed.params.limit,
+        cursor: parsed.params.cursor,
+        getSortKey: m => toEpochMs(m.createdAt),
+        getId: m => String(m.id || ""),
+        direction: "desc"
+      });
+      const chronological = [...page.items].reverse();
+      const oldest = chronological[0];
+      const nextCursor = page.hasMore && oldest
+        ? encodeCursor(toEpochMs(oldest.createdAt), String(oldest.id || ""))
+        : null;
+      if (nextCursor) res.setHeader("X-Next-Cursor", nextCursor);
+      res.setHeader("X-Has-More", String(page.hasMore));
+      return res.json({
+        items: chronological,
+        nextCursor,
+        hasMore: page.hasMore,
+        meta: page.meta
+      });
+    }
+
+    return res.json([...descMsgs].reverse());
+  } catch (error: any) {
+    res.status(500).json({ error: error.message || "Failed to read messages" });
   }
 });
 

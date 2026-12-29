@@ -24,6 +24,9 @@ interface PurchasesViewProps {
   onExploreMarket: () => void;
   onOpenDirectChat?: (username: string, displayName: string, avatar: string, productTitle?: string, targetUserId?: string) => void;
   isLoading?: boolean;
+  hasMore?: boolean;
+  isLoadingMore?: boolean;
+  onLoadMore?: () => void;
 }
 
 export const PurchasesView: React.FC<PurchasesViewProps> = ({
@@ -33,7 +36,10 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
   onRequestRefund,
   onExploreMarket,
   onOpenDirectChat,
-  isLoading = false
+  isLoading = false,
+  hasMore = false,
+  isLoadingMore = false,
+  onLoadMore
 }) => {
   // Auto-refresh relative timestamps periodically
   const [, setTimeTick] = useState(0);
@@ -279,6 +285,19 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({
               </div>
             </div>
           ))}
+        </div>
+      )}
+      {hasMore && onLoadMore && (
+        <div className="flex justify-center pt-4">
+          <button
+            type="button"
+            data-testid="load-more-orders"
+            onClick={onLoadMore}
+            disabled={isLoadingMore}
+            className="px-6 py-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-bold text-slate-700 dark:text-slate-200 shadow-xs transition disabled:opacity-60"
+          >
+            {isLoadingMore ? 'جاري تحميل المزيد...' : 'عرض المزيد من المشتريات'}
+          </button>
         </div>
       )}
 

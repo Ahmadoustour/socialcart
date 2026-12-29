@@ -467,8 +467,23 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     }
   };
 
-  const handleExportSafeBackup = () => {
+  const handleExportSafeBackup = async () => {
     try {
+      let exportPosts = myPosts;
+      let exportProducts = myProducts;
+      let exportOrders = orders || [];
+
+      if (currentUser.id && currentUser.id !== 'guest') {
+        const [postsRes, prodsRes, ordersRes] = await Promise.all([
+          fetch(`/api/posts?authorId=${encodeURIComponent(currentUser.id)}`).then(r => (r.ok ? r.json() : null)).catch(() => null),
+          fetch(`/api/products?sellerId=${encodeURIComponent(currentUser.id)}`).then(r => (r.ok ? r.json() : null)).catch(() => null),
+          fetch('/api/orders', { credentials: 'include' }).then(r => (r.ok ? r.json() : null)).catch(() => null)
+        ]);
+        if (Array.isArray(postsRes)) exportPosts = postsRes;
+        if (Array.isArray(prodsRes)) exportProducts = prodsRes;
+        if (Array.isArray(ordersRes)) exportOrders = ordersRes;
+      }
+
       const safePayload = {
         exportedAt: new Date().toISOString(),
         account: {
@@ -480,21 +495,21 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           sellerRating: currentUser.sellerRating || 0,
           totalSales: currentUser.totalSales || 0
         },
-        posts: myPosts.map(p => ({
+        posts: exportPosts.map(p => ({
           title: p.title,
           description: p.description,
           createdAt: p.createdAt,
           likesCount: getPostLikesCount(p),
-          commentsCount: Array.isArray(p.comments) ? p.comments.length : 0
+          commentsCount: typeof p.commentsCount === 'number' ? p.commentsCount : (Array.isArray(p.comments) ? p.comments.length : 0)
         })),
-        products: myProducts.map(p => ({
+        products: exportProducts.map(p => ({
           title: p.title,
           price: p.price,
           currency: 'USD',
           category: p.category,
           createdAt: p.createdAt
         })),
-        orders: (orders || []).map(o => ({
+        orders: exportOrders.map(o => ({
           productTitle: o.productTitle,
           quantity: o.quantity,
           totalPaid: o.totalPaid,

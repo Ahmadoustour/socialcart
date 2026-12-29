@@ -8229,11 +8229,392 @@ async function suite_idempotency_pw(__suiteExit) {
   }
 }
 
+// ============================================================================
+// SUITE: suite_pagination_e2e
+// ============================================================================
+async function suite_pagination_e2e(__suiteExit) {
+  const PORT = Number(process.env.TEST_PG_E2E_PORT) || 3199;
+  const BASE = `http://localhost:${PORT}`;
+  const TEST_SECRET = `pg_e2e_secret_${crypto.randomBytes(12).toString('hex')}`;
+  const SESSION_SECRET = crypto.randomBytes(32).toString('hex');
+  const TMP_DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-pg-e2e-'));
+  const results = [];
+  let serverProc = null;
+  let browser = null;
+
+  const record = (id, ok, name, detail = '') => {
+    results.push({ id, ok, name, detail });
+    console.log(`${ok ? '✅ [PASS]' : '❌ [FAIL]'} ${id} ${name}${detail ? ` — ${detail}` : ''}`);
+  };
+
+  const resolveExecutablePath = () => {
+    if (process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH) return process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+    try {
+      const def = chromium.executablePath();
+      if (def && fs.existsSync(def)) return undefined;
+    } catch {}
+    for (const c of ['/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome']) {
+      if (fs.existsSync(c)) return c;
+    }
+    return undefined;
+  };
+
+  const extractNamedCookies = (res) => {
+    const raw = typeof res.headers.getSetCookie === 'function'
+      ? res.headers.getSetCookie()
+      : (res.headers.get('set-cookie') ? [res.headers.get('set-cookie')] : []);
+    return raw
+      .map(c => {
+        const pair = c.split(';')[0];
+        const eq = pair.indexOf('=');
+        return eq > 0 ? { name: pair.slice(0, eq).trim(), value: pair.slice(eq + 1).trim(), url: BASE } : null;
+      })
+      .filter(Boolean);
+  };
+
+  const waitReady = async (timeoutMs = 30000) => {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      try {
+        const r = await fetch(`${BASE}/api/health`);
+        if (r.ok) return;
+      } catch {}
+      await new Promise(r => setTimeout(r, 250));
+    }
+    throw new Error('Server did not start in time');
+  };
+
+  const startServer = async () => {
+    serverProc = spawn(process.execPath, [path.resolve('node_modules/tsx/dist/cli.mjs'), 'server.ts'], {
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        PORT: String(PORT),
+        SOCIALCART_DATA_DIR: TMP_DATA,
+        LIVE_TEST_BOT_SECRET: TEST_SECRET,
+        SESSION_SECRET,
+        COOKIE_SAMESITE: 'lax',
+        GLOBAL_RATE_LIMIT_MAX_REQUESTS: '5000',
+      },
+      stdio: 'pipe',
+    });
+    await waitReady();
+  };
+
+  const stopServer = async () => {
+    if (!serverProc) return;
+    const proc = serverProc;
+    serverProc = null;
+    await new Promise(resolve => {
+      proc.once('exit', () => resolve());
+      proc.kill('SIGTERM');
+      setTimeout(() => resolve(), 2500);
+    });
+  };
+
+  const createUser = async (tag) => {
+    const res = await fetch(`${BASE}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-live-test-secret': TEST_SECRET },
+      body: JSON.stringify({
+        displayName: `E2E ${tag}`,
+        username: `e2e_${tag}`,
+        email: `e2e_${tag}@example.com`,
+        password: 'StrongPassword#123',
+      }),
+    });
+    const json = await res.json();
+    if (!res.ok) throw new Error(`Create user ${tag} failed: ${res.status}`);
+    return { user: json.user || json, cookies: [] };
+  };
+
+  const loginUserApi = async (username) => {
+    const res = await fetch(`${BASE}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-live-test-secret': TEST_SECRET },
+      body: JSON.stringify({ identifier: username, password: 'StrongPassword#123' }),
+    });
+    if (!res.ok) throw new Error(`Login failed for ${username}: ${res.status} ${await res.text()}`);
+    const cookies = extractNamedCookies(res);
+    if (!cookies.some(c => c.name === 'sc_session')) throw new Error(`Missing sc_session for ${username}`);
+    return cookies;
+  };
+
+  try {
+    for (const f of ['users.json', 'posts.json', 'products.json', 'orders.json', 'conversations.json', 'revoked_users.json', 'sessions.json', 'revoked_tokens.json']) {
+      fs.writeFileSync(path.join(TMP_DATA, f), '[]');
+    }
+    fs.writeFileSync(path.join(TMP_DATA, 'carts.json'), '{}');
+
+    await startServer();
+    const seller = await createUser('seller');
+    const buyer = await createUser('buyer');
+    const other = await createUser('other');
+
+    await stopServer();
+
+    const baseMs = Date.UTC(2026, 1, 1, 12, 0, 0);
+    const isoAt = (min) => new Date(baseMs + min * 60_000).toISOString();
+
+    const posts = Array.from({ length: 25 }, (_, i) => {
+      const n = i + 1;
+      return {
+        id: `post_e2e_${String(n).padStart(2, '0')}`,
+        authorId: buyer.user.id,
+        userId: buyer.user.id,
+        authorUsername: buyer.user.username,
+        authorDisplayName: buyer.user.displayName,
+        authorAvatar: '',
+        title: n === 1 ? 'OLDER_PAGE2_POST_MARKER' : `E2E Post ${n}`,
+        description: `Desc ${n}`,
+        tags: n === 1 ? ['tag_from_page2'] : ['general'],
+        createdAt: isoAt(n),
+        likes: [],
+        comments: n === 25
+          ? Array.from({ length: 3 }, (__, c) => ({
+              id: `c_e2e_${c + 1}`,
+              authorId: other.user.id,
+              authorUsername: other.user.username,
+              text: `C${c + 1}`,
+              createdAt: isoAt(100 + c),
+            }))
+          : [],
+      };
+    });
+    fs.writeFileSync(path.join(TMP_DATA, 'posts.json'), JSON.stringify(posts, null, 2));
+
+    const products = Array.from({ length: 25 }, (_, i) => {
+      const n = i + 1;
+      return {
+        id: `prod_e2e_${String(n).padStart(2, '0')}`,
+        sellerId: buyer.user.id,
+        sellerUsername: buyer.user.username,
+        seller: { id: buyer.user.id, username: buyer.user.username, displayName: buyer.user.displayName, rating: 0, reviewsCount: 0 },
+        title: n === 1 ? 'OLDER_PAGE2_PRODUCT_MARKER' : `E2E Product ${n}`,
+        description: `Prod Desc ${n}`,
+        category: 'templates',
+        price: 10 + n,
+        salesCount: n,
+        rating: n === 2 ? 4.8 : 0,
+        reviewsCount: n === 2 ? 12 : 0,
+        reviews: [],
+        createdAt: isoAt(n),
+      };
+    });
+    products[0].sellerId = seller.user.id;
+    products[0].sellerUsername = seller.user.username;
+    products[0].seller = { id: seller.user.id, username: seller.user.username, displayName: seller.user.displayName, rating: 0, reviewsCount: 0 };
+    fs.writeFileSync(path.join(TMP_DATA, 'products.json'), JSON.stringify(products, null, 2));
+
+    const orders = [
+      ...Array.from({ length: 22 }, (_, i) => ({
+        id: `ord_e2e_sale_${i + 1}`,
+        buyerId: other.user.id,
+        sellerId: buyer.user.id,
+        productId: 'prod_e2e_25',
+        productTitle: 'Sale Item',
+        quantity: 1,
+        unitPrice: 20,
+        totalPaid: 20,
+        status: 'completed',
+        purchasedAt: isoAt(500 + i),
+      })),
+      {
+        id: 'ord_e2e_buy_01',
+        buyerId: buyer.user.id,
+        sellerId: seller.user.id,
+        productId: 'prod_e2e_01',
+        productTitle: 'OLDER_PAGE2_PRODUCT_MARKER',
+        quantity: 1,
+        unitPrice: 11,
+        totalPaid: 11,
+        status: 'completed',
+        hasRatedSeller: false,
+        purchasedAt: isoAt(10),
+      },
+      {
+        id: 'ord_e2e_buy_02',
+        buyerId: buyer.user.id,
+        sellerId: seller.user.id,
+        productId: 'prod_e2e_01',
+        productTitle: 'OLDER_PAGE2_PRODUCT_MARKER_ROLLBACK',
+        quantity: 1,
+        unitPrice: 12,
+        totalPaid: 12,
+        status: 'completed',
+        hasRatedSeller: false,
+        purchasedAt: isoAt(5),
+      },
+    ];
+    fs.writeFileSync(path.join(TMP_DATA, 'orders.json'), JSON.stringify(orders, null, 2));
+
+    const conversations = Array.from({ length: 25 }, (_, i) => {
+      const n = i + 1;
+      const isUnreadSocialP2 = n === 1;
+      return {
+        id: `conv_e2e_${String(n).padStart(2, '0')}`,
+        type: 'social',
+        creatorId: isUnreadSocialP2 ? seller.user.id : buyer.user.id,
+        creatorUsername: isUnreadSocialP2 ? seller.user.username : buyer.user.username,
+        participantId: isUnreadSocialP2 ? buyer.user.id : other.user.id,
+        participantUsername: isUnreadSocialP2 ? buyer.user.username : other.user.username,
+        lastMessage: isUnreadSocialP2 ? 'OLDER_PAGE2_CONV_MARKER' : `Chat ${n}`,
+        lastMessageTime: isoAt(n),
+        unreadCount: isUnreadSocialP2 ? 3 : 0,
+        lastSenderId: isUnreadSocialP2 ? seller.user.id : buyer.user.id,
+        messages: [{ id: `me_${n}`, senderId: isUnreadSocialP2 ? seller.user.id : buyer.user.id, text: isUnreadSocialP2 ? 'OLDER_PAGE2_CONV_MARKER' : `Msg ${n}`, createdAt: isoAt(n), ...(isUnreadSocialP2 ? {} : { readByIds: [other.user.id] }) }],
+      };
+    });
+    fs.writeFileSync(path.join(TMP_DATA, 'conversations.json'), JSON.stringify(conversations, null, 2));
+
+    await startServer();
+    buyer.cookies = await loginUserApi('e2e_buyer');
+    other.cookies = await loginUserApi('e2e_other');
+    browser = await chromium.launch({ headless: true, executablePath: resolveExecutablePath() });
+
+    const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, acceptDownloads: true });
+    await context.addCookies(buyer.cookies);
+    await context.addInitScript((u) => {
+      if (!sessionStorage.getItem('__pg_e2e_seeded')) {
+        sessionStorage.setItem('__pg_e2e_seeded', '1');
+        localStorage.setItem('socialcart_user', JSON.stringify(u));
+        localStorage.setItem('socialcart_logged_in', 'true');
+      }
+    }, buyer.user);
+    const page = await context.newPage();
+    await page.goto(BASE, { waitUntil: 'domcontentloaded' });
+
+    // PG-E01: SocialFeed shows serverTags, loads page 2, survives >8s polling (isPartialPage)
+    const meStatus = await page.evaluate(() => fetch('/api/auth/me', { credentials: 'include' }).then(r => r.status).catch(() => -1));
+    let tagVisible = false;
+    try {
+      await page.locator('button', { hasText: 'tag_from_page2' }).first().waitFor({ timeout: 10000 });
+      tagVisible = true;
+    } catch {}
+    const loadMorePostsBtn = page.locator('[data-testid="load-more-posts"]');
+    await loadMorePostsBtn.waitFor({ timeout: 10000 });
+    await loadMorePostsBtn.click();
+    await page.getByText('OLDER_PAGE2_POST_MARKER').waitFor({ timeout: 10000 });
+    await page.waitForTimeout(8500);
+    const survivedPollPosts = await page.getByText('OLDER_PAGE2_POST_MARKER').isVisible();
+    const btnsDump = tagVisible ? '' : await page.evaluate(() => Array.from(document.querySelectorAll('button')).map(b => b.textContent?.trim()).filter(Boolean).slice(0, 20).join('|'));
+    record('PG-E01', tagVisible && survivedPollPosts, 'SocialFeed shows serverTags, loads page 2, and survives polling', `me=${meStatus} tag=${tagVisible} survived=${survivedPollPosts}${btnsDump ? ` btns=${btnsDump}` : ''}`);
+
+    // PG-E02: Marketplace loads page 2 products and survives >8s polling
+    await page.locator('[data-testid="nav-section-market"]').click();
+    await page.locator('[data-testid="nav-tab-marketplace"]').click();
+    const loadMoreProdsBtn = page.locator('[data-testid="load-more-products"]');
+    await loadMoreProdsBtn.waitFor({ timeout: 10000 });
+    await loadMoreProdsBtn.click();
+    await page.getByText('OLDER_PAGE2_PRODUCT_MARKER').waitFor({ timeout: 10000 });
+    await page.waitForTimeout(8500);
+    const survivedPollProds = await page.getByText('OLDER_PAGE2_PRODUCT_MARKER').isVisible();
+    record('PG-E02', survivedPollProds, 'Marketplace loads page 2 products and survives polling');
+
+    // PG-E03: PurchasesView shows buyer orders (role=buyer) & atomic rating for off-page-1 product
+    await page.goto(BASE, { waitUntil: 'domcontentloaded' });
+    await page.locator('[data-testid="nav-section-market"]').click();
+    await page.locator('[data-testid="nav-tab-purchases"]').click();
+    await page.locator('[data-testid="order-card-ord_e2e_buy_01"]').waitFor({ timeout: 10000 });
+    await page.locator('[data-testid="order-rate-ord_e2e_buy_01"]').click();
+    await page.locator('[data-testid="review-star-5"]').click();
+    await page.locator('[data-testid="review-comment-input"]').fill('Great off-page-1 product!');
+    await page.locator('[data-testid="review-submit-btn"]').click();
+    await page.locator('[data-testid="review-submitted-success"]').waitFor({ timeout: 10000 });
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.locator('[data-testid="nav-section-market"]').click();
+    await page.locator('[data-testid="nav-tab-purchases"]').click();
+    const rateDisabledAfterReload = await page.locator('[data-testid="order-rate-ord_e2e_buy_01"]').isDisabled();
+    record('PG-E03', rateDisabledAfterReload, 'PurchasesView shows buyer orders (role=buyer) and atomically rates product not on page 1');
+
+    // PG-E04: Explicit 409 from review endpoint rolls back optimistic order state in UI
+    await page.route('**/api/products/*/reviews', async route => {
+      if (route.request().method() === 'POST') {
+        await route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ error: 'ALREADY_RATED', message: 'already rated' }) });
+        return;
+      }
+      await route.continue();
+    });
+    await page.locator('[data-testid="order-rate-ord_e2e_buy_02"]').click();
+    await page.locator('[data-testid="review-star-4"]').click();
+    await page.locator('[data-testid="review-submit-btn"]').click();
+    await page.waitForTimeout(800);
+    await page.unroute('**/api/products/*/reviews');
+    const rollbackBtn = page.locator('[data-testid="order-rate-ord_e2e_buy_02"]');
+    const reviewModal = page.locator('[data-testid="review-modal"]');
+    if (await reviewModal.isVisible().catch(() => false)) {
+      await reviewModal.locator('button').first().click();
+      await reviewModal.waitFor({ state: 'hidden', timeout: 5000 }).catch(() => {});
+    }
+    const rolledBackEnabled = await rollbackBtn.isEnabled();
+    record('PG-E04', rolledBackEnabled, 'PurchasesView rolls back optimistic rating state when server responds 409');
+
+    // PG-E05: MessagesHub counts page-2 unread sender, loads older conversations, and clears badge on mark-all-read
+    await page.locator('[data-testid="nav-section-social"]').click();
+    const socialBadge = page.locator('[data-testid="nav-unread-social-badge"]');
+    await socialBadge.waitFor({ timeout: 10000 });
+    const badgeBefore = (await socialBadge.textContent() || '').trim();
+    await page.locator('[data-testid="nav-tab-social-messages"]').click();
+    await page.locator('[data-testid="load-more-conversations"]').click();
+    await page.getByText('OLDER_PAGE2_CONV_MARKER').waitFor({ timeout: 10000 });
+    await page.locator('[data-testid="messages-mark-all-read-social"]').click();
+    await page.waitForTimeout(500);
+    const badgeAfterCount = await socialBadge.count();
+    record('PG-E05', badgeBefore === '1' && badgeAfterCount === 0, 'MessagesHub counts page-2 unread sender, loads older conversations, and clears badge on mark-all-read', `before=${badgeBefore} afterCount=${badgeAfterCount}`);
+
+    // PG-E06: ProfileView backup downloads full server records beyond page 1 with commentsCount
+    await page.locator('[data-testid="nav-tab-profile"]').click();
+    await page.getByRole('button', { name: /الأمان وكلمة المرور/ }).first().click();
+    await page.getByRole('button', { name: /حذف الحساب نهائياً/ }).first().click();
+    const dlPromise1 = page.waitForEvent('download', { timeout: 15000 });
+    await page.locator('[data-testid="delete-account-backup-btn"]').click();
+    const dl1 = await dlPromise1;
+    const backup = JSON.parse(fs.readFileSync(await dl1.path(), 'utf8'));
+    const hasCommentsCount = Array.isArray(backup.posts) && backup.posts.some(p => p.title === 'E2E Post 25' && p.commentsCount === 3);
+    record(
+      'PG-E06',
+      Array.isArray(backup.posts) && backup.posts.length === 25 &&
+        Array.isArray(backup.products) && backup.products.length === 24 &&
+        Array.isArray(backup.orders) && backup.orders.length === 24 &&
+        hasCommentsCount,
+      'ProfileView backup downloads full server records beyond page 1 with commentsCount',
+      `posts=${backup.posts?.length} products=${backup.products?.length} orders=${backup.orders?.length} cmtCnt=${hasCommentsCount}`
+    );
+
+    // PG-E07: Fresh user session resets/isolates unread badge state
+    const otherCtx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    await otherCtx.addCookies(other.cookies);
+    await otherCtx.addInitScript((u) => {
+      if (!sessionStorage.getItem('__pg_e2e_seeded')) {
+        sessionStorage.setItem('__pg_e2e_seeded', '1');
+        localStorage.setItem('socialcart_user', JSON.stringify(u));
+        localStorage.setItem('socialcart_logged_in', 'true');
+      }
+    }, other.user);
+    const otherPage = await otherCtx.newPage();
+    await otherPage.goto(BASE, { waitUntil: 'domcontentloaded' });
+    await otherPage.locator('[data-testid="nav-section-social"]').click();
+    const otherBadgeCount = await otherPage.locator('[data-testid="nav-unread-social-badge"]').count();
+    record('PG-E07', otherBadgeCount === 0, 'Other user session has isolated/reset unread badge state');
+    await otherCtx.close();
+    await context.close();
+  } finally {
+    if (browser) await browser.close().catch(() => {});
+    await stopServer();
+    try { fs.rmSync(TMP_DATA, { recursive: true, force: true }); } catch {}
+  }
+
+  const failed = results.filter(r => !r.ok).length;
+  console.log(`\nPAGINATION E2E SUMMARY: ${results.length - failed} PASS | ${failed} FAIL`);
+  if (failed > 0) __suiteExit(1);
+}
+
 __runAll('PLAYWRIGHT E2E TESTS', [
   ['social-e2e', suite_social_e2e],
   ['auth-audit-e2e', suite_auth_audit_e2e],
   ['account-deletion-e2e', suite_account_deletion_e2e],
   ['image-e2e', suite_image_e2e],
   ['unicode-pw', suite_unicode_pw],
-  ['idempotency-pw', suite_idempotency_pw]
+  ['idempotency-pw', suite_idempotency_pw],
+  ['pagination-e2e', suite_pagination_e2e]
 ]);

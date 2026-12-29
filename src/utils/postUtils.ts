@@ -57,6 +57,7 @@ export interface MergePostOptions {
   deletedPostIds?: Set<string>;
   deletedCommentIds?: Set<string>;
   isAuthoritativeSnapshot?: boolean;
+  isPartialPage?: boolean;
 }
 
 function sortCommentsList(comments: any[]): any[] {
@@ -89,7 +90,8 @@ export function mergePostLists(
     pendingCreatePostIds,
     deletedPostIds,
     deletedCommentIds,
-    isAuthoritativeSnapshot
+    isAuthoritativeSnapshot,
+    isPartialPage
   } = options;
 
   const isDeletedPost = (id: string) => Boolean(deletedPostIds && deletedPostIds.has(id));
@@ -116,7 +118,7 @@ export function mergePostLists(
     const incoming = incomingMap.get(existing.id);
 
     if (!incoming) {
-      if (!isAuthoritativeSnapshot || (pendingCreatePostIds && pendingCreatePostIds.has(existing.id))) {
+      if (!isAuthoritativeSnapshot || isPartialPage || (pendingCreatePostIds && pendingCreatePostIds.has(existing.id))) {
         updatedExistingPosts.push(existing);
       }
       return;
@@ -175,6 +177,7 @@ export function mergePostLists(
       media: (Array.isArray(incoming.media) && incoming.media.length > 0) ? incoming.media : (existing.media || []),
       tags: (Array.isArray(incoming.tags) && incoming.tags.length > 0) ? incoming.tags : (existing.tags || []),
       comments: mergedComments,
+      commentsCount: typeof incoming.commentsCount === 'number' ? Math.max(incoming.commentsCount, mergedComments.length) : mergedComments.length,
       likedUserIds,
       likesCount,
       likedByMe: isLiked
@@ -196,6 +199,7 @@ export function mergePostLists(
       brandNewPosts.push({
         ...incoming,
         comments: cleanComments,
+        commentsCount: typeof incoming.commentsCount === 'number' ? Math.max(incoming.commentsCount, cleanComments.length) : cleanComments.length,
         likedUserIds,
         likesCount: Array.isArray(incoming.likedUserIds) ? likedUserIds.length : (typeof incoming.likesCount === 'number' ? incoming.likesCount : 0),
         likedByMe: isLiked,

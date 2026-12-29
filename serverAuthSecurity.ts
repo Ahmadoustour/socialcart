@@ -2,6 +2,7 @@ import type express from "express";
 import crypto from "crypto";
 import fs from "fs";
 import { StandardBloomFilter, CountingBloomFilter } from "./serverBloomFilters";
+import { hasPaginationParams, parsePaginationParams, paginateKeyset, toEpochMs } from "./serverPagination";
 
 export interface AuthSecurityDeps {
   USERS_FILE: string;
@@ -4888,9 +4889,43 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
     if (!session.user) {
       return res.status(401).json({ error: "UNAUTHORIZED", message: "يرجى تسجيل الدخول لعرض المستخدمين." });
     }
-    const cleanUsers = users
+    const q = typeof req.query.q === "string" ? req.query.q.trim().toLowerCase() : "";
+    let cleanUsers = users
       .filter(u => u && !SERVER_FAKE_USERNAMES.has(u.username?.toLowerCase()) && !u.id?.startsWith("demo_") && !revokedDeletedUserIds.has(u.id))
       .map(stripPublicUserFields);
+
+    if (q) {
+      const normQ = q.replace(/^@/, "");
+      cleanUsers = cleanUsers.filter(u =>
+        String(u.username || "").toLowerCase().includes(normQ) ||
+        String(u.displayName || "").toLowerCase().includes(normQ)
+      );
+    }
+
+    if (hasPaginationParams(req.query as Record<string, any>)) {
+      const parsed = parsePaginationParams(req.query as Record<string, any>, 20);
+      if (!parsed.ok) {
+        return res.status(400).json({ error: parsed.error, message: parsed.message });
+      }
+      const sorted = [...cleanUsers].sort((a, b) => {
+        const tA = toEpochMs(a.createdAt || a.joinedDate);
+        const tB = toEpochMs(b.createdAt || b.joinedDate);
+        if (tB !== tA) return tB - tA;
+        return String(b.id || "").localeCompare(String(a.id || ""));
+      });
+      const page = paginateKeyset({
+        items: sorted,
+        limit: parsed.params.limit,
+        cursor: parsed.params.cursor,
+        getSortKey: u => toEpochMs(u.createdAt || u.joinedDate),
+        getId: u => String(u.id || ""),
+        direction: "desc"
+      });
+      if (page.nextCursor) res.setHeader("X-Next-Cursor", page.nextCursor);
+      res.setHeader("X-Has-More", String(page.hasMore));
+      return res.json(page);
+    }
+
     res.json(cleanUsers);
   });
 

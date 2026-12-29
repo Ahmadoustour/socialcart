@@ -59,7 +59,14 @@ import {
   saveRemoteUser,
   deleteRemoteUser,
   fetchRemoteCart,
-  saveRemoteCart
+  saveRemoteCart,
+  fetchRemotePostsPage,
+  fetchRemoteProductsPage,
+  fetchRemoteConversationsPage,
+  fetchRemoteOrdersPage,
+  addRemoteProductReview,
+  getPostMutationEpoch,
+  getProductMutationEpoch
 } from './services/dataService';
 import { mergePostLists, FAKE_USERNAMES, isFakePost, isFakeComment } from './utils/postUtils';
 import { 
@@ -558,6 +565,31 @@ export default function App() {
     return loadUserNotifications(currentUser.id);
   });
 
+  // Cursor Pagination State (posts, products, conversations, orders)
+  const PAGE_LIMIT = 20;
+  const [postsCursor, setPostsCursor] = useState<string | null>(null);
+  const [postsHasMore, setPostsHasMore] = useState<boolean>(false);
+  const [isLoadingMorePosts, setIsLoadingMorePosts] = useState<boolean>(false);
+  const [serverAvailableTags, setServerAvailableTags] = useState<string[]>([]);
+  const postsHasMoreRef = useRef<boolean>(false);
+  useEffect(() => { postsHasMoreRef.current = postsHasMore; }, [postsHasMore]);
+
+  const [productsCursor, setProductsCursor] = useState<string | null>(null);
+  const [productsHasMore, setProductsHasMore] = useState<boolean>(false);
+  const [isLoadingMoreProducts, setIsLoadingMoreProducts] = useState<boolean>(false);
+  const productsHasMoreRef = useRef<boolean>(false);
+  useEffect(() => { productsHasMoreRef.current = productsHasMore; }, [productsHasMore]);
+
+  const [convsCursor, setConvsCursor] = useState<string | null>(null);
+  const [convsHasMore, setConvsHasMore] = useState<boolean>(false);
+  const [isLoadingMoreConvs, setIsLoadingMoreConvs] = useState<boolean>(false);
+  const [serverUnreadSocialCount, setServerUnreadSocialCount] = useState<number | null>(null);
+  const [serverUnreadMarketCount, setServerUnreadMarketCount] = useState<number | null>(null);
+
+  const [ordersCursor, setOrdersCursor] = useState<string | null>(null);
+  const [ordersHasMore, setOrdersHasMore] = useState<boolean>(false);
+  const [isLoadingMoreOrders, setIsLoadingMoreOrders] = useState<boolean>(false);
+
   // Track user switches to smoothly swap cart, orders, and messages
   const previousUserIdRef = useRef<string>(currentUser.id);
   const cartSyncedUserIdRef = useRef<string | null>(null);
@@ -821,7 +853,7 @@ export default function App() {
     const snapshot = orders;
     const persistOrders = () => {
       try {
-        localStorage.setItem(key, JSON.stringify(snapshot));
+        localStorage.setItem(key, JSON.stringify(snapshot.slice(0, 60)));
       } catch (err) {
         console.warn('Notice: localStorage orders save:', err);
       }
@@ -854,7 +886,7 @@ export default function App() {
   useEffect(() => {
     const persistPosts = () => {
       try {
-        localStorage.setItem('socialcart_posts', JSON.stringify(posts));
+        localStorage.setItem('socialcart_posts', JSON.stringify(posts.slice(0, 40)));
       } catch (err) {
         console.warn('Notice: localStorage posts save:', err);
       }
@@ -881,7 +913,7 @@ export default function App() {
     const snapshot = products;
     const persistProducts = () => {
       try {
-        localStorage.setItem('socialcart_products', JSON.stringify(snapshot));
+        localStorage.setItem('socialcart_products', JSON.stringify(snapshot.slice(0, 40)));
       } catch (err) {
         console.warn('Notice: localStorage products save:', err);
       }
@@ -914,7 +946,7 @@ export default function App() {
     const snapshot = conversations;
     const persistConversations = () => {
       try {
-        localStorage.setItem(key, JSON.stringify(snapshot));
+        localStorage.setItem(key, JSON.stringify(snapshot.slice(0, 40)));
       } catch (err) {
         console.warn('Notice: localStorage conversations save:', err);
       }
@@ -971,7 +1003,7 @@ export default function App() {
     const snapshot = notifications;
     const persistNotifications = () => {
       try {
-        localStorage.setItem(key, JSON.stringify(snapshot));
+        localStorage.setItem(key, JSON.stringify(snapshot.slice(0, 100)));
       } catch (err) {
         console.warn('Notice: localStorage notifications save:', err);
       }
@@ -1084,18 +1116,22 @@ export default function App() {
     };
   }, []);
 
-  // 1. Real-time Subscription and Remote Synchronization for Posts
+  // 1. Real-time Subscription and Remote Synchronization for Posts (cursor-paginated)
   useEffect(() => {
     let active = true;
-    fetchRemotePostsWithStatus()
-      .then(({ posts: remotePosts, authoritative }) => {
-        if (!active) return;
-        if (authoritative || remotePosts.length > 0) {
-          setPosts(prev => mergePostLists(prev, remotePosts, currentUserRef.current, {
-            ...getMergePostOptions(),
-            isAuthoritativeSnapshot: authoritative
-          }));
+    fetchRemotePostsPage({ limit: PAGE_LIMIT })
+      .then(({ page, epoch }) => {
+        if (!active || !page || epoch !== getPostMutationEpoch()) return;
+        setPostsCursor(page.nextCursor);
+        setPostsHasMore(page.hasMore);
+        if (Array.isArray(page.meta?.availableTags)) {
+          setServerAvailableTags(page.meta.availableTags);
         }
+        setPosts(prev => mergePostLists(prev, page.items, currentUserRef.current, {
+          ...getMergePostOptions(),
+          isAuthoritativeSnapshot: !page.hasMore,
+          isPartialPage: page.hasMore
+        }));
       })
       .finally(() => {
         if (active) setIsPostsLoading(false);
@@ -1106,7 +1142,8 @@ export default function App() {
         if (active) setIsPostsLoading(false);
         setPosts(prev => mergePostLists(prev, updatedPosts, currentUserRef.current, {
           ...getMergePostOptions(),
-          isAuthoritativeSnapshot: Boolean(isAuthoritative)
+          isAuthoritativeSnapshot: Boolean(isAuthoritative) && !postsHasMoreRef.current,
+          isPartialPage: postsHasMoreRef.current
         }));
       }
     });
@@ -1116,6 +1153,27 @@ export default function App() {
       unsubPosts();
     };
   }, [getMergePostOptions]);
+
+  const handleLoadMorePosts = useCallback(async () => {
+    if (!postsHasMore || !postsCursor || isLoadingMorePosts) return;
+    setIsLoadingMorePosts(true);
+    try {
+      const { page, epoch } = await fetchRemotePostsPage({ limit: PAGE_LIMIT, cursor: postsCursor });
+      if (!page || epoch !== getPostMutationEpoch()) return;
+      setPostsCursor(page.nextCursor);
+      setPostsHasMore(page.hasMore);
+      if (Array.isArray(page.meta?.availableTags)) {
+        setServerAvailableTags(page.meta.availableTags);
+      }
+      setPosts(prev => mergePostLists(prev, page.items, currentUserRef.current, {
+        ...getMergePostOptions(),
+        isAuthoritativeSnapshot: false,
+        isPartialPage: true
+      }));
+    } finally {
+      setIsLoadingMorePosts(false);
+    }
+  }, [postsHasMore, postsCursor, isLoadingMorePosts, getMergePostOptions]);
 
   // 2. Real-time Subscription and Remote Synchronization for Products
   const mergeProductLists = useCallback((prev: Product[], remote: Product[], isAuthoritative: boolean): Product[] => {
@@ -1174,12 +1232,12 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
-    fetchRemoteProductsWithStatus()
-      .then(({ products: remoteProducts, authoritative }) => {
-        if (!active) return;
-        if (authoritative || remoteProducts.length > 0) {
-          setProducts(prev => mergeProductLists(prev, remoteProducts, authoritative));
-        }
+    fetchRemoteProductsPage({ limit: PAGE_LIMIT })
+      .then(({ page, epoch }) => {
+        if (!active || !page || epoch !== getProductMutationEpoch()) return;
+        setProductsCursor(page.nextCursor);
+        setProductsHasMore(page.hasMore);
+        setProducts(prev => mergeProductLists(prev, page.items, !page.hasMore));
       })
       .finally(() => {
         if (active) setIsProductsLoading(false);
@@ -1188,7 +1246,8 @@ export default function App() {
     const unsubProducts = subscribeToRemoteProducts((updatedProducts, isAuthoritative) => {
       if (Array.isArray(updatedProducts) && (isAuthoritative || updatedProducts.length > 0)) {
         if (active) setIsProductsLoading(false);
-        setProducts(prev => mergeProductLists(prev, updatedProducts, Boolean(isAuthoritative)));
+        // Never wipe older loaded pages when pagination is active
+        setProducts(prev => mergeProductLists(prev, updatedProducts, Boolean(isAuthoritative) && !productsHasMoreRef.current));
       }
     });
 
@@ -1198,8 +1257,27 @@ export default function App() {
     };
   }, [mergeProductLists]);
 
+  const handleLoadMoreProducts = useCallback(async () => {
+    if (!productsHasMore || !productsCursor || isLoadingMoreProducts) return;
+    setIsLoadingMoreProducts(true);
+    try {
+      const { page, epoch } = await fetchRemoteProductsPage({ limit: PAGE_LIMIT, cursor: productsCursor });
+      if (!page || epoch !== getProductMutationEpoch()) return;
+      setProductsCursor(page.nextCursor);
+      setProductsHasMore(page.hasMore);
+      setProducts(prev => mergeProductLists(prev, page.items, false));
+    } finally {
+      setIsLoadingMoreProducts(false);
+    }
+  }, [productsHasMore, productsCursor, isLoadingMoreProducts, mergeProductLists]);
+
   // 3. Real-time Subscription and Cross-Browser Sync for Conversations & Inquiries
   useEffect(() => {
+    setConvsCursor(null);
+    setConvsHasMore(false);
+    setServerUnreadSocialCount(null);
+    setServerUnreadMarketCount(null);
+
     if (!currentUser.id || currentUser.id === 'guest') {
       setIsConversationsLoading(false);
       return;
@@ -1208,9 +1286,18 @@ export default function App() {
     let active = true;
     const syncUsername = currentUserRef.current.username;
     setIsConversationsLoading(true);
-    fetchRemoteConversations(currentUser.id, syncUsername)
-      .then(remoteConvs => {
-        if (!active) return;
+    fetchRemoteConversationsPage({ limit: PAGE_LIMIT })
+      .then(page => {
+        if (!active || !page) return;
+        setConvsCursor(page.nextCursor);
+        setConvsHasMore(page.hasMore);
+        if (typeof page.meta?.unreadSocialSendersCount === 'number') {
+          setServerUnreadSocialCount(page.meta.unreadSocialSendersCount);
+        }
+        if (typeof page.meta?.unreadMarketSendersCount === 'number') {
+          setServerUnreadMarketCount(page.meta.unreadMarketSendersCount);
+        }
+        const remoteConvs = page.items;
         if (Array.isArray(remoteConvs) && remoteConvs.length > 0) {
         setConversations(prev => {
           const map = new Map<string, Conversation>();
@@ -1312,14 +1399,44 @@ export default function App() {
     };
   }, [currentUser.id]);
 
-  // 4. Remote Persistence for User Orders (strict buyerId isolation)
+  const handleLoadMoreConversations = useCallback(async () => {
+    if (!convsHasMore || !convsCursor || isLoadingMoreConvs) return;
+    setIsLoadingMoreConvs(true);
+    try {
+      const page = await fetchRemoteConversationsPage({ limit: PAGE_LIMIT, cursor: convsCursor });
+      if (!page) return;
+      setConvsCursor(page.nextCursor);
+      setConvsHasMore(page.hasMore);
+      if (typeof page.meta?.unreadSocialSendersCount === 'number') {
+        setServerUnreadSocialCount(page.meta.unreadSocialSendersCount);
+      }
+      if (typeof page.meta?.unreadMarketSendersCount === 'number') {
+        setServerUnreadMarketCount(page.meta.unreadMarketSendersCount);
+      }
+      setConversations(prev => {
+        const map = new Map<string, Conversation>();
+        prev.forEach(c => { if (c && c.id) map.set(c.id, c); });
+        page.items.forEach(c => {
+          if (c && c.id && !map.has(c.id)) map.set(c.id, c);
+        });
+        return Array.from(map.values());
+      });
+    } finally {
+      setIsLoadingMoreConvs(false);
+    }
+  }, [convsHasMore, convsCursor, isLoadingMoreConvs]);
+
+  // 4. Remote Persistence for User Orders (cursor-paginated, strict session isolation)
   useEffect(() => {
     if (currentUser.id && currentUser.id !== 'guest') {
       let active = true;
       setIsOrdersLoading(true);
-      fetchRemoteOrders(currentUser.id)
-        .then(remoteOrders => {
-          if (!active) return;
+      fetchRemoteOrdersPage({ limit: PAGE_LIMIT, role: 'buyer' })
+        .then(page => {
+          if (!active || !page) return;
+          setOrdersCursor(page.nextCursor);
+          setOrdersHasMore(page.hasMore);
+          const remoteOrders = page.items;
           if (Array.isArray(remoteOrders) && remoteOrders.length > 0) {
             setOrders(prev => {
               const map = new Map<string, Order>();
@@ -1328,7 +1445,7 @@ export default function App() {
               const combined = Array.from(map.values());
               const key = getUserStorageKey('socialcart_orders', currentUser.id);
               try {
-                localStorage.setItem(key, JSON.stringify(combined));
+                localStorage.setItem(key, JSON.stringify(combined.slice(0, 60)));
               } catch {}
               return combined;
             });
@@ -1342,6 +1459,8 @@ export default function App() {
         setIsOrdersLoading(false);
       };
     } else {
+      setOrdersCursor(null);
+      setOrdersHasMore(false);
       setIsOrdersLoading(false);
     }
   }, [currentUser.id]);
@@ -2008,7 +2127,7 @@ export default function App() {
 
   // Derived counts with dynamic clearing when opened
   // Explicit requirement: The bottom tab badge displays the count of distinct PEOPLE (unique senders) who messaged me with unread messages
-  const unreadSocialSendersCount = useMemo(() => {
+  const localUnreadSocialSendersCount = useMemo(() => {
     const senders = new Set<string>();
     conversations.forEach(c => {
       if (c.type === 'social') {
@@ -2025,7 +2144,7 @@ export default function App() {
     return senders.size;
   }, [conversations, currentUser, getConvUnread]);
 
-  const unreadMarketSendersCount = useMemo(() => {
+  const localUnreadMarketSendersCount = useMemo(() => {
     const senders = new Set<string>();
     conversations.forEach(c => {
       if (c.type === 'market') {
@@ -2041,6 +2160,13 @@ export default function App() {
     });
     return senders.size;
   }, [conversations, currentUser, getConvUnread]);
+
+  const unreadSocialSendersCount = serverUnreadSocialCount !== null && convsHasMore
+    ? Math.max(serverUnreadSocialCount, localUnreadSocialSendersCount)
+    : localUnreadSocialSendersCount;
+  const unreadMarketSendersCount = serverUnreadMarketCount !== null && convsHasMore
+    ? Math.max(serverUnreadMarketCount, localUnreadMarketSendersCount)
+    : localUnreadMarketSendersCount;
 
   const unreadNotifsCount = isLoggedIn ? notifications.filter(n => !n.isRead).length : 0;
   const cartTotalCount = cartItems.reduce((sum, i) => sum + i.quantity, 0);
@@ -2154,6 +2280,21 @@ export default function App() {
       .map(c => c.id);
 
     if (unreadConvIds.length === 0) return;
+
+    const readSenders = new Set<string>();
+    conversationsRef.current.forEach(c => {
+      if (c.type === targetType && unreadConvIds.includes(c.id)) {
+        const partner = getConversationPartner(c, currentUser);
+        readSenders.add(normalizeUsername(partner.username) || partner.id || c.id);
+      }
+    });
+    if (readSenders.size > 0) {
+      if (targetType === 'market') {
+        setServerUnreadMarketCount(prev => (prev === null ? null : Math.max(0, prev - readSenders.size)));
+      } else {
+        setServerUnreadSocialCount(prev => (prev === null ? null : Math.max(0, prev - readSenders.size)));
+      }
+    }
 
     const unreadSet = new Set(unreadConvIds);
     const applyReadAll = (list: Conversation[]) => list.map(c => {
@@ -2837,7 +2978,6 @@ export default function App() {
       const updatedOrder: Order = { ...targetOrder, hasRatedSeller: true };
       ordersRef.current = ordersRef.current.map(o => (o.id === orderId ? updatedOrder : o));
       setOrders(prev => prev.map(o => (o.id === orderId ? updatedOrder : o)));
-      await saveRemoteOrder(updatedOrder);
 
       const newReview: SellerReview = {
         id: generateEntityId('rev'),
@@ -2893,8 +3033,47 @@ export default function App() {
         });
       }
 
-      for (const prod of updatedProductsToSync) {
-        await saveRemoteProduct(prod);
+      const serverRevRes = await addRemoteProductReview({
+        productId: targetOrder.productId,
+        orderId,
+        rating,
+        comment,
+        reviewId: newReview.id
+      });
+      if (serverRevRes.ok) {
+        if (serverRevRes.product) {
+          setProducts(prev => prev.map(p => (p.id === serverRevRes.product!.id ? serverRevRes.product! : p)));
+        }
+        if (serverRevRes.order) {
+          ordersRef.current = ordersRef.current.map(o => (o.id === orderId ? serverRevRes.order! : o));
+          setOrders(prev => prev.map(o => (o.id === orderId ? serverRevRes.order! : o)));
+        }
+      } else if (serverRevRes.status && serverRevRes.status >= 400 && serverRevRes.status < 500) {
+        // Explicit server rejection (e.g. 409 already rated / 403 forbidden / 404 missing) -> roll back optimistic order flag
+        ordersRef.current = ordersRef.current.map(o => (o.id === orderId ? targetOrder : o));
+        setOrders(prev => prev.map(o => (o.id === orderId ? targetOrder : o)));
+        const revertedProducts = productsRef.current.map(p => {
+          if (p.id !== targetOrder.productId) return p;
+          const revertedReviews = (p.reviews || []).filter(r => r.id !== newReview.id);
+          const avg = revertedReviews.length > 0
+            ? Number((revertedReviews.reduce((s, r) => s + Number(r.rating || 0), 0) / revertedReviews.length).toFixed(1))
+            : 0;
+          return {
+            ...p,
+            rating: avg,
+            reviewsCount: revertedReviews.length,
+            reviews: revertedReviews,
+            seller: p.seller ? { ...p.seller, rating: avg, reviewsCount: revertedReviews.length } : p.seller
+          };
+        });
+        productsRef.current = revertedProducts;
+        setProducts(revertedProducts);
+      } else {
+        // Network/legacy fallback when atomic endpoint is unreachable
+        await saveRemoteOrder(updatedOrder);
+        for (const prod of updatedProductsToSync) {
+          await saveRemoteProduct(prod);
+        }
       }
     } finally {
       ratingOrderIdsRef.current.delete(orderId);
@@ -3647,6 +3826,10 @@ export default function App() {
               setReportTarget({ type: targetType, id: targetId, title: targetName });
             }}
             onOpenDirectChat={handleOpenDirectChat}
+            hasMore={postsHasMore}
+            isLoadingMore={isLoadingMorePosts}
+            onLoadMore={handleLoadMorePosts}
+            serverTags={serverAvailableTags}
           />
         )}
 
@@ -3682,6 +3865,9 @@ export default function App() {
             }}
             onOpenDirectChat={handleOpenDirectChat}
             onViewProductReviews={(product) => setReviewsTargetProduct(product)}
+            hasMore={productsHasMore}
+            isLoadingMore={isLoadingMoreProducts}
+            onLoadMore={handleLoadMoreProducts}
           />
         )}
 
@@ -3723,6 +3909,9 @@ export default function App() {
                 setActiveSection('social');
                 setActiveTab('feed');
               }}
+              hasMore={convsHasMore}
+              isLoadingMore={isLoadingMoreConvs}
+              onLoadMore={handleLoadMoreConversations}
             />
           ) : (
             <div className="max-w-md mx-auto my-14 p-8 bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 shadow-xl text-center animate-fadeIn">
@@ -3815,6 +4004,26 @@ export default function App() {
                 setActiveTab('marketplace');
               }}
               onOpenDirectChat={handleOpenDirectChat}
+              hasMore={ordersHasMore}
+              isLoadingMore={isLoadingMoreOrders}
+              onLoadMore={async () => {
+                if (!ordersHasMore || !ordersCursor || isLoadingMoreOrders) return;
+                setIsLoadingMoreOrders(true);
+                try {
+                  const page = await fetchRemoteOrdersPage({ limit: PAGE_LIMIT, cursor: ordersCursor, role: 'buyer' });
+                  if (!page) return;
+                  setOrdersCursor(page.nextCursor);
+                  setOrdersHasMore(page.hasMore);
+                  setOrders(prev => {
+                    const map = new Map<string, Order>();
+                    prev.forEach(o => { if (o && o.id) map.set(o.id, o); });
+                    page.items.forEach(o => { if (o && o.id && !map.has(o.id)) map.set(o.id, o); });
+                    return Array.from(map.values());
+                  });
+                } finally {
+                  setIsLoadingMoreOrders(false);
+                }
+              }}
             />
           ) : (
             <div className="max-w-md mx-auto my-14 p-8 bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 shadow-xl text-center animate-fadeIn">

@@ -34,10 +34,14 @@ export const ProductReviewsModal: React.FC<ProductReviewsModalProps> = ({
   if (!isOpen || !product) return null;
 
   const reviews = product.reviews || [];
-  const reviewsCount = reviews.length;
-  const avgRating = reviewsCount > 0
-    ? Number((reviews.reduce((acc, r) => acc + Number(r.rating || 0), 0) / reviewsCount).toFixed(1))
-    : 0;
+  const reviewsCount = typeof product.reviewsCount === 'number'
+    ? Math.max(product.reviewsCount, reviews.length)
+    : reviews.length;
+  const avgRating = typeof product.rating === 'number' && product.rating > 0
+    ? Number(product.rating.toFixed(1))
+    : (reviews.length > 0
+      ? Number((reviews.reduce((acc, r) => acc + Number(r.rating || 0), 0) / reviews.length).toFixed(1))
+      : 0);
 
   const getSatisfactionLabel = (score: number) => {
     if (score >= 4.5) return 'معدل رضا ممتاز للمشترين';

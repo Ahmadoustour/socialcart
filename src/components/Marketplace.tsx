@@ -35,6 +35,9 @@ interface MarketplaceProps {
   onOpenDirectChat: (username: string, displayName: string, avatar: string, productTitle?: string, targetUserId?: string) => void;
   onViewProductReviews: (product: Product) => void;
   isLoading?: boolean;
+  hasMore?: boolean;
+  isLoadingMore?: boolean;
+  onLoadMore?: () => void;
 }
 
 export const Marketplace: React.FC<MarketplaceProps> = ({
@@ -46,7 +49,10 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
   onOpenReportModal,
   onOpenDirectChat,
   onViewProductReviews,
-  isLoading = false
+  isLoading = false,
+  hasMore = false,
+  isLoadingMore = false,
+  onLoadMore
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const debouncedSearchQuery = useDebouncedValue(searchQuery, 250);
@@ -368,16 +374,18 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
                       }`}
                       title="عرض تقييمات العملاء لهذا المنتج"
                     >
-                      {(product.reviews && product.reviews.length > 0) || ((product.seller?.reviewsCount || 0) > 0 && (product.seller?.rating || 0) > 0) ? (
+                      {((product.reviewsCount ?? product.reviews?.length ?? 0) > 0) || ((product.seller?.reviewsCount || 0) > 0 && (product.seller?.rating || 0) > 0) ? (
                         <>
                           <Star className="w-3.5 h-3.5 fill-amber-400 text-amber-400" />
                           <span className="font-bold">
-                            {product.reviews && product.reviews.length > 0
-                              ? (product.reviews.reduce((s, r) => s + Number(r.rating || 0), 0) / product.reviews.length).toFixed(1)
-                              : (product.seller?.rating || 5.0)}
+                            {typeof product.rating === 'number' && product.rating > 0
+                              ? product.rating.toFixed(1)
+                              : (product.reviews && product.reviews.length > 0
+                                ? (product.reviews.reduce((s, r) => s + Number(r.rating || 0), 0) / product.reviews.length).toFixed(1)
+                                : (product.seller?.rating || 5.0))}
                           </span>
                           <span className="text-[10px] opacity-70">
-                            ({product.reviews ? product.reviews.length : (product.seller?.reviewsCount || 0)})
+                            ({product.reviewsCount ?? (product.reviews ? product.reviews.length : (product.seller?.reviewsCount || 0))})
                           </span>
                         </>
                       ) : (
@@ -505,6 +513,19 @@ export const Marketplace: React.FC<MarketplaceProps> = ({
           );
         })}
       </div>
+      )}
+      {hasMore && onLoadMore && (
+        <div className="flex justify-center pt-4">
+          <button
+            type="button"
+            data-testid="load-more-products"
+            onClick={onLoadMore}
+            disabled={isLoadingMore}
+            className="px-6 py-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-bold text-slate-700 dark:text-slate-200 shadow-xs transition disabled:opacity-60"
+          >
+            {isLoadingMore ? 'جاري تحميل المزيد...' : 'عرض المزيد من المنتجات'}
+          </button>
+        </div>
       )}
 
       {/* Fullscreen Media Lightbox Viewer Modal for Marketplace */}

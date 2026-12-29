@@ -63,6 +63,7 @@ export interface Post {
   likedUserIds?: string[];
   sharesCount: number;
   comments: Comment[];
+  commentsCount?: number;
   createdAt: string;
   tags: string[];
 }
@@ -108,6 +109,7 @@ export interface Product {
   createdAt: string;
   escrowProtected: boolean;
   reviews: SellerReview[];
+  reviewsCount?: number;
 }
 
 export interface CartItem {
@@ -182,6 +184,7 @@ export interface Conversation {
   lastReadAtBy?: Record<string, string>;
   lastReadAtById?: Record<string, string>;
   messages: Message[];
+  messagesCount?: number;
 }
 
 export interface NotificationItem {
@@ -193,4 +196,15 @@ export interface NotificationItem {
   createdAt: string;
   linkTab?: string;
   targetConvId?: string;
+}
+
+export interface PaginatedResponse<T, M = Record<string, any>> {
+  items: T[];
+  nextCursor: string | null;
+  hasMore: boolean;
+  meta: {
+    limit: number;
+    total: number;
+    [key: string]: any;
+  } & M;
 }

@@ -4916,10 +4916,204 @@ async function suite_debounce_and_throttle() {
   if (failed > 0) throw new Error(`DEBOUNCE_SUITE_FAILED:${failed}`);
 }
 
+// ============================================================================
+// SUITE: suite_pagination_unit
+// ============================================================================
+async function suite_pagination_unit(__suiteExit) {
+  const results = [];
+  const record = (id, ok, name, detail = '') => {
+    results.push({ id, ok, name, detail });
+    console.log(`${ok ? '✅ [PASS]' : '❌ [FAIL]'} ${id} ${name}${detail ? ` — ${detail}` : ''}`);
+  };
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-pg-unit-'));
+  const read = (rel) => fs.readFileSync(path.resolve(rel), 'utf8');
+
+  try {
+    const pgOut = path.join(tmpDir, 'serverPagination.mjs');
+    const postUtilsOut = path.join(tmpDir, 'postUtils.mjs');
+    await esbuildBuild({
+      entryPoints: [path.resolve('serverPagination.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      outfile: pgOut,
+    });
+    await esbuildBuild({
+      entryPoints: [path.resolve('src/utils/postUtils.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      outfile: postUtilsOut,
+    });
+
+    const pg = await import(`file://${pgOut}`);
+    const pu = await import(`file://${postUtilsOut}`);
+
+    // PG-U01: hasPaginationParams
+    record(
+      'PG-U01',
+      !pg.hasPaginationParams({}) &&
+        !pg.hasPaginationParams({ q: 'hi' }) &&
+        pg.hasPaginationParams({ limit: '10' }) &&
+        pg.hasPaginationParams({ cursor: 'abc' }) &&
+        pg.hasPaginationParams({ before: 'abc' }) &&
+        pg.hasPaginationParams({ paginated: '1' }) &&
+        pg.hasPaginationParams({ paginated: 'true' }),
+      'hasPaginationParams distinguishes paginated vs unpaginated queries'
+    );
+
+    // PG-U02: parsePaginationParams clamping & INVALID_LIMIT
+    const pClamp = pg.parsePaginationParams({ limit: '9999' });
+    const pZero = pg.parsePaginationParams({ limit: '0' });
+    const pNeg = pg.parsePaginationParams({ limit: '-5' });
+    const pFloat = pg.parsePaginationParams({ limit: '1.5' });
+    const pText = pg.parsePaginationParams({ limit: 'abc' });
+    record(
+      'PG-U02',
+      pClamp.ok &&
+        pClamp.params.limit === 100 &&
+        !pZero.ok && pZero.error === 'INVALID_LIMIT' &&
+        !pNeg.ok && pNeg.error === 'INVALID_LIMIT' &&
+        !pFloat.ok && pFloat.error === 'INVALID_LIMIT' &&
+        !pText.ok && pText.error === 'INVALID_LIMIT',
+      'parsePaginationParams clamps valid limit to 100 and rejects invalid limits'
+    );
+
+    // PG-U03: encodeCursor / decodeCursor & INVALID_CURSOR
+    const validCur = pg.encodeCursor(1700000000000, 'item_1');
+    const decoded = pg.decodeCursor(validCur);
+    const badB64 = pg.decodeCursor('not_valid_cursor!!!');
+    const tooLong = pg.decodeCursor('a'.repeat(513));
+    const nanCur = Buffer.from(JSON.stringify({ k: null, id: 'x' })).toString('base64url');
+    const noIdCur = Buffer.from(JSON.stringify({ k: 100, id: '' })).toString('base64url');
+    const pBadCur = pg.parsePaginationParams({ limit: '5', cursor: 'bad!' });
+    const pBadBefore = pg.parsePaginationParams({ limit: '5', before: noIdCur }, 30, 'before');
+    record(
+      'PG-U03',
+      decoded?.k === 1700000000000 &&
+        decoded?.id === 'item_1' &&
+        badB64 === null &&
+        tooLong === null &&
+        pg.decodeCursor(nanCur) === null &&
+        pg.decodeCursor(noIdCur) === null &&
+        !pBadCur.ok && pBadCur.error === 'INVALID_CURSOR' &&
+        !pBadBefore.ok && pBadBefore.error === 'INVALID_CURSOR',
+      'Cursor encode/decode validates format, length, finite key, and non-empty id'
+    );
+
+    // PG-U04: paginateKeyset tie timestamps & deleted cursor item resilience (desc + asc)
+    const tiedItems = [
+      { id: 'c', ts: 1000 },
+      { id: 'b', ts: 1000 },
+      { id: 'a', ts: 1000 },
+      { id: 'z', ts: 500 },
+    ];
+    const d1 = pg.paginateKeyset({ items: tiedItems, limit: 2, cursor: null, getSortKey: x => x.ts, getId: x => x.id, direction: 'desc' });
+    const d2 = pg.paginateKeyset({ items: tiedItems, limit: 2, cursor: pg.decodeCursor(d1.nextCursor), getSortKey: x => x.ts, getId: x => x.id, direction: 'desc' });
+    const afterDelete = tiedItems.filter(x => x.id !== 'b');
+    const d2Del = pg.paginateKeyset({ items: afterDelete, limit: 2, cursor: pg.decodeCursor(d1.nextCursor), getSortKey: x => x.ts, getId: x => x.id, direction: 'desc' });
+    const ascSorted = [...tiedItems].sort((x, y) => (x.ts - y.ts) || x.id.localeCompare(y.id));
+    const a1 = pg.paginateKeyset({ items: ascSorted, limit: 2, cursor: null, getSortKey: x => x.ts, getId: x => x.id, direction: 'asc' });
+    const a2 = pg.paginateKeyset({ items: ascSorted, limit: 2, cursor: pg.decodeCursor(a1.nextCursor), getSortKey: x => x.ts, getId: x => x.id, direction: 'asc' });
+    record(
+      'PG-U04',
+      d1.items.map(x => x.id).join(',') === 'c,b' &&
+        d2.items.map(x => x.id).join(',') === 'a,z' &&
+        !d2.hasMore &&
+        d2Del.items.map(x => x.id).join(',') === 'a,z' &&
+        a1.items.map(x => x.id).join(',') === 'z,a' &&
+        a2.items.map(x => x.id).join(',') === 'b,c',
+      'paginateKeyset handles desc/asc tie timestamps and deleted cursor item cleanly'
+    );
+
+    // PG-U05: mergePostLists preserves older pages when isPartialPage=true & keeps commentsCount
+    const existingPosts = [
+      { id: 'p_new', title: 'New', commentsCount: 7, comments: [], createdAt: '2026-02-02T00:00:00.000Z' },
+      { id: 'p_old_page2', title: 'Old P2', commentsCount: 3, comments: [], createdAt: '2026-01-01T00:00:00.000Z' },
+    ];
+    const incomingPage1 = [
+      { id: 'p_new', title: 'New Updated', commentsCount: 9, comments: [], createdAt: '2026-02-02T00:00:00.000Z' },
+      { id: 'p_brand_new', title: 'Fresh', commentsCount: 4, comments: [], createdAt: '2026-02-03T00:00:00.000Z' },
+    ];
+    const mergedPartial = pu.mergePostLists(existingPosts, incomingPage1, {
+      isAuthoritativeSnapshot: false,
+      isPartialPage: true,
+    });
+    const byId = Object.fromEntries(mergedPartial.map(p => [p.id, p]));
+    record(
+      'PG-U05',
+      mergedPartial.length === 3 &&
+        Boolean(byId.p_old_page2) &&
+        byId.p_new?.commentsCount === 9 &&
+        byId.p_brand_new?.commentsCount === 4,
+      'mergePostLists preserves loaded older pages (isPartialPage) and commentsCount'
+    );
+
+    // PG-U06: dataService exports & Firestore query scoping & review HTTP status return
+    const dsSrc = read('src/services/dataService.ts');
+    const dsFunctions = [
+      'fetchRemotePostsPage',
+      'fetchRemoteProductsPage',
+      'fetchRemoteConversationsPage',
+      'fetchRemoteOrdersPage',
+      'fetchRemoteCommentsPage',
+      'fetchRemoteReviewsPage',
+      'fetchRemoteMessagesPage',
+      'addRemoteProductReview',
+      'getPostMutationEpoch',
+      'getProductMutationEpoch',
+    ];
+    const missingDs = dsFunctions.filter(fn => !dsSrc.includes(`export ${fn.startsWith('get') ? 'function' : 'async function'} ${fn}`));
+    record(
+      'PG-U06',
+      missingDs.length === 0 &&
+        dsSrc.includes("where('userId', '==', params.userId)") &&
+        dsSrc.includes("where('buyerId', '==', userId)") &&
+        dsSrc.includes("where('sellerId', '==', userId)") &&
+        dsSrc.includes('status: res.status'),
+      'dataService exports all pagination/epoch helpers, scopes Firestore queries, and exposes HTTP status',
+      missingDs.length ? `missing=${missingDs.join(',')}` : ''
+    );
+
+    // PG-U07: App.tsx localStorage persistence caps
+    const appSrc = read('src/App.tsx');
+    const capsOk =
+      appSrc.includes('snapshot.slice(0, 60)') &&
+      appSrc.includes('posts.slice(0, 40)') &&
+      appSrc.includes('snapshot.slice(0, 40)') &&
+      appSrc.includes('snapshot.slice(0, 100)') &&
+      appSrc.includes('combined.slice(0, 60)');
+    record(
+      'PG-U07',
+      capsOk,
+      'App.tsx caps localStorage persistence (orders:60, posts/products/convs:40, notifications:100)'
+    );
+
+    // PG-U08: App.tsx polling guards (postsHasMoreRef / productsHasMoreRef) & 4xx rollback wiring
+    const guardOk =
+      appSrc.includes('isAuthoritativeSnapshot: Boolean(isAuthoritative) && !postsHasMoreRef.current') &&
+      appSrc.includes('isPartialPage: postsHasMoreRef.current') &&
+      appSrc.includes('mergeProductLists(prev, updatedProducts, Boolean(isAuthoritative) && !productsHasMoreRef.current)') &&
+      appSrc.includes('serverRevRes.status && serverRevRes.status >= 400 && serverRevRes.status < 500');
+    record(
+      'PG-U08',
+      guardOk,
+      'App.tsx guards posts/products polling when hasMore=true and rolls back review state on explicit 4xx'
+    );
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+  }
+
+  const failed = results.filter(r => !r.ok).length;
+  console.log(`\nPAGINATION UNIT SUMMARY: ${results.length - failed} PASS | ${failed} FAIL`);
+  if (failed > 0) __suiteExit(1);
+}
+
 __runAll('MOCK & UNIT TESTS', [
   ['auth-client-utils', suite_auth_client_utils],
   ['image-unit-and-wiring', suite_image_unit_and_wiring],
   ['unicode-unit-and-spy', suite_unicode_unit_and_spy],
   ['idempotency-unit-and-emulators', suite_idempotency_unit_and_emulators],
-  ['debounce-and-throttle', suite_debounce_and_throttle]
+  ['debounce-and-throttle', suite_debounce_and_throttle],
+  ['pagination-unit', suite_pagination_unit]
 ]);

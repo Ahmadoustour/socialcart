@@ -10,9 +10,11 @@ import {
   onSnapshot,
   arrayUnion,
   runTransaction,
+  query,
+  where,
   Unsubscribe
 } from 'firebase/firestore';
-import { Post, Product, Conversation, Message, Order, User, CartItem } from '../types';
+import { Post, Product, Conversation, Message, Order, User, CartItem, Comment, SellerReview, PaginatedResponse } from '../types';
 
 const inFlightGetJson = new Map<string, Promise<{ ok: boolean; data: any }>>();
 
@@ -65,6 +67,9 @@ export const isFirebaseReady = (): boolean => {
 let postMutationEpoch = 0;
 export function bumpPostMutationEpoch(): number {
   postMutationEpoch += 1;
+  return postMutationEpoch;
+}
+export function getPostMutationEpoch(): number {
   return postMutationEpoch;
 }
 
@@ -381,9 +386,9 @@ export async function syncRemoteAuthorProfile(params: {
 }): Promise<void> {
   bumpPostMutationEpoch();
 
-  if (isFirebaseReady()) {
+  if (isFirebaseReady() && params.userId) {
     try {
-      const snap = await getDocs(collection(db, 'posts'));
+      const snap = await getDocs(query(collection(db, 'posts'), where('userId', '==', params.userId)));
       const cleanNew = (params.newUsername || '').replace(/^@/, '').toLowerCase().trim();
       const updates: Promise<any>[] = [];
       snap.forEach(d => {
@@ -1112,15 +1117,25 @@ export async function fetchRemoteOrders(userId: string, email?: string): Promise
   let firestoreOrders: Order[] = [];
   if (isFirebaseReady()) {
     try {
-      const snap = await getDocs(collection(db, 'orders'));
-      if (!snap.empty) {
-        snap.forEach(d => {
-          const o = d.data() as Order;
-          if (o && o.id && o.buyerId === userId && !o.buyerDeleted) {
-            firestoreOrders.push(o);
-          }
-        });
-      }
+      const [buyerSnap, sellerSnap] = await Promise.all([
+        getDocs(query(collection(db, 'orders'), where('buyerId', '==', userId))),
+        getDocs(query(collection(db, 'orders'), where('sellerId', '==', userId)))
+      ]);
+      const seen = new Set<string>();
+      buyerSnap.forEach(d => {
+        const o = d.data() as Order;
+        if (o && o.id && !o.buyerDeleted && !seen.has(o.id)) {
+          seen.add(o.id);
+          firestoreOrders.push(o);
+        }
+      });
+      sellerSnap.forEach(d => {
+        const o = d.data() as Order;
+        if (o && o.id && !o.sellerDeleted && !seen.has(o.id)) {
+          seen.add(o.id);
+          firestoreOrders.push(o);
+        }
+      });
     } catch (err) {}
   }
 
@@ -1361,3 +1376,227 @@ export async function saveRemoteCart(
     return { ok: false };
   }
 }
+
+// ==========================================
+// 6. CURSOR PAGINATION HELPERS
+// ==========================================
+
+export function getProductMutationEpoch(): number {
+  return productMutationEpoch;
+}
+
+function buildQueryString(params: Record<string, string | number | undefined>): string {
+  const sp = new URLSearchParams();
+  Object.entries(params).forEach(([k, v]) => {
+    if (v !== undefined && String(v).trim() !== '') {
+      sp.set(k, String(v).trim());
+    }
+  });
+  const qs = sp.toString();
+  return qs ? `?${qs}` : '';
+}
+
+function normalizePaginated<T>(data: any, fallbackLimit: number): PaginatedResponse<T> | null {
+  if (!data) return null;
+  if (Array.isArray(data)) {
+    return {
+      items: data as T[],
+      nextCursor: null,
+      hasMore: false,
+      meta: { limit: fallbackLimit, total: data.length }
+    };
+  }
+  if (Array.isArray(data.items)) {
+    return {
+      items: data.items as T[],
+      nextCursor: typeof data.nextCursor === 'string' ? data.nextCursor : null,
+      hasMore: Boolean(data.hasMore),
+      meta: data.meta && typeof data.meta === 'object'
+        ? { limit: fallbackLimit, total: data.items.length, ...data.meta }
+        : { limit: fallbackLimit, total: data.items.length }
+    };
+  }
+  return null;
+}
+
+export async function fetchRemotePostsPage(options: {
+  limit?: number;
+  cursor?: string | null;
+  q?: string;
+  tag?: string;
+  authorId?: string;
+} = {}): Promise<{ page: PaginatedResponse<Post> | null; epoch: number }> {
+  const epoch = postMutationEpoch;
+  const limit = options.limit ?? 20;
+  const qs = buildQueryString({
+    limit,
+    cursor: options.cursor || undefined,
+    q: options.q || undefined,
+    tag: options.tag || undefined,
+    authorId: options.authorId || undefined
+  });
+  try {
+    const { ok, data } = await dedupedGetJson(`/api/posts${qs}`);
+    if (!ok) return { page: null, epoch };
+    const normalized = normalizePaginated<Post>(data, limit);
+    if (!normalized) return { page: null, epoch };
+    normalized.items = normalized.items.filter(p => p && p.id && !deletedPostIds.has(p.id));
+    return { page: normalized, epoch };
+  } catch {
+    return { page: null, epoch };
+  }
+}
+
+export async function fetchRemoteProductsPage(options: {
+  limit?: number;
+  cursor?: string | null;
+  q?: string;
+  category?: string;
+  sortBy?: 'rating' | 'sales' | 'price-asc' | 'price-desc' | 'newest';
+  sellerId?: string;
+} = {}): Promise<{ page: PaginatedResponse<Product> | null; epoch: number }> {
+  const epoch = productMutationEpoch;
+  const limit = options.limit ?? 20;
+  const qs = buildQueryString({
+    limit,
+    cursor: options.cursor || undefined,
+    q: options.q || undefined,
+    category: options.category && options.category !== 'الكل' ? options.category : undefined,
+    sortBy: options.sortBy || undefined,
+    sellerId: options.sellerId || undefined
+  });
+  try {
+    const { ok, data } = await dedupedGetJson(`/api/products${qs}`);
+    if (!ok) return { page: null, epoch };
+    const normalized = normalizePaginated<Product>(data, limit);
+    if (!normalized) return { page: null, epoch };
+    normalized.items = normalized.items
+      .filter(p => p && p.id && !deletedProductIds.has(p.id))
+      .map(p => sanitizeProductReviews(p));
+    return { page: normalized, epoch };
+  } catch {
+    return { page: null, epoch };
+  }
+}
+
+export async function fetchRemoteConversationsPage(options: {
+  limit?: number;
+  cursor?: string | null;
+  type?: 'social' | 'market';
+  q?: string;
+} = {}): Promise<PaginatedResponse<Conversation> | null> {
+  const limit = options.limit ?? 20;
+  const qs = buildQueryString({
+    limit,
+    cursor: options.cursor || undefined,
+    type: options.type || undefined,
+    q: options.q || undefined
+  });
+  try {
+    const { ok, data } = await dedupedGetJson(`/api/conversations${qs}`, { credentials: 'include' });
+    if (!ok) return null;
+    return normalizePaginated<Conversation>(data, limit);
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchRemoteOrdersPage(options: {
+  limit?: number;
+  cursor?: string | null;
+  role?: 'buyer' | 'seller' | 'all';
+} = {}): Promise<PaginatedResponse<Order> | null> {
+  const limit = options.limit ?? 20;
+  const qs = buildQueryString({
+    limit,
+    cursor: options.cursor || undefined,
+    role: options.role || undefined
+  });
+  try {
+    const { ok, data } = await dedupedGetJson(`/api/orders${qs}`, { credentials: 'include' });
+    if (!ok) return null;
+    return normalizePaginated<Order>(data, limit);
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchRemoteCommentsPage(
+  postId: string,
+  options: { limit?: number; cursor?: string | null } = {}
+): Promise<PaginatedResponse<Comment> | null> {
+  if (!postId) return null;
+  const limit = options.limit ?? 20;
+  const qs = buildQueryString({ limit, cursor: options.cursor || undefined });
+  try {
+    const { ok, data } = await dedupedGetJson(`/api/posts/${encodeURIComponent(postId)}/comments${qs}`);
+    if (!ok) return null;
+    return normalizePaginated<Comment>(data, limit);
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchRemoteReviewsPage(
+  productId: string,
+  options: { limit?: number; cursor?: string | null } = {}
+): Promise<PaginatedResponse<SellerReview> | null> {
+  if (!productId) return null;
+  const limit = options.limit ?? 20;
+  const qs = buildQueryString({ limit, cursor: options.cursor || undefined });
+  try {
+    const { ok, data } = await dedupedGetJson(`/api/products/${encodeURIComponent(productId)}/reviews${qs}`);
+    if (!ok) return null;
+    return normalizePaginated<SellerReview>(data, limit);
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchRemoteMessagesPage(
+  conversationId: string,
+  options: { limit?: number; before?: string | null } = {}
+): Promise<PaginatedResponse<Message> | null> {
+  if (!conversationId) return null;
+  const limit = options.limit ?? 30;
+  const qs = buildQueryString({ limit, before: options.before || undefined });
+  try {
+    const { ok, data } = await dedupedGetJson(
+      `/api/conversations/${encodeURIComponent(conversationId)}/messages${qs}`,
+      { credentials: 'include' }
+    );
+    if (!ok) return null;
+    return normalizePaginated<Message>(data, limit);
+  } catch {
+    return null;
+  }
+}
+
+export async function addRemoteProductReview(params: {
+  productId: string;
+  orderId: string;
+  rating: number;
+  comment: string;
+  reviewId?: string;
+}): Promise<{ ok: boolean; status?: number; review?: SellerReview; product?: Product; order?: Order }> {
+  try {
+    const res = await fetch(`/api/products/${encodeURIComponent(params.productId)}/reviews`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        orderId: params.orderId,
+        rating: params.rating,
+        comment: params.comment,
+        reviewId: params.reviewId
+      })
+    });
+    if (!res.ok) return { ok: false, status: res.status };
+    const data = await res.json().catch(() => null);
+    if (!data?.success) return { ok: false, status: res.status };
+    return { ok: true, status: res.status, review: data.review, product: data.product, order: data.order };
+  } catch {
+    return { ok: false };
+  }
+}
+
