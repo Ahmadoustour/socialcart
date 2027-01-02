@@ -100,6 +100,10 @@ const SUPPORTED_STEP_UP_ACTIONS = new Set([
 
 const PUBLIC_BYPASS_PATHS = new Set([
   "/api/auth/login",
+  "/api/auth/google",
+  "/auth/google",
+  "/api/auth/google/status",
+  "/auth/google/status",
   "/api/auth/logout",
   "/api/auth/handshake",
   "/api/auth/check-availability",
@@ -1557,6 +1561,7 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       role,
       isAdmin,
       permissions,
+      googleSub,
       ...safe
     } = user;
     return {
@@ -2898,6 +2903,290 @@ export function registerAuthSecurityRoutes(app: express.Express, deps: AuthSecur
       success: true,
       user: stripSensitiveUserFields(updatedUser),
       ...(securityAlertPreview ? { securityAlertPreview } : {})
+    });
+  });
+
+  // =======================================================
+  // SECTION 2B: Google OAuth Sign-In / Sign-Up (ID Token Verification)
+  // =======================================================
+  function generateUniqueGoogleUsername(users: any[], email: string): string {
+    const localPart = String(email.split("@")[0] || "").toLowerCase();
+    let base = localPart
+      .replace(/[^a-z0-9_.]/g, "_")
+      .replace(/[_.]{2,}/g, "_")
+      .slice(0, 18)
+      .replace(/^[_.]+|[_.]+$/g, "");
+    if (
+      base.length < 3 ||
+      RESERVED_USERNAMES.has(base) ||
+      /^(usr_|usr-|sub_|sub-|sys_)/.test(base)
+    ) {
+      base = "sc_user";
+    }
+    if (!isUsernameOrEmailTaken(users, base).usernameTaken) {
+      return base;
+    }
+    const prefix = base.slice(0, 14).replace(/[_.]+$/g, "") || "sc_user";
+    for (let i = 0; i < 12; i++) {
+      const candidate = `${prefix}_${crypto.randomInt(1000, 9999)}`;
+      if (
+        !RESERVED_USERNAMES.has(candidate) &&
+        !isUsernameOrEmailTaken(users, candidate).usernameTaken
+      ) {
+        return candidate;
+      }
+    }
+    return `member_${crypto.randomBytes(4).toString("hex")}`;
+  }
+
+  app.post(["/api/auth/google", "/auth/google"], async (req, res) => {
+    if (isHoneypotTriggered(req.body)) {
+      return res.status(403).json({ success: false, isBot: true, message: "تم حظر الطلب لاشتباه نشاط آلي." });
+    }
+
+    const googleClientId = String(process.env.GOOGLE_CLIENT_ID || "").trim();
+    if (!googleClientId) {
+      return res.status(503).json({
+        success: false,
+        notConfigured: true,
+        message: "تسجيل الدخول عبر Google غير مفعّل بعد على الخادم. يرجى ضبط GOOGLE_CLIENT_ID."
+      });
+    }
+
+    const ip = getTrustedClientIp(req);
+    const ipLockKey = `google_auth_ip:${ip}`;
+    const ipCheck = checkThrottleKeys([ipLockKey]);
+    if (ipCheck.locked) {
+      res.setHeader("Retry-After", String(ipCheck.retryAfter));
+      return res.status(429).json({
+        success: false,
+        locked: true,
+        rateLimitExceeded: true,
+        retryAfter: ipCheck.retryAfter,
+        message: `تم تجاوز عدد محاولات تسجيل الدخول مؤقتاً. يرجى الانتظار ${ipCheck.retryAfter} ثانية.`
+      });
+    }
+
+    const credential = typeof req.body?.credential === "string" ? req.body.credential.trim() : "";
+    if (!credential || credential.length < 20 || credential.length > 4096 || credential.split(".").length !== 3) {
+      return res.status(400).json({
+        success: false,
+        message: "رمز Google غير صالح أو مفقود."
+      });
+    }
+
+    const computeGoogleLock = (_f: number, lvl: number) => Math.min(300, 15 * Math.pow(2, Math.max(0, lvl - 1)));
+    let tokenPayload: any = null;
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 8000);
+    try {
+      const verifyRes = await fetch(
+        `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(credential)}`,
+        { method: "GET", signal: ac.signal }
+      );
+      if (!verifyRes.ok) {
+        recordThrottleFailureKeys([ipLockKey], 12, computeGoogleLock);
+        return res.status(401).json({
+          success: false,
+          message: "تعذر التحقق من صحة رمز Google. يرجى المحاولة مجدداً."
+        });
+      }
+      tokenPayload = await verifyRes.json().catch(() => null);
+    } catch {
+      return res.status(502).json({
+        success: false,
+        message: "تعذر الاتصال بخدمة التحقق من Google حالياً. يرجى المحاولة بعد لحظات."
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+
+    const aud = typeof tokenPayload?.aud === "string" ? tokenPayload.aud.trim() : "";
+    const iss = typeof tokenPayload?.iss === "string" ? tokenPayload.iss.trim() : "";
+    const expSec = Number(tokenPayload?.exp);
+    const emailVerified = tokenPayload?.email_verified === true || tokenPayload?.email_verified === "true";
+    const googleSub = typeof tokenPayload?.sub === "string" ? tokenPayload.sub.trim() : "";
+    const rawEmail = typeof tokenPayload?.email === "string" ? tokenPayload.email.trim().toLowerCase() : "";
+
+    const validAud = Boolean(aud && timingSafeStringEqual(aud, googleClientId));
+    const validIss = iss === "https://accounts.google.com" || iss === "accounts.google.com";
+    const validExp = Number.isFinite(expSec) && expSec * 1000 > Date.now();
+    const validSub = /^[a-zA-Z0-9._-]{4,128}$/.test(googleSub);
+    const validEmail = Boolean(rawEmail && validateEmailFormat(rawEmail).valid);
+
+    if (!validAud || !validIss || !validExp || !emailVerified || !validSub || !validEmail) {
+      recordThrottleFailureKeys([ipLockKey], 12, computeGoogleLock);
+      return res.status(401).json({
+        success: false,
+        message: "رمز Google غير موثوق أو منتهي الصلاحية أو البريد الإلكتروني غير موثّق."
+      });
+    }
+
+    const canonEmail = canonicalizeEmail(rawEmail);
+    const { fpKey } = getDeviceFingerprint(req);
+    const users = readJsonFile<any[]>(USERS_FILE, []);
+
+    let userIdx = users.findIndex(
+      u => u && !revokedDeletedUserIds.has(u.id) && typeof u.googleSub === "string" && timingSafeStringEqual(u.googleSub, googleSub)
+    );
+    if (userIdx < 0) {
+      userIdx = users.findIndex(
+        u => u && !revokedDeletedUserIds.has(u.id) && u.email && canonicalizeEmail(u.email) === canonEmail
+      );
+    }
+
+    if (userIdx >= 0) {
+      const existing = users[userIdx];
+      // Prevent hijacking if another Google subject tries to claim an already-linked account
+      if (existing.googleSub && !timingSafeStringEqual(existing.googleSub, googleSub)) {
+        return res.status(409).json({
+          success: false,
+          message: "هذا البريد الإلكتروني مرتبط بحساب Google آخر."
+        });
+      }
+
+      if (existing.twoFactorEnabled && existing.twoFactorSecret) {
+        const twoFactorLockKey = `login_acct:${canonEmail}`;
+        const twoFactorCheck = checkThrottleKeys([twoFactorLockKey]);
+        if (twoFactorCheck.locked) {
+          res.setHeader("Retry-After", String(twoFactorCheck.retryAfter));
+          return res.status(429).json({
+            success: false,
+            locked: true,
+            requires2FA: true,
+            retryAfter: twoFactorCheck.retryAfter,
+            message: `تم قفل التحقق مؤقتاً. يرجى الانتظار ${twoFactorCheck.retryAfter} ثانية.`
+          });
+        }
+        const rawCode = String(req.body?.totpCode || req.body?.backupCode || "").trim();
+        if (!rawCode) {
+          return res.status(401).json({
+            success: false,
+            requires2FA: true,
+            userId: existing.id,
+            message: "يرجى إدخال رمز التحقق الثنائي (2FA) أو رمز استرداد لإكمال الدخول."
+          });
+        }
+        const totpRes = verifyTotpWithWindow(existing.twoFactorSecret, rawCode, existing.lastUsedTotpStep);
+        let usedBackup = false;
+        let nextBackupHashes: string[] | null = null;
+        if (!totpRes.valid) {
+          const bRes = tryConsumeBackupCode(existing, rawCode);
+          if (bRes.valid) {
+            usedBackup = true;
+            nextBackupHashes = bRes.remainingHashes;
+          } else {
+            const failState = recordThrottleFailureKeys([twoFactorLockKey], THROTTLE_MAX_FAILURES, computeGoogleLock);
+            if (failState.locked) res.setHeader("Retry-After", String(failState.retryAfter));
+            return res.status(failState.locked ? 429 : 401).json({
+              success: false,
+              requires2FA: true,
+              locked: failState.locked,
+              retryAfter: failState.retryAfter || 0,
+              invalidOtp: true,
+              message: totpRes.replayed ? "تم استخدام هذا الرمز مسبقاً، انتظر رمزاً جديداً." : "رمز التحقق الثنائي غير صحيح."
+            });
+          }
+        }
+        clearThrottleKeys([twoFactorLockKey]);
+        users[userIdx] = {
+          ...existing,
+          lastUsedTotpStep: usedBackup ? existing.lastUsedTotpStep : totpRes.matchedStep,
+          twoFactorBackupCodes: usedBackup && nextBackupHashes !== null ? nextBackupHashes : existing.twoFactorBackupCodes
+        };
+      }
+
+      const currentUser = users[userIdx];
+      const knownDevices =
+        currentUser.knownDevices && typeof currentUser.knownDevices === "object"
+          ? { ...currentUser.knownDevices }
+          : {};
+      let dirty = false;
+      const updatedUser: any = { ...currentUser };
+      if (!updatedUser.googleSub) {
+        updatedUser.googleSub = googleSub;
+        dirty = true;
+      }
+      if (!currentUser.isEmailVerified && !currentUser.googleSub) {
+        // Prevent pre-account takeover: clear unverified password & invalidate prior sessions
+        updatedUser.password = "";
+        updatedUser.hasPassword = false;
+        updatedUser.passwordHistory = [];
+        revokeAllSessionsForUser(currentUser.id);
+        dirty = true;
+      }
+      if (!updatedUser.isEmailVerified) {
+        updatedUser.isEmailVerified = true;
+        dirty = true;
+      }
+      if (!knownDevices[fpKey]) {
+        knownDevices[fpKey] = Date.now();
+        updatedUser.knownDevices = knownDevices;
+        dirty = true;
+      }
+      if (dirty || (existing.twoFactorEnabled && existing.twoFactorSecret)) {
+        users[userIdx] = updatedUser;
+        writeJsonFile(USERS_FILE, users);
+      }
+      deleteRetiredEmail(canonEmail);
+      clearThrottleKeys([ipLockKey]);
+      persistSecurityState();
+      issueSession(req, res, updatedUser.id, users);
+      return res.json({
+        success: true,
+        isNewUser: false,
+        user: stripSensitiveUserFields(updatedUser)
+      });
+    }
+
+    // Create a brand-new verified Google-linked user account
+    deleteRetiredEmail(canonEmail);
+    clearThrottleKeys([ipLockKey]);
+
+    const rawName = typeof tokenPayload?.name === "string"
+      ? tokenPayload.name.replace(/[\u0000-\u001F\u007F]/g, "").trim()
+      : "";
+    const safeDisplayName = rawName.slice(0, 60) || rawEmail.split("@")[0].slice(0, 32) || "عضو سوشيال كارت";
+    const rawPic = typeof tokenPayload?.picture === "string" ? tokenPayload.picture.trim() : "";
+    const safeAvatar = /^https:\/\/([a-z0-9-]+\.)*googleusercontent\.com\//i.test(rawPic)
+      ? rawPic
+      : "https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80";
+    const safeUsername = generateUniqueGoogleUsername(users, rawEmail);
+
+    const newUser = {
+      id: `usr_${crypto.randomUUID()}`,
+      username: safeUsername,
+      displayName: safeDisplayName,
+      email: rawEmail,
+      avatar: safeAvatar,
+      bio: "عضو جديد في منصة سوشيال كارت.",
+      joinedDate: "سبتمبر 2026",
+      isVerifiedSeller: false,
+      sellerRating: 0,
+      sellerReviewsCount: 0,
+      totalSales: 0,
+      trustScore: 100,
+      password: "",
+      hasPassword: false,
+      authProvider: "google",
+      googleSub,
+      passwordHistory: [],
+      passwordChangeEvents: [],
+      originDevice: fpKey,
+      knownDevices: { [fpKey]: Date.now() },
+      isEmailVerified: true,
+      twoFactorEnabled: false,
+      createdAt: new Date().toISOString()
+    };
+
+    users.push(newUser);
+    writeJsonFile(USERS_FILE, users);
+    persistSecurityState(true);
+    issueSession(req, res, newUser.id, users);
+    return res.status(201).json({
+      success: true,
+      isNewUser: true,
+      user: stripSensitiveUserFields(newUser)
     });
   });
 

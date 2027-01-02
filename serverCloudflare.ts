@@ -387,6 +387,14 @@ export function scheduleCloudflareKvMirror(filePath: string, serialized: string)
   const existing = pendingMirrors.get(kvKey);
   if (existing) clearTimeout(existing);
 
+  if (process.env.VERCEL) {
+    pendingMirrors.delete(kvKey);
+    cfKvPut(kvKey, serialized).catch((err) => {
+      console.warn(`Cloudflare KV mirror warning (${baseName}):`, err?.message || err);
+    });
+    return;
+  }
+
   const timer = setTimeout(() => {
     pendingMirrors.delete(kvKey);
     cfKvPut(kvKey, serialized).catch((err) => {

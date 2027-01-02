@@ -25,6 +25,37 @@ interface AuthModalProps {
   registeredEmails?: string[];
 }
 
+interface GoogleAccountsId {
+  initialize: (config: {
+    client_id: string;
+    callback: (response: { credential?: string }) => void;
+    ux_mode?: 'popup' | 'redirect';
+    auto_select?: boolean;
+    cancel_on_tap_outside?: boolean;
+  }) => void;
+  renderButton: (
+    parent: HTMLElement,
+    options: {
+      theme?: 'outline' | 'filled_blue' | 'filled_black';
+      size?: 'large' | 'medium' | 'small';
+      text?: 'signin_with' | 'signup_with' | 'continue_with' | 'signin';
+      shape?: 'rectangular' | 'pill' | 'circle' | 'square';
+      width?: number;
+      locale?: string;
+    }
+  ) => void;
+}
+
+declare global {
+  interface Window {
+    google?: {
+      accounts?: {
+        id?: GoogleAccountsId;
+      };
+    };
+  }
+}
+
 export const AuthModal: React.FC<AuthModalProps> = ({
   isOpen,
   onClose,
@@ -62,8 +93,19 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [handshakeToken, setHandshakeToken] = useState<string | null>(null);
   const isSubmittingRef = useRef(false);
   const googleSignInRef = useRef(false);
+  const googleBtnRef = useRef<HTMLDivElement | null>(null);
+  const handleGoogleCredentialRef = useRef<(credential: string, totpOverride?: string) => Promise<void>>(async () => {});
   const handshakeCacheRef = useRef<{ token: string; fetchedAt: number } | null>(null);
   const availabilityCacheRef = useRef<Map<string, boolean>>(new Map());
+  const [googleConfig, setGoogleConfig] = useState<{ loaded: boolean; configured: boolean; clientId: string | null }>({
+    loaded: false,
+    configured: false,
+    clientId: null
+  });
+  const [googleScriptReady, setGoogleScriptReady] = useState(false);
+  const [googleScriptFailed, setGoogleScriptFailed] = useState(false);
+  const [pendingGoogleCredential, setPendingGoogleCredential] = useState<string | null>(null);
+  const [googleTotpCode, setGoogleTotpCode] = useState('');
 
   // OTP-verified registration state
   const [regStep, setRegStep] = useState<'form' | 'otp'>('form');
@@ -151,8 +193,115 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setResetTotpCode('');
       setResetRequires2FA(false);
       setResetDevCode(null);
+      setPendingGoogleCredential(null);
+      setGoogleTotpCode('');
     }
   }, [isOpen, initialMode]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    fetch('/api/auth/google/status', { credentials: 'include' })
+      .then(async (res) => {
+        const data = res.ok ? await res.json().catch(() => null) : null;
+        if (cancelled) return;
+        const configured = Boolean(data?.configured && typeof data?.clientId === 'string' && data.clientId.trim());
+        const clientId = configured ? String(data.clientId).trim() : null;
+        setGoogleConfig({ loaded: true, configured, clientId });
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setGoogleConfig({ loaded: true, configured: false, clientId: null });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen || !googleConfig.configured || !googleConfig.clientId) return;
+    if (window.google?.accounts?.id) {
+      setGoogleScriptReady(true);
+      setGoogleScriptFailed(false);
+      return;
+    }
+    const existingScript = document.querySelector<HTMLScriptElement>('script[src="https://accounts.google.com/gsi/client"]');
+    const handleLoad = () => {
+      setGoogleScriptReady(Boolean(window.google?.accounts?.id));
+      setGoogleScriptFailed(!window.google?.accounts?.id);
+    };
+    const handleError = () => {
+      setGoogleScriptReady(false);
+      setGoogleScriptFailed(true);
+    };
+    if (existingScript) {
+      existingScript.addEventListener('load', handleLoad);
+      existingScript.addEventListener('error', handleError);
+      return () => {
+        existingScript.removeEventListener('load', handleLoad);
+        existingScript.removeEventListener('error', handleError);
+      };
+    }
+    const script = document.createElement('script');
+    script.src = 'https://accounts.google.com/gsi/client';
+    script.async = true;
+    script.defer = true;
+    script.addEventListener('load', handleLoad);
+    script.addEventListener('error', handleError);
+    document.head.appendChild(script);
+    return () => {
+      script.removeEventListener('load', handleLoad);
+      script.removeEventListener('error', handleError);
+    };
+  }, [isOpen, googleConfig.configured, googleConfig.clientId]);
+
+  const googleInitializedClientIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!googleConfig.configured || !googleConfig.clientId || !googleScriptReady) return;
+    const gsi = window.google?.accounts?.id;
+    if (!gsi) return;
+    if (googleInitializedClientIdRef.current === googleConfig.clientId) return;
+    try {
+      gsi.initialize({
+        client_id: googleConfig.clientId,
+        ux_mode: 'popup',
+        auto_select: false,
+        cancel_on_tap_outside: true,
+        callback: (response) => {
+          if (response?.credential) {
+            void handleGoogleCredentialRef.current(response.credential);
+          } else {
+            setErrorMsg('لم يتم استلام رمز التحقق من Google. يرجى المحاولة مجدداً.');
+          }
+        }
+      });
+      googleInitializedClientIdRef.current = googleConfig.clientId;
+    } catch {
+      setGoogleScriptFailed(true);
+    }
+  }, [googleConfig.configured, googleConfig.clientId, googleScriptReady]);
+
+  useEffect(() => {
+    if (!isOpen || pendingGoogleCredential || !googleConfig.configured || !googleConfig.clientId || !googleScriptReady || googleScriptFailed) return;
+    const container = googleBtnRef.current;
+    const gsi = window.google?.accounts?.id;
+    if (!container || !gsi) return;
+    try {
+      container.innerHTML = '';
+      gsi.renderButton(container, {
+        theme: 'outline',
+        size: 'large',
+        shape: 'rectangular',
+        width: Math.min(340, Math.max(240, container.parentElement?.clientWidth || 320)),
+        text: mode === 'register' ? 'signup_with' : 'signin_with',
+        locale: 'ar'
+      });
+    } catch {
+      setGoogleScriptFailed(true);
+    }
+  }, [isOpen, mode, pendingGoogleCredential, googleConfig.configured, googleConfig.clientId, googleScriptReady, googleScriptFailed]);
 
   useEffect(() => {
     if (!isOpen || mode !== 'register') return;
@@ -389,24 +538,121 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
   };
 
-  const handleGoogleSignIn = async () => {
+  const handleGoogleCredential = async (credential: string, totpOverride?: string) => {
     if (googleSignInRef.current || isSubmittingRef.current) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setErrorMsg('لا يوجد اتصال بالإنترنت حالياً. يرجى الاتصال بالشبكة للمتابعة.');
+      return;
+    }
     googleSignInRef.current = true;
+    setIsSubmitting(true);
     setErrorMsg(null);
     setSuccessMsg(null);
     try {
-      const res = await fetch('/api/auth/google/status', { credentials: 'include' });
-      const data = res.ok ? await res.json().catch(() => null) : null;
-      if (!data?.configured) {
-        setErrorMsg('تم إيقاف Firebase والانتقال إلى Cloudflare. لتفعيل تسجيل الدخول عبر Google مباشرة يرجى ضبط GOOGLE_CLIENT_ID في إعدادات الخادم.');
+      const payload: Record<string, string> = {
+        credential,
+        fax_number: honeypot
+      };
+      const code = (totpOverride ?? '').trim();
+      if (code) payload.totpCode = code;
+
+      const { response: res, isGatewayHtmlError, userMessage } = await fetchWith502Retry('/api/auth/google', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify(payload)
+      });
+      if (isGatewayHtmlError) {
+        setErrorMsg(userMessage || 'الخدمة غير متاحة مؤقتاً. يرجى المحاولة بعد لحظات.');
         return;
       }
-      setErrorMsg('إعداد GOOGLE_CLIENT_ID جاهز على الخادم؛ يرجى إكمال ربط مسار التحقق من رمز Google OAuth في الخطوة التالية.');
+      const data = await res.json().catch(() => ({}));
+
+      if (data?.requires2FA) {
+        setPendingGoogleCredential(credential);
+        setErrorMsg(data?.message || 'يرجى إدخال رمز التحقق الثنائي (2FA) أو رمز الاسترداد لإكمال الدخول عبر Google.');
+        return;
+      }
+
+      if (!res.ok || !data?.user) {
+        if (res.status === 401 || res.status === 409) {
+          setPendingGoogleCredential(null);
+          setGoogleTotpCode('');
+        }
+        setErrorMsg(data?.message || 'تعذر تسجيل الدخول عبر Google. يرجى المحاولة مرة أخرى.');
+        return;
+      }
+
+      const { password: _ignorePw, ...safeUser } = data.user as User;
+      try {
+        localStorage.removeItem('socialcart_user');
+        localStorage.setItem('socialcart_user', JSON.stringify(safeUser));
+        localStorage.setItem('socialcart_logged_in', 'true');
+        const savedUsersStr = localStorage.getItem('socialcart_registered_users');
+        const savedUsers: User[] = savedUsersStr ? JSON.parse(savedUsersStr) : [];
+        const matchIdx = savedUsers.findIndex(
+          u => u.id === safeUser.id || (u.email && safeUser.email && canonicalizeEmail(u.email) === canonicalizeEmail(safeUser.email))
+        );
+        const cleanUsers = savedUsers.map(u => {
+          const { password: _p, ...rest } = u;
+          return rest;
+        });
+        if (matchIdx >= 0) {
+          cleanUsers[matchIdx] = { ...cleanUsers[matchIdx], ...safeUser };
+        } else {
+          cleanUsers.push(safeUser);
+        }
+        localStorage.setItem('socialcart_registered_users', JSON.stringify(cleanUsers));
+      } catch {}
+
+      CooldownStorage.resetFailedUsernameAttempts('reg_lookup');
+      setAntiSpamRemaining(0);
+      setPendingGoogleCredential(null);
+      setGoogleTotpCode('');
+      setRequiresLogin2FA(false);
+      setLoginTotpCode('');
+      setSuccessMsg(
+        data?.isNewUser
+          ? `مرحباً بك يا ${safeUser.displayName}! تم إنشاء حسابك عبر Google بنجاح 🛡️`
+          : `أهلاً بك مجدداً يا ${safeUser.displayName}! تم تسجيل الدخول عبر Google بنجاح 🛡️`
+      );
+      setTimeout(() => {
+        onLoginSuccess(safeUser);
+        onClose();
+        setSuccessMsg(null);
+      }, 300);
     } catch {
-      setErrorMsg('تعذر التحقق من إعدادات تسجيل الدخول عبر Google حالياً.');
+      setErrorMsg('تعذر الاتصال بالخادم للتحقق من حساب Google. يرجى المحاولة مرة أخرى.');
     } finally {
+      setIsSubmitting(false);
       googleSignInRef.current = false;
     }
+  };
+  handleGoogleCredentialRef.current = handleGoogleCredential;
+
+  const handleGoogleSignIn = async () => {
+    if (googleSignInRef.current || isSubmittingRef.current) return;
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    if (!googleConfig.configured) {
+      setErrorMsg('لتفعيل تسجيل الدخول عبر Google يرجى إضافة GOOGLE_CLIENT_ID في إعدادات الخادم (Vercel أو Secrets).');
+      return;
+    }
+    if (googleScriptFailed) {
+      setErrorMsg('تعذر تحميل أداة تسجيل الدخول من Google. تأكد من الاتصال بالإنترنت وعدم حجب accounts.google.com.');
+      return;
+    }
+    setErrorMsg('جارٍ تجهيز زر Google... يرجى الانتظار ثانية ثم المحاولة.');
+  };
+
+  const handleGoogle2FASubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pendingGoogleCredential) return;
+    if (!googleTotpCode.trim()) {
+      setErrorMsg('يرجى إدخال رمز التحقق الثنائي (6 أرقام) أو رمز الاسترداد.');
+      return;
+    }
+    await handleGoogleCredential(pendingGoogleCredential, googleTotpCode.trim());
   };
 
   const handleForgotPassword = () => {
@@ -911,6 +1157,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               setIsRobotVerified(false);
               setBotToken(null);
               setRegStep('form');
+              setPendingGoogleCredential(null);
+              setGoogleTotpCode('');
             }}
             className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all flex items-center justify-center gap-1.5 ${
               mode === 'login'
@@ -929,6 +1177,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               setIsRobotVerified(false);
               setBotToken(null);
               setRegStep('form');
+              setPendingGoogleCredential(null);
+              setGoogleTotpCode('');
             }}
             className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all flex items-center justify-center gap-1.5 ${
               mode === 'register'
@@ -956,6 +1206,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   setLoginIdentifier(regEmail || regUsername);
                   setLoginPassword('');
                   setErrorMsg(null);
+                  setPendingGoogleCredential(null);
+                  setGoogleTotpCode('');
                 }}
                 className="w-full py-2 px-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition flex items-center justify-center gap-1.5 shadow-sm cursor-pointer"
               >
@@ -973,21 +1225,61 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           </div>
         )}
 
-        {/* Google OAuth Button (Cloudflare / Server Auth) */}
+        {/* Google OAuth Button (Cloudflare / Server Auth via Google Identity Services) */}
         <div className="mb-4">
-          <button
-            type="button"
-            onClick={handleGoogleSignIn}
-            className="w-full py-2.5 px-4 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold text-xs rounded-xl shadow-xs transition flex items-center justify-center gap-2 cursor-pointer"
-          >
-            <svg className="w-4 h-4" viewBox="0 0 24 24">
-              <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
-              <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
-              <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"/>
-              <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"/>
-            </svg>
-            <span>تسجيل الدخول عبر Google</span>
-          </button>
+          {pendingGoogleCredential ? (
+            <form onSubmit={handleGoogle2FASubmit} className="space-y-2.5 p-3.5 bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-900 rounded-2xl">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-indigo-800 dark:text-indigo-200">التحقق الثنائي لحساب Google</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingGoogleCredential(null);
+                    setGoogleTotpCode('');
+                    setErrorMsg(null);
+                  }}
+                  className="text-[11px] text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"
+                >
+                  إلغاء
+                </button>
+              </div>
+              <input
+                type="text"
+                dir="ltr"
+                value={googleTotpCode}
+                onChange={e => setGoogleTotpCode(e.target.value)}
+                placeholder="رمز 2FA أو رمز استرداد"
+                className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800 text-center font-mono text-xs text-slate-900 dark:text-white focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                autoFocus
+              />
+              <button
+                type="submit"
+                disabled={isSubmitting}
+                className="w-full py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl transition disabled:opacity-60 cursor-pointer"
+              >
+                {isSubmitting ? 'جارٍ التحقق...' : 'تأكيد الدخول عبر Google'}
+              </button>
+            </form>
+          ) : googleConfig.configured && googleScriptReady && !googleScriptFailed ? (
+            <div className="flex justify-center min-h-[42px]" data-testid="google-signin-container">
+              <div ref={googleBtnRef} className="flex justify-center" />
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={handleGoogleSignIn}
+              disabled={isSubmitting}
+              className="w-full py-2.5 px-4 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold text-xs rounded-xl shadow-xs transition flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+            >
+              <svg className="w-4 h-4" viewBox="0 0 24 24">
+                <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
+                <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
+                <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"/>
+                <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"/>
+              </svg>
+              <span>{mode === 'register' ? 'إنشاء حساب عبر Google' : 'تسجيل الدخول عبر Google'}</span>
+            </button>
+          )}
           
           <div className="flex items-center my-3">
             <div className="flex-1 border-t border-slate-200 dark:border-slate-800"></div>

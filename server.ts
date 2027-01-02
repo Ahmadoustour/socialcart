@@ -267,7 +267,7 @@ app.use((req, res, next) => {
   } else if (process.env.NODE_ENV === "production") {
     res.setHeader(
       "Content-Security-Policy",
-      "default-src 'self'; script-src 'self' https://challenges.cloudflare.com https://accounts.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' https: data: blob:; media-src 'self' https: data: blob:; connect-src 'self' https: wss:; frame-src 'self' https://challenges.cloudflare.com https://accounts.google.com https://js.stripe.com; object-src 'none'; base-uri 'self'"
+      "default-src 'self'; script-src 'self' https://challenges.cloudflare.com https://accounts.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://accounts.google.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' https: data: blob:; media-src 'self' https: data: blob:; connect-src 'self' https: wss:; frame-src 'self' https://challenges.cloudflare.com https://accounts.google.com https://js.stripe.com; object-src 'none'; base-uri 'self'"
     );
   } else {
     // Dev HTML: still emit strict CSP header while keeping Turnstile origin explicit
@@ -623,6 +623,24 @@ try {
   console.warn("Notice: Persistent data directory initialization bypassed:", dirErr);
 }
 initCloudflareAdapter({ dataDir: DATA_DIR });
+
+let vercelCloudflareBootstrapPromise: Promise<void> | null = null;
+if (isVercel) {
+  app.use(["/api", "/auth"], (_req, _res, next) => {
+    if (!isCloudflareConfigured()) return next();
+    if (!vercelCloudflareBootstrapPromise) {
+      vercelCloudflareBootstrapPromise = Promise.all([
+        hydrateFilesFromCloudflareKv(DATA_DIR).catch((err) => {
+          console.warn("Cloudflare KV cold-start hydration notice:", err?.message || err);
+        }),
+        initCloudflareD1Schema().catch((err) => {
+          console.warn("Cloudflare D1 cold-start schema notice:", err?.message || err);
+        })
+      ]).then(() => undefined);
+    }
+    vercelCloudflareBootstrapPromise.then(() => next(), () => next());
+  });
+}
 
 const POSTS_FILE = path.join(DATA_DIR, "posts.json");
 const PRODUCTS_FILE = path.join(DATA_DIR, "products.json");
