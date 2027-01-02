@@ -3195,7 +3195,7 @@ async function suite_unicode_unit_and_spy(__suiteExit) {
         }
         chk('validateUsernameFormat accepts valid ASCII', validateUsernameFormat('Ahmad_99.ok').valid && validateUsernameFormat('user123').valid);
     
-        // Fallback Google/Firebase username generator logic (matches App.tsx / AuthModal.tsx)
+        // Fallback Google OAuth username generator logic (matches serverAuthSecurity.ts)
         const genFallback = (displayName: string, uid: string) => {
           const cleaned = displayName
             .normalize('NFKC')
@@ -4549,135 +4549,121 @@ async function suite_idempotency_unit_and_emulators(__suiteExit) {
             `ok=${mOk1.status}(${mOk1.json?.deliveryStatus})/${mOk2.status} okCalls=${okCalls.length} fail=${mFail1.status}(${mFail1.json?.deliveryStatus})/${mFail2.status} failCalls=${failCalls.length}`);
         }
     
-        // A23: Real src/services/dataService.ts Firestore runTransaction tests via esbuild virtual stubs
-        const storePlugin = {
-          name: 'firestore-emu-stub',
-          setup(build) {
-            build.onResolve({ filter: /^firebase\/firestore$/ }, () => ({ path: 'virtual:firestore', namespace: 'emu' }));
-            build.onResolve({ filter: /^\.\.\/lib\/firebase$/ }, () => ({ path: 'virtual:firebase', namespace: 'emu' }));
-            build.onLoad({ filter: /^virtual:firebase$/, namespace: 'emu' }, () => ({
-              contents: `export const db = globalThis.__EMU_DB;`,
-              loader: 'js'
-            }));
-            build.onLoad({ filter: /^virtual:firestore$/, namespace: 'emu' }, () => ({
-              contents: `
-                const store = () => globalThis.__EMU_STORE;
-                const clone = (v) => v === undefined ? undefined : JSON.parse(JSON.stringify(v));
-                export const collection = (_db, col) => ({ col });
-                export const doc = (_db, col, id) => ({ path: col + '/' + id });
-                export const getDocs = async () => ({ docs: [] });
-                export const getDoc = async (ref) => {
-                  const d = store().docs.get(ref.path);
-                  return { exists: () => Boolean(d), data: () => clone(d) };
-                };
-                export const setDoc = async (ref, data) => { store().docs.set(ref.path, clone(data)); };
-                export const updateDoc = async (ref, patch) => {
-                  const prev = store().docs.get(ref.path) || {};
-                  store().docs.set(ref.path, { ...clone(prev), ...clone(patch) });
-                };
-                export const deleteDoc = async (ref) => { store().docs.delete(ref.path); };
-                export const query = (x) => x;
-                export const where = () => ({});
-                export const onSnapshot = () => () => {};
-                export const arrayUnion = (...items) => ({ __arrayUnion: items });
-                export const runTransaction = async (_db, fn) => {
-                  store().txCount += 1;
-                  const pending = [];
-                  const tx = {
-                    get: async (ref) => {
-                      const d = store().docs.get(ref.path);
-                      return { exists: () => Boolean(d), data: () => clone(d) };
-                    },
-                    set: (ref, data) => { pending.push({ op: 'set', path: ref.path, data: clone(data) }); },
-                    update: (ref, patch) => { pending.push({ op: 'update', path: ref.path, patch: clone(patch) }); }
-                  };
-                  const res = await fn(tx);
-                  for (const w of pending) {
-                    store().txWrites += 1;
-                    if (w.op === 'set') store().docs.set(w.path, w.data);
-                    else store().docs.set(w.path, { ...(store().docs.get(w.path) || {}), ...w.patch });
-                  }
-                  return res;
-                };
-              `,
-              loader: 'js'
-            }));
-          }
-        };
-    
+        // A23: Real src/services/dataService.ts Cloudflare status & REST API contract tests
         await esbuildBuild({
           entryPoints: [path.join(ROOT, 'src/services/dataService.ts')],
           bundle: true,
           format: 'esm',
           platform: 'node',
           outfile: fbBundlePath,
-          plugins: [storePlugin],
-          define: {
-            'import.meta.env.VITE_FIREBASE_API_KEY': JSON.stringify('AIzaSyEmuTestKey00000000000000000000')
-          },
           logLevel: 'silent'
         });
-    
+
         const origFetch = globalThis.fetch;
         const origWindow = globalThis.window;
-        globalThis.__EMU_DB = { __emu: true };
-        globalThis.__EMU_STORE = { docs: new Map(), txCount: 0, txWrites: 0 };
+        const apiCalls = [];
+        const emuState = {
+          comments: new Map([['p1', [{ id: 'c1', text: 'hi' }, { id: 'c2', text: 'keep' }]]]),
+          convs: new Map([
+            ['cv1', { id: 'cv1', messages: [], unreadCountBy: {}, unreadCountById: {} }],
+            ['cv_del', { id: 'cv_del', creatorDeleted: true, messages: [], unreadCountBy: { u2: 1 }, unreadCountById: { u2: 1 } }]
+          ])
+        };
         globalThis.window = { dispatchEvent: () => true, addEventListener: () => {}, removeEventListener: () => {} };
-        globalThis.fetch = async () => new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
-    
+        globalThis.fetch = async (url, init = {}) => {
+          const u = String(url);
+          const method = String(init.method || 'GET').toUpperCase();
+          apiCalls.push({ url: u, method, credentials: init.credentials || '' });
+
+          if (u === '/api/cloudflare/status' && method === 'GET') {
+            return new Response(JSON.stringify({
+              provider: 'cloudflare',
+              configured: true,
+              kvEnabled: true,
+              d1Enabled: true,
+              mode: 'cloudflare',
+              firebaseRetired: true
+            }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+          }
+
+          if (u.startsWith('/api/posts/p1/comments/c1') && method === 'DELETE') {
+            const list = emuState.comments.get('p1') || [];
+            const exists = list.some(c => c.id === 'c1');
+            emuState.comments.set('p1', list.filter(c => c.id !== 'c1'));
+            return new Response(JSON.stringify({ ok: exists }), { status: exists ? 200 : 404, headers: { 'Content-Type': 'application/json' } });
+          }
+
+          if (u === '/api/conversations/cv1/messages' && method === 'POST') {
+            const body = JSON.parse(String(init.body || '{}'));
+            const cv = emuState.convs.get('cv1');
+            if (body.message && !cv.messages.some(m => m.id === body.message.id)) {
+              cv.messages.push(body.message);
+            }
+            if (body.unreadCountById) cv.unreadCountById = { ...cv.unreadCountById, ...body.unreadCountById };
+            return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+          }
+
+          if (u === '/api/conversations/cv_del/messages' && method === 'POST') {
+            return new Response(JSON.stringify({ error: 'CONVERSATION_PARTICIPANT_DELETED' }), { status: 403, headers: { 'Content-Type': 'application/json' } });
+          }
+
+          if (u === '/api/conversations/cv1/read' && method === 'PUT') {
+            const body = JSON.parse(String(init.body || '{}'));
+            const cv = emuState.convs.get('cv1');
+            if (body.userId) cv.unreadCountById[body.userId] = 0;
+            return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+          }
+
+          if (u === '/api/conversations/cv1/unread' && method === 'PUT') {
+            const body = JSON.parse(String(init.body || '{}'));
+            const cv = emuState.convs.get('cv1');
+            if (body.userId) cv.unreadCountById[body.userId] = body.unreadCount;
+            return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+          }
+
+          return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        };
+
         try {
           const ds = await import(`file://${fbBundlePath}?t=${Date.now()}`);
-          const emuStore = globalThis.__EMU_STORE;
-    
-          // 1. deleteRemoteComment idempotency
-          emuStore.docs.set('posts/p1', { id: 'p1', comments: [{ id: 'c1', text: 'hi' }, { id: 'c2', text: 'keep' }] });
-          const w0 = emuStore.txWrites;
-          await ds.deleteRemoteComment('p1', 'c1', { userId: 'u1', username: 'u1' });
-          const w1 = emuStore.txWrites;
-          await ds.deleteRemoteComment('p1', 'c1', { userId: 'u1', username: 'u1' });
-          const w2 = emuStore.txWrites;
-          const postAfterDel = emuStore.docs.get('posts/p1');
-          const delOk = postAfterDel.comments.length === 1 && postAfterDel.comments[0].id === 'c2' && w1 === w0 + 1 && w2 === w1;
-    
-          // 2. sendRemoteMessage dedup + deleted-participant 403 block
-          emuStore.docs.set('conversations/cv1', { id: 'cv1', messages: [], unreadCountBy: {}, unreadCountById: {} });
+
+          // 1. Cloudflare public status hydration
+          const cfStatus = await ds.fetchCloudflareStatus();
+          const cfReadyOk = cfStatus.provider === 'cloudflare' && cfStatus.firebaseRetired === true && ds.isCloudflareReady() === true;
+
+          // 2. deleteRemoteComment sends DELETE with credentials & requester params
+          const del1 = await ds.deleteRemoteComment('p1', 'c1', { userId: 'u1', username: 'u1' });
+          const del2 = await ds.deleteRemoteComment('p1', 'c1', { userId: 'u1', username: 'u1' });
+          const delCall = apiCalls.find(c => c.method === 'DELETE' && c.url.includes('/api/posts/p1/comments/c1'));
+          const delOk = del1 === true && del2 === false &&
+            (emuState.comments.get('p1') || []).length === 1 &&
+            Boolean(delCall && delCall.credentials === 'include' && delCall.url.includes('requesterUserId=u1'));
+
+          // 3. sendRemoteMessage posts with credentials, deduplicates, and exposes HTTP 403
           const msg = { id: 'm1', senderId: 'u1', text: 'hello', createdAt: new Date().toISOString(), readBy: [], readByIds: [] };
-          const wm0 = emuStore.txWrites;
           const sm1 = await ds.sendRemoteMessage('cv1', msg, { u2: 1 }, undefined, { u2: 1 });
-          const wm1 = emuStore.txWrites;
           const sm2 = await ds.sendRemoteMessage('cv1', msg, { u2: 2 }, undefined, { u2: 2 });
-          const wm2 = emuStore.txWrites;
-          emuStore.docs.set('conversations/cv_del', { id: 'cv_del', creatorDeleted: true, messages: [], unreadCountBy: { u2: 1 }, unreadCountById: { u2: 1 } });
           const smBlocked = await ds.sendRemoteMessage('cv_del', { ...msg, id: 'm2' }, { u2: 2 }, undefined, { u2: 2 });
-          const cv1After = emuStore.docs.get('conversations/cv1');
-          const sendOk = sm1.ok && sm2.ok && cv1After.messages.length === 1 && wm1 === wm0 + 1 && wm2 === wm1 &&
-            smBlocked.ok === false && smBlocked.status === 403 && smBlocked.error === 'CONVERSATION_PARTICIPANT_DELETED';
-    
-          // 3. markRemoteConversationRead idempotency
-          const wr0 = emuStore.txWrites;
+          const sendCall = apiCalls.find(c => c.method === 'POST' && c.url === '/api/conversations/cv1/messages');
+          const sendOk = sm1.ok === true && sm2.ok === true &&
+            emuState.convs.get('cv1').messages.length === 1 &&
+            smBlocked.ok === false && smBlocked.status === 403 &&
+            Boolean(sendCall && sendCall.credentials === 'include');
+
+          // 4. markRemoteConversationRead / markRemoteConversationUnread use PUT with credentials
           await ds.markRemoteConversationRead('cv1', 'u2', 'u2');
-          const wr1 = emuStore.txWrites;
-          await ds.markRemoteConversationRead('cv1', 'u2', 'u2');
-          const wr2 = emuStore.txWrites;
-          const cv1Read = emuStore.docs.get('conversations/cv1');
-          const readOk = cv1Read.unreadCountById.u2 === 0 && cv1Read.messages[0].readByIds.filter(x => x === 'u2').length === 1 &&
-            wr1 === wr0 + 1 && wr2 === wr1;
-    
-          // 4. markRemoteConversationUnread (preserves legacy unreadCountBy on deleted conv)
+          const readOk = emuState.convs.get('cv1').unreadCountById.u2 === 0 &&
+            apiCalls.some(c => c.method === 'PUT' && c.url === '/api/conversations/cv1/read' && c.credentials === 'include');
           await ds.markRemoteConversationUnread('cv1', 'u2', 3, 'u2');
-          await ds.markRemoteConversationUnread('cv_del', 'u2', 2, 'u2');
-          const cv1Unread = emuStore.docs.get('conversations/cv1');
-          const cvDelUnread = emuStore.docs.get('conversations/cv_del');
-          const unreadOk = cv1Unread.unreadCountById.u2 === 3 && cvDelUnread.unreadCountById.u2 === 2 && cvDelUnread.unreadCountBy.u2 === 1;
-    
-          record('API', 'A23', Boolean(ds.isFirebaseReady() && delOk && sendOk && readOk && unreadOk),
-            'Firestore runTransaction (real dataService.ts: deleteComment, sendMessage dedup/403, markRead, markUnread)',
-            `ready=${ds.isFirebaseReady()} del=${delOk} send=${sendOk} read=${readOk} unread=${unreadOk}`);
+          const unreadOk = emuState.convs.get('cv1').unreadCountById.u2 === 3 &&
+            apiCalls.some(c => c.method === 'PUT' && c.url === '/api/conversations/cv1/unread' && c.credentials === 'include');
+
+          record('API', 'A23', Boolean(cfReadyOk && delOk && sendOk && readOk && unreadOk),
+            'Cloudflare & Server REST API (real dataService.ts: status, deleteComment, sendMessage/403, markRead, markUnread)',
+            `cfReady=${cfReadyOk} del=${delOk} send=${sendOk} read=${readOk} unread=${unreadOk}`);
         } finally {
           globalThis.fetch = origFetch;
           globalThis.window = origWindow;
-          delete globalThis.__EMU_DB;
-          delete globalThis.__EMU_STORE;
         }
       } finally {
         if (emuProc && emuProc.exitCode === null) {
@@ -5054,7 +5040,7 @@ async function suite_pagination_unit(__suiteExit) {
       'mergePostLists preserves loaded older pages (isPartialPage) and commentsCount'
     );
 
-    // PG-U06: dataService exports & Firestore query scoping & review HTTP status return
+    // PG-U06: dataService exports, Cloudflare/API query scoping, & review HTTP status return
     const dsSrc = read('src/services/dataService.ts');
     const dsFunctions = [
       'fetchRemotePostsPage',
@@ -5069,15 +5055,18 @@ async function suite_pagination_unit(__suiteExit) {
       'getProductMutationEpoch',
     ];
     const missingDs = dsFunctions.filter(fn => !dsSrc.includes(`export ${fn.startsWith('get') ? 'function' : 'async function'} ${fn}`));
+    const hasCloudflareExports = dsSrc.includes('isCloudflareReady') && dsSrc.includes('fetchCloudflareStatus');
+    const hasNoFirebaseImport = !/from ['"](firebase\/|\.\.\/lib\/firebase)/.test(dsSrc);
+    const hasScopedApiEndpoints =
+      dsSrc.includes('`/api/conversations${qs}`') &&
+      dsSrc.includes('`/api/orders${qs}`') &&
+      dsSrc.includes("credentials: 'include'") &&
+      dsSrc.includes('status: res.status');
     record(
       'PG-U06',
-      missingDs.length === 0 &&
-        dsSrc.includes("where('userId', '==', params.userId)") &&
-        dsSrc.includes("where('buyerId', '==', userId)") &&
-        dsSrc.includes("where('sellerId', '==', userId)") &&
-        dsSrc.includes('status: res.status'),
-      'dataService exports all pagination/epoch helpers, scopes Firestore queries, and exposes HTTP status',
-      missingDs.length ? `missing=${missingDs.join(',')}` : ''
+      missingDs.length === 0 && hasCloudflareExports && hasNoFirebaseImport && hasScopedApiEndpoints,
+      'dataService exports all pagination/epoch & Cloudflare helpers, uses scoped /api/* endpoints with credentials, and exposes HTTP status',
+      missingDs.length ? `missing=${missingDs.join(',')}` : `cf=${hasCloudflareExports} noFb=${hasNoFirebaseImport} api=${hasScopedApiEndpoints}`
     );
 
     // PG-U07: App.tsx localStorage persistence caps
@@ -5192,37 +5181,12 @@ async function suite_pagination_unit(__suiteExit) {
 
     // PG-U13: Runtime verification of fetchRemoteOrdersPage (q, AbortSignal, HTTP 500) + modal/logout wiring
     const dsOut = path.join(tmpDir, 'dataService.mjs');
-    const stubPlugin = {
-      name: 'firebase-stub',
-      setup(build) {
-        build.onResolve({ filter: /^(\.\.\/lib\/firebase|firebase\/firestore)$/ }, args => ({ path: args.path, namespace: 'fb-stub' }));
-        build.onLoad({ filter: /.*/, namespace: 'fb-stub' }, () => ({
-          contents: `
-            export const db = null;
-            export const collection = () => null;
-            export const doc = () => null;
-            export const getDocs = async () => ({ empty: true, forEach: () => {} });
-            export const getDoc = async () => ({ exists: () => false, data: () => ({}) });
-            export const setDoc = async () => {};
-            export const updateDoc = async () => {};
-            export const deleteDoc = async () => {};
-            export const onSnapshot = () => () => {};
-            export const arrayUnion = (v) => v;
-            export const runTransaction = async (_db, fn) => fn({});
-            export const query = () => null;
-            export const where = () => null;
-          `,
-          loader: 'js'
-        }));
-      }
-    };
     await esbuildBuild({
       entryPoints: [path.resolve('src/services/dataService.ts')],
       bundle: true,
       platform: 'node',
       format: 'esm',
-      outfile: dsOut,
-      plugins: [stubPlugin]
+      outfile: dsOut
     });
     const dsMod = await import(`file://${dsOut}`);
     const origFetch = globalThis.fetch;
