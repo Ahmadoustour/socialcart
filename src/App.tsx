@@ -455,6 +455,15 @@ export default function App() {
   const isUpdatingProfileRef = useRef(false);
 
   const [posts, setPosts] = useState<Post[]>(() => {
+    try {
+      if (localStorage.getItem('socialcart_storage_schema') !== 'cloudflare-v1') {
+        localStorage.removeItem('socialcart_posts');
+        localStorage.removeItem('socialcart_products');
+        localStorage.removeItem('socialcart_shared_conversations_pool');
+        localStorage.removeItem('socialcart_registered_users');
+        localStorage.setItem('socialcart_storage_schema', 'cloudflare-v1');
+      }
+    } catch {}
     const saved = localStorage.getItem('socialcart_posts');
     if (!saved) return [];
     try {
