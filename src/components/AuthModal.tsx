@@ -12,18 +12,9 @@ import {
   ArrowRight
 } from 'lucide-react';
 import { User } from '../types';
-import { auth, googleProvider } from '../lib/firebase';
-import { saveRemoteUser, isFirebaseReady } from '../services/dataService';
 import { RobotVerification } from './RobotVerification';
 import { Skeleton } from './Skeleton';
 import { CooldownStorage, canonicalizeEmail, fetchWith502Retry, normalizeOtpDigits, validateEmailFormat, validatePasswordStrength, validateUsernameFormat } from '../utils/authSecurity';
-import { 
-  signInWithPopup, 
-  signInWithEmailAndPassword, 
-  createUserWithEmailAndPassword,
-  updateProfile,
-  signOut
-} from 'firebase/auth';
 
 interface AuthModalProps {
   isOpen: boolean;
@@ -347,11 +338,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         cacheSafeUserLocally(safeUser);
         CooldownStorage.resetFailedUsernameAttempts('reg_lookup');
 
-        // Best-effort Firebase Auth sync in background when configured
-        if (isFirebaseReady() && safeUser.email) {
-          signInWithEmailAndPassword(auth, safeUser.email, loginPassword).catch(() => {});
-        }
-
         setFailedAttempts(0);
         setAntiSpamRemaining(0);
         setRequiresLogin2FA(false);
@@ -379,69 +365,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       if (loginRes.status === 403) {
         setErrorMsg(loginData?.message || 'تم حظر الطلب لاشتباه نشاط غير طبيعي.');
         return;
-      }
-
-      // 2. If server returned 401 and Firebase is configured, allow legacy Firebase-only accounts
-      if (isFirebaseReady()) {
-        let emailToAuth = identifier;
-        if (!identifier.includes('@')) {
-          try {
-            const savedUsersStr = localStorage.getItem('socialcart_registered_users');
-            const savedUsers: User[] = savedUsersStr ? JSON.parse(savedUsersStr) : [];
-            const userMatch = /^[a-zA-Z0-9_.]+$/.test(identifier)
-              ? savedUsers.find(u => u.username && /^[a-zA-Z0-9_.]+$/.test(u.username) && u.username.toLowerCase() === identifier.toLowerCase())
-              : undefined;
-            if (userMatch?.email) emailToAuth = userMatch.email;
-          } catch {}
-        }
-
-        try {
-          const userCredential = await signInWithEmailAndPassword(auth, emailToAuth, loginPassword);
-          const fbUser = userCredential.user;
-          const rawFbFallback = (fbUser.displayName || fbUser.email?.split('@')[0] || '')
-            .normalize('NFKC')
-            .toLowerCase()
-            .replace(/\s+/g, '_')
-            .replace(/[^a-z0-9_]/g, '')
-            .replace(/__+/g, '_')
-            .replace(/^_+|_+$/g, '');
-          const fallbackUsername = rawFbFallback.length >= 3 && /^[a-z0-9]/.test(rawFbFallback) && rawFbFallback !== 'user'
-            ? rawFbFallback.slice(0, 25)
-            : `member_${fbUser.uid.replace(/[^a-zA-Z0-9]/g, '').toLowerCase().slice(0, 8) || 'acc'}`;
-          const appUser: User = {
-            id: fbUser.uid,
-            username: fallbackUsername,
-            displayName: fbUser.displayName || fbUser.email?.split('@')[0] || 'مستخدم مسجل',
-            email: fbUser.email || emailToAuth,
-            avatar: fbUser.photoURL || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80',
-            bio: 'عضو في منصة سوشيال كارت.',
-            joinedDate: 'سبتمبر 2026',
-            isVerifiedSeller: false,
-            sellerRating: 0,
-            sellerReviewsCount: 0,
-            totalSales: 0,
-            trustScore: 100,
-            isEmailVerified: Boolean(fbUser.emailVerified),
-            hasPassword: true,
-            twoFactorEnabled: false
-          };
-
-          // Sync safe profile + adopt canonical server UUID
-          const syncedUser = await saveRemoteUser(appUser);
-          const finalAppUser: User = syncedUser?.id ? { ...appUser, ...syncedUser, id: syncedUser.id } : appUser;
-          cacheSafeUserLocally(finalAppUser);
-
-          setFailedAttempts(0);
-          setSuccessMsg(`أهلاً بك مجدداً يا ${finalAppUser.displayName}! تم تسجيل الدخول بنجاح 🛡️`);
-          setTimeout(() => {
-            onLoginSuccess(finalAppUser);
-            onClose();
-            setSuccessMsg(null);
-          }, 300);
-          return;
-        } catch (fbErr: any) {
-          console.warn('Firebase Email sign-in:', fbErr?.code || fbErr);
-        }
       }
 
       const nextAttempts = failedAttempts + 1;
@@ -472,74 +395,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setErrorMsg(null);
     setSuccessMsg(null);
     try {
-      const result = await signInWithPopup(auth, googleProvider);
-      const fbUser = result.user;
-
-      const savedUsersStr = localStorage.getItem('socialcart_registered_users');
-      const savedUsers: User[] = savedUsersStr ? JSON.parse(savedUsersStr) : [];
-      const userMatch = savedUsers.find(u => 
-        u.id === fbUser.uid || 
-        (u.email && fbUser.email && canonicalizeEmail(u.email) === canonicalizeEmail(fbUser.email))
-      );
-
-      const rawGoogleFallback = (fbUser.displayName || fbUser.email?.split('@')[0] || '')
-        .normalize('NFKC')
-        .toLowerCase()
-        .replace(/\s+/g, '_')
-        .replace(/[^a-z0-9_]/g, '')
-        .replace(/__+/g, '_')
-        .replace(/^_+|_+$/g, '');
-      const safeGoogleUsername = rawGoogleFallback.length >= 3 && /^[a-z0-9]/.test(rawGoogleFallback) && rawGoogleFallback !== 'user'
-        ? rawGoogleFallback.slice(0, 25)
-        : `member_${fbUser.uid.replace(/[^a-zA-Z0-9]/g, '').toLowerCase().slice(0, 8) || 'acc'}`;
-
-      const appUser: User = {
-        id: fbUser.uid,
-        username: userMatch?.username || safeGoogleUsername,
-        displayName: userMatch?.displayName || fbUser.displayName || 'مستخدم جوجل',
-        email: fbUser.email || userMatch?.email || 'user@example.com',
-        avatar: userMatch?.avatar || fbUser.photoURL || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80',
-        bio: userMatch?.bio !== undefined ? userMatch.bio : 'عضو في منصة سوشيال كارت.',
-        savedCard: userMatch?.savedCard,
-        joinedDate: userMatch?.joinedDate || 'سبتمبر 2026',
-        isVerifiedSeller: userMatch?.isVerifiedSeller ?? false,
-        sellerRating: userMatch?.sellerRating ?? 0,
-        sellerReviewsCount: userMatch?.sellerReviewsCount ?? 0,
-        totalSales: userMatch?.totalSales ?? 0,
-        trustScore: userMatch?.trustScore ?? 100,
-        isEmailVerified: fbUser.emailVerified ?? userMatch?.isEmailVerified ?? false,
-        twoFactorEnabled: userMatch?.twoFactorEnabled ?? false
-      };
-
-      const { password: _ignorePw, ...safeAppUser } = appUser;
-      const syncedUser = await saveRemoteUser(safeAppUser);
-      const finalGoogleUser: User = syncedUser?.id ? { ...safeAppUser, ...syncedUser, id: syncedUser.id } : safeAppUser;
-      const matchIdx = savedUsers.findIndex(u => u.id === finalGoogleUser.id || (u.email && finalGoogleUser.email && canonicalizeEmail(u.email) === canonicalizeEmail(finalGoogleUser.email)));
-      if (matchIdx >= 0) {
-        const { password: _oldPw, ...existingSafe } = savedUsers[matchIdx];
-        savedUsers[matchIdx] = { ...existingSafe, ...finalGoogleUser };
-      } else {
-        savedUsers.push(finalGoogleUser);
+      const res = await fetch('/api/auth/google/status', { credentials: 'include' });
+      const data = res.ok ? await res.json().catch(() => null) : null;
+      if (!data?.configured) {
+        setErrorMsg('تم إيقاف Firebase والانتقال إلى Cloudflare. لتفعيل تسجيل الدخول عبر Google مباشرة يرجى ضبط GOOGLE_CLIENT_ID في إعدادات الخادم.');
+        return;
       }
-      localStorage.setItem('socialcart_registered_users', JSON.stringify(savedUsers));
-
-      setSuccessMsg(`أهلاً بك يا ${finalGoogleUser.displayName}! تم تسجيل الدخول عبر Google بنجاح 🛡️`);
-      setTimeout(() => {
-        onLoginSuccess(finalGoogleUser);
-        onClose();
-        setSuccessMsg(null);
-      }, 700);
-    } catch (err: any) {
-      console.warn('Firebase Google Auth error:', err);
-      if (err.code === 'auth/popup-closed-by-user') {
-        setErrorMsg('تم إغلاق نافذة تسجيل الدخول من قِبلك.');
-      } else if (err.code === 'auth/unauthorized-domain') {
-        setErrorMsg('النطاق غير مصرح به بعد في Firebase: يرجى إضافة دومين موقعك (مثل socialcart-five.vercel.app) داخل Firebase Console > Authentication > Settings > Authorized domains.');
-      } else if (err.code === 'auth/popup-blocked') {
-        setErrorMsg('المتصفح منع النافذة المنبثقة. يرجى السماح بالنوافذ المنبثقة (Popups) للموقع.');
-      } else {
-        setErrorMsg(`تنبيه مصادقة Firebase: ${err.message || 'يرجى التأكد من تفعيل موفر Google في لوحة تحكم Firebase.'}`);
-      }
+      setErrorMsg('إعداد GOOGLE_CLIENT_ID جاهز على الخادم؛ يرجى إكمال ربط مسار التحقق من رمز Google OAuth في الخطوة التالية.');
+    } catch {
+      setErrorMsg('تعذر التحقق من إعدادات تسجيل الدخول عبر Google حالياً.');
     } finally {
       googleSignInRef.current = false;
     }
@@ -934,25 +798,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         return;
       }
 
-      // Clear previous local user session and sign out of Firebase before activating verified account
+      // Clear previous local user session before activating verified account
       localStorage.removeItem('socialcart_user');
-      try {
-        await signOut(auth);
-      } catch {}
 
       const { password: _ignorePw, ...safeUser } = verData.user as User;
-
-      // Best-effort Firebase Auth sync when configured
-      if (isFirebaseReady()) {
-        try {
-          const userCredential = await createUserWithEmailAndPassword(auth, targetEmail, regPassword);
-          await updateProfile(userCredential.user, { displayName: safeUser.displayName }).catch(() => {});
-        } catch (fbErr: any) {
-          if (fbErr?.code && fbErr.code !== 'auth/email-already-in-use') {
-            console.warn('Firebase registration sync notice:', fbErr.code);
-          }
-        }
-      }
 
       // Persist safe user profile (NO password) in local cache
       localStorage.setItem('socialcart_user', JSON.stringify(safeUser));
@@ -1124,7 +973,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           </div>
         )}
 
-        {/* Firebase Google Auth Button */}
+        {/* Google OAuth Button (Cloudflare / Server Auth) */}
         <div className="mb-4">
           <button
             type="button"

@@ -22,8 +22,6 @@ import { isPostLikedByUser } from './utils/likeUtils';
 import { generateEntityId } from './utils/idUtils';
 import { getSafeHttpUrl } from './utils/urlUtils';
 
-import { auth } from './lib/firebase';
-import { onAuthStateChanged, signOut, updatePassword, updateProfile, updateEmail, deleteUser } from 'firebase/auth';
 import {
   fetchRemotePostsWithStatus,
   saveRemotePost,
@@ -2085,129 +2083,6 @@ export default function App() {
     });
   }, []);
 
-  // Sync Firebase Auth state & merge with local/server profiles to preserve password, card, bio, etc.
-  useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
-      if (fbUser) {
-        const savedUserStr = localStorage.getItem('socialcart_user');
-        let existingUser: Partial<User> = {};
-        if (savedUserStr) {
-          try {
-            const parsed = JSON.parse(savedUserStr);
-            // Strict UID match only — prevents deleted account email reuse from inheriting cached profile data
-            if (parsed && parsed.id !== 'guest' && parsed.id === fbUser.uid) {
-              existingUser = parsed;
-            }
-          } catch {}
-        }
-
-        const registeredStr = localStorage.getItem('socialcart_registered_users');
-        let registeredUsers: User[] = [];
-        if (registeredStr) {
-          try { registeredUsers = JSON.parse(registeredStr); } catch {}
-        }
-        const matchedReg = registeredUsers.find(u => u.id && u.id === fbUser.uid);
-
-        // Also check if server has saved profile for this specific user (deduplicated)
-        let serverUser: Partial<User> = {};
-        try {
-          const fetchedByUid = await fetchRemoteUser(fbUser.uid);
-          if (fetchedByUid) {
-            serverUser = fetchedByUid;
-          } else if (fbUser.email) {
-            const fetchedByEmail = await fetchRemoteUser(fbUser.email);
-            if (fetchedByEmail) serverUser = fetchedByEmail;
-          }
-        } catch {}
-
-        // Priority resolution: Firebase auth email or explicit matched email
-        const resolvedEmail = fbUser.email || existingUser.email || serverUser.email || matchedReg?.email || '';
-
-        // Card state must strictly respect explicit deletions (null) and updates
-        let resolvedCard: SavedCard | null = null;
-        if (existingUser.savedCard !== undefined) {
-          resolvedCard = existingUser.savedCard;
-        } else if (serverUser.savedCard !== undefined) {
-          resolvedCard = serverUser.savedCard;
-        } else if (matchedReg?.savedCard !== undefined) {
-          resolvedCard = matchedReg.savedCard;
-        }
-
-        const fallbackRawUsername = fbUser.displayName || (resolvedEmail ? resolvedEmail.split('@')[0] : '');
-        const cleanedFallback = fallbackRawUsername
-          .normalize('NFKC')
-          .toLowerCase()
-          .replace(/\s+/g, '_')
-          .replace(/[^a-z0-9_]/g, '')
-          .replace(/__+/g, '_')
-          .replace(/^_+|_+$/g, '');
-        const safeFallbackUsername = cleanedFallback.length >= 3 && /^[a-z0-9]/.test(cleanedFallback) && cleanedFallback !== 'user'
-          ? cleanedFallback.slice(0, 25)
-          : `member_${fbUser.uid.replace(/[^a-zA-Z0-9]/g, '').toLowerCase().slice(0, 8) || 'acc'}`;
-        const resolvedUsername = matchedReg?.username || serverUser.username || existingUser.username || safeFallbackUsername;
-        const resolvedDisplayName = fbUser.displayName || matchedReg?.displayName || serverUser.displayName || existingUser.displayName || (resolvedEmail ? resolvedEmail.split('@')[0] : 'مستخدم مسجل');
-
-        const mergedUser: User = {
-          id: serverUser.id || existingUser.id || matchedReg?.id || fbUser.uid,
-          username: resolvedUsername,
-          displayName: resolvedDisplayName,
-          email: resolvedEmail,
-          avatar: existingUser.avatar || matchedReg?.avatar || serverUser.avatar || fbUser.photoURL || 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80',
-          bio: existingUser.bio !== undefined ? existingUser.bio : (matchedReg?.bio !== undefined ? matchedReg.bio : (serverUser.bio !== undefined ? serverUser.bio : '')),
-          savedCard: resolvedCard,
-          hasPassword: existingUser.hasPassword ?? serverUser.hasPassword ?? Boolean(existingUser.password || matchedReg?.password),
-          joinedDate: existingUser.joinedDate || matchedReg?.joinedDate || serverUser.joinedDate || 'سبتمبر 2026',
-          isVerifiedSeller: existingUser.isVerifiedSeller ?? matchedReg?.isVerifiedSeller ?? serverUser.isVerifiedSeller ?? false,
-          sellerRating: existingUser.sellerRating ?? matchedReg?.sellerRating ?? serverUser.sellerRating ?? 0,
-          sellerReviewsCount: existingUser.sellerReviewsCount ?? matchedReg?.sellerReviewsCount ?? serverUser.sellerReviewsCount ?? 0,
-          totalSales: existingUser.totalSales ?? matchedReg?.totalSales ?? serverUser.totalSales ?? 0,
-          trustScore: existingUser.trustScore ?? matchedReg?.trustScore ?? serverUser.trustScore ?? 100,
-          isEmailVerified: existingUser.isEmailVerified ?? fbUser.emailVerified ?? matchedReg?.isEmailVerified ?? false,
-          twoFactorEnabled: existingUser.twoFactorEnabled ?? matchedReg?.twoFactorEnabled ?? false
-        };
-
-        const safeMerged = sanitizeClientUser(mergedUser);
-        setCurrentUser(safeMerged);
-        setIsLoggedIn(true);
-        try {
-          localStorage.setItem('socialcart_logged_in', 'true');
-          localStorage.setItem('socialcart_user', JSON.stringify(safeMerged));
-        } catch (err) {
-          console.warn('Notice: localStorage user save:', err);
-        }
-
-        // Match strictly by immutable user ID so re-registered accounts never inherit stale cached fields
-        const regIdx = registeredUsers.findIndex(u => Boolean(u && safeMerged.id && u.id === safeMerged.id));
-        if (regIdx >= 0) {
-          registeredUsers[regIdx] = sanitizeClientUser({ ...registeredUsers[regIdx], ...safeMerged });
-        } else {
-          registeredUsers.push(safeMerged);
-        }
-        try {
-          localStorage.setItem('socialcart_registered_users', JSON.stringify(registeredUsers));
-        } catch (err) {
-          console.warn('Notice: localStorage registered_users save:', err);
-        }
-
-        // Persist to server only when server record is missing or mutable non-security profile fields changed
-        const serverHasSameProfile = Boolean(
-          serverUser &&
-          serverUser.id &&
-          serverUser.id === safeMerged.id &&
-          (serverUser.displayName || '') === (safeMerged.displayName || '') &&
-          (serverUser.username || '') === (safeMerged.username || '') &&
-          (serverUser.email || '') === (safeMerged.email || '') &&
-          (serverUser.avatar || '') === (safeMerged.avatar || '') &&
-          (serverUser.bio || '') === (safeMerged.bio || '')
-        );
-        if (!serverHasSameProfile) {
-          saveRemoteUser(safeMerged, getActiveSyncSignal());
-        }
-      }
-    });
-    return () => unsubscribe();
-  }, []);
-
   // Sync server profile & enforce session revocation on mount, tab focus, and interval
   useEffect(() => {
     const checkServerSessionStatus = () => {
@@ -2456,9 +2331,8 @@ export default function App() {
       cancelPendingBackgroundSync();
       try {
         await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
-        await signOut(auth);
       } catch (err) {
-        console.warn('Firebase signout error:', err);
+        console.warn('Server logout error:', err);
       }
       previousUserIdRef.current = 'guest';
       cartSyncedUserIdRef.current = null;
@@ -2675,26 +2549,14 @@ export default function App() {
   };
 
   const handleAccountDeleted = async (deletedUser: User) => {
-    // 1. Delete Firestore user document (users/{userId}) when Firebase is configured
+    // 1. Delete user data on Cloudflare-backed server API
     try {
       await deleteRemoteUser(deletedUser.id);
     } catch (err) {
-      console.warn('Firestore deleteRemoteUser notice:', err);
+      console.warn('Cloudflare deleteRemoteUser notice:', err);
     }
 
-    // 2. Delete Firebase Auth account & sign out
-    try {
-      if (auth.currentUser) {
-        await deleteUser(auth.currentUser).catch(err => {
-          console.warn('Firebase deleteUser notice:', err?.message || err);
-        });
-      }
-      await signOut(auth).catch(() => {});
-    } catch (err) {
-      console.warn('Firebase cleanup error on account deletion:', err);
-    }
-
-    // 3. Revoke local state & broadcast forced logout to all open tabs
+    // 2. Revoke local state & broadcast forced logout to all open tabs
     forceClearLocalSession(deletedUser.id, deletedUser.email, deletedUser.username, true);
   };
 
@@ -3295,7 +3157,7 @@ export default function App() {
       setActiveSection('social');
       setActiveTab('feed');
 
-      // Remote persistence to Firebase and Express server
+      // Remote persistence to Cloudflare-backed Express server
       await saveRemotePost(newPost);
     } finally {
       pendingCreatePostIdsRef.current.delete(newPost.id);
@@ -3447,7 +3309,7 @@ export default function App() {
     setActiveSection('market');
     setActiveTab('marketplace');
 
-    // Remote persistence to Firebase and Express server
+    // Remote persistence to Cloudflare-backed Express server
     try {
       await saveRemoteProduct(newProduct);
     } finally {
@@ -3545,7 +3407,7 @@ export default function App() {
     ordersRef.current = [...newOrders, ...ordersRef.current];
     setOrders(prev => [...newOrders, ...prev]);
 
-    // Persist all new orders in a single batch request to Express & Firebase
+    // Persist all new orders in a single batch request to Cloudflare-backed Express server
     saveRemoteOrdersBatch(newOrders).finally(() => {
       checkoutCompleteInFlightRef.current = false;
     });
@@ -4259,20 +4121,6 @@ export default function App() {
     } catch (err) {
       console.warn('Notice: localStorage registered_users save:', err);
     }
-
-    // Sync Firebase Auth credentials best-effort without touching POST /api/users
-    if (auth.currentUser) {
-      if (extra?.newPassword) {
-        updatePassword(auth.currentUser, extra.newPassword).catch(err =>
-          console.log('Notice: Firebase password update:', err.message)
-        );
-      }
-      if (extra?.newEmail && extra.newEmail !== auth.currentUser.email) {
-        updateEmail(auth.currentUser, extra.newEmail).catch(err =>
-          console.log('Notice: Firebase email update:', err.message)
-        );
-      }
-    }
   };
 
   const handleUpdateProfile = (updated: Partial<User>) => {
@@ -4334,7 +4182,7 @@ export default function App() {
       console.warn('Notice: localStorage registered_users save:', err);
     }
 
-    // 3. Persist safe profile fields to server REST API and Firebase Firestore only when changed
+    // 3. Persist safe profile fields to Cloudflare-backed server REST API only when changed
     // Rely on saveRemoteUser's payload-keyed in-flight deduplication so distinct rapid edits are never dropped
     const syncSignal = getActiveSyncSignal();
     const saveUserPromise = hasServerProfileFields
@@ -4353,15 +4201,7 @@ export default function App() {
         } as User, syncSignal)
       : Promise.resolve(null);
 
-    // 4. If logged into Firebase Auth, synchronize profile fields safely
-    if (auth.currentUser && (displayNameChanged || avatarChanged)) {
-      updateProfile(auth.currentUser, {
-        displayName: safeProfileUpdates.displayName || auth.currentUser.displayName,
-        photoURL: safeProfileUpdates.avatar || auth.currentUser.photoURL
-      }).catch(err => console.log('Notice: Firebase profile update:', err.message));
-    }
-
-    // 5. If avatar, displayName or username actually changed, synchronize authored posts & products atomically
+    // 4. If avatar, displayName or username actually changed, synchronize authored posts & products atomically
     if (displayNameChanged || usernameChanged || avatarChanged) {
       const oldUsername = activeUser.username;
       const newUsername = nextUser.username || oldUsername;
@@ -4910,7 +4750,7 @@ export default function App() {
         isLoading={isProductsLoading}
       />
 
-      {/* 7. Authentication Modal (Firebase Login / Register / Google Auth) */}
+      {/* 7. Authentication Modal (Login / Register / Google Auth) */}
       <AuthModal
         isOpen={isAuthModalOpen}
         onClose={() => setIsAuthModalOpen(false)}

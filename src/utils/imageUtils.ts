@@ -3,7 +3,7 @@
  * - Accepts PNG, JPEG, WebP, AVIF, and GIF (keeps GIF untouched to preserve animation).
  * - Rejects SVG uploads to prevent embedded script vectors.
  * - Compresses raster uploads into WebP with sensible size budgets so requests
- *   stay well below server body limits and Firestore's 1 MiB document limit.
+ *   stay well below server body and storage limits.
  */
 
 export const SUPPORTED_IMAGE_MIME_TYPES = new Set([
@@ -228,7 +228,7 @@ export async function compressImageToWebP(
     throw new Error(`حجم الصورة كبير جداً، الحد الأقصى المسموح هو ${maxMb} ميغابايت.`);
   }
 
-  // Keep GIF files intact so animated frames are preserved (capped for Firestore 1 MiB limit).
+  // Keep GIF files intact so animated frames are preserved (capped for payload limits).
   if (mime === 'image/gif') {
     const maxGifBytes = options.maxGifBytes ?? 700 * 1024;
     if (file.size > maxGifBytes) {
@@ -267,7 +267,7 @@ export async function compressImageToWebP(
       let quality = initialQuality;
       let bytes = estimateDataUrlBytes(bestUrl);
 
-      // Step quality down until we fit the target budget (protects Firestore 1 MiB limit).
+      // Step quality down until we fit the target payload budget.
       while (bytes > targetMaxOutputBytes && quality > minQuality + 0.01) {
         quality = Math.max(minQuality, Number((quality - 0.08).toFixed(2)));
         const candidate = canvasToWebPDataUrl(canvas, quality);

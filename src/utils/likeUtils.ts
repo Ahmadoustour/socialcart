@@ -3,7 +3,7 @@ import { User } from '../types';
 /**
  * Accurately determines if a post or entity is liked by the current user.
  * Supports:
- * 1. Matching exact userId (preserving case, e.g. Firebase UIDs)
+ * 1. Matching exact userId (preserving case, e.g. server-assigned UIDs)
  * 2. Matching lowercased userId
  * 3. Matching username (with or without leading @, case-insensitive)
  * 4. Fallback to likedByMe boolean if guest or before remote sync

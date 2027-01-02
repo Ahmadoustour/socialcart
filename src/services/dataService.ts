@@ -1,19 +1,4 @@
-import { db } from '../lib/firebase';
-import {
-  collection,
-  doc,
-  getDocs,
-  getDoc,
-  setDoc,
-  updateDoc,
-  deleteDoc,
-  onSnapshot,
-  arrayUnion,
-  runTransaction,
-  query,
-  where,
-  Unsubscribe
-} from 'firebase/firestore';
+import { isCloudflareReady, fetchCloudflareStatus } from '../lib/cloudflare';
 import { Post, Product, Conversation, Message, Order, User, CartItem, Comment, SellerReview, PaginatedResponse } from '../types';
 
 const inFlightGetJson = new Map<string, Promise<{ ok: boolean; data: any; status?: number }>>();
@@ -46,19 +31,9 @@ async function dedupedGetJson(
 }
 
 /**
- * Checks if real Firebase credentials are configured in the environment
+ * Checks if Cloudflare KV/D1 storage is configured (replaces retired Firebase check).
  */
-export const isFirebaseReady = (): boolean => {
-  try {
-    const apiKey = import.meta.env.VITE_FIREBASE_API_KEY;
-    if (!apiKey || apiKey === 'demo-api-key' || apiKey.trim() === '') {
-      return false;
-    }
-    return Boolean(db);
-  } catch {
-    return false;
-  }
-};
+export { isCloudflareReady, fetchCloudflareStatus };
 
 // ==========================================
 // 1. POSTS PERSISTENCE & REALTIME SYNC
@@ -94,27 +69,6 @@ function sortCommentsDeterministic(comments: any[]): any[] {
 }
 
 export async function fetchRemotePostsWithStatus(): Promise<{ posts: Post[]; authoritative: boolean }> {
-  let firestorePosts: Post[] = [];
-  let firestoreOk = false;
-
-  if (isFirebaseReady()) {
-    try {
-      const snap = await getDocs(collection(db, 'posts'));
-      firestoreOk = true;
-      if (!snap.empty) {
-        snap.forEach(d => {
-          const data = d.data() as Post;
-          if (data && data.id && !deletedPostIds.has(data.id)) {
-            firestorePosts.push(data);
-          }
-        });
-      }
-    } catch (err) {
-      console.warn('Notice: Firestore posts fetch:', err);
-    }
-  }
-
-  // Fetch server posts
   let serverPosts: Post[] = [];
   let serverOk = false;
   try {
@@ -132,7 +86,6 @@ export async function fetchRemotePostsWithStatus(): Promise<{ posts: Post[]; aut
     console.warn('Notice: Server posts fetch:', err);
   }
 
-  // Merge results, with serverPosts as authoritative base and Firestore augmenting missing items
   const postMap = new Map<string, Post>();
   serverPosts.forEach(p => {
     if (p && p.id && !deletedPostIds.has(p.id)) {
@@ -148,32 +101,6 @@ export async function fetchRemotePostsWithStatus(): Promise<{ posts: Post[]; aut
       });
     }
   });
-  firestorePosts.forEach(p => {
-    if (p && p.id && !deletedPostIds.has(p.id)) {
-      const existing = postMap.get(p.id);
-      if (existing) {
-        // Server is authoritative for comments & likes when present; only fill missing media/title
-        postMap.set(p.id, {
-          ...existing,
-          title: existing.title || p.title,
-          description: existing.description !== undefined ? existing.description : p.description,
-          media: (Array.isArray(existing.media) && existing.media.length > 0) ? existing.media : (p.media || []),
-          createdAt: existing.createdAt || p.createdAt
-        });
-      } else if (p.title || p.description || (Array.isArray(p.media) && p.media.length > 0)) {
-        const cleanComments = sortCommentsDeterministic(
-          (Array.isArray(p.comments) ? p.comments : []).filter(c => c && c.id && !deletedCommentIds.has(c.id))
-        );
-        const cleanLikes = Array.from(new Set((Array.isArray(p.likedUserIds) ? p.likedUserIds : []).filter(uid => uid && uid !== 'guest')));
-        postMap.set(p.id, {
-          ...p,
-          comments: cleanComments,
-          likedUserIds: cleanLikes,
-          likesCount: cleanLikes.length
-        });
-      }
-    }
-  });
 
   const combined = Array.from(postMap.values());
   combined.sort((a, b) => {
@@ -182,7 +109,7 @@ export async function fetchRemotePostsWithStatus(): Promise<{ posts: Post[]; aut
     if (timeB !== timeA) return timeB - timeA;
     return String(b.id).localeCompare(String(a.id));
   });
-  return { posts: combined, authoritative: serverOk || firestoreOk };
+  return { posts: combined, authoritative: serverOk };
 }
 
 export async function addRemoteComment(
@@ -203,16 +130,6 @@ export async function addRemoteComment(
     bumpPostMutationEpoch();
     if (res.ok) {
       const data = await res.json();
-      // 2. Mirror accepted non-duplicate comment to Firestore
-      if (isFirebaseReady() && !data?.duplicate && data?.comment) {
-        try {
-          await updateDoc(doc(db, 'posts', postId), {
-            comments: arrayUnion(data.comment)
-          });
-        } catch (fbErr) {
-          console.warn('Notice: Firestore add comment:', fbErr);
-        }
-      }
       return {
         comment: data.comment,
         comments: Array.isArray(data.comments) ? data.comments : undefined,
@@ -246,25 +163,6 @@ export async function deleteRemoteComment(
       credentials: 'include'
     });
 
-    // 2. Also update Firestore atomically via runTransaction so concurrent deletes never resurrect comments
-    if (isFirebaseReady()) {
-      try {
-        const postRef = doc(db, 'posts', postId);
-        await runTransaction(db, async (tx) => {
-          const snap = await tx.get(postRef);
-          if (!snap.exists()) return;
-          const data = snap.data() as Post;
-          const current = Array.isArray(data.comments) ? data.comments : [];
-          const filtered = current.filter(c => c.id !== commentId);
-          if (filtered.length !== current.length) {
-            tx.update(postRef, { comments: filtered });
-          }
-        });
-      } catch (fbErr) {
-        console.warn('Notice: Firestore delete comment:', fbErr);
-      }
-    }
-
     bumpPostMutationEpoch();
     return res.ok;
   } catch (err) {
@@ -287,14 +185,6 @@ export async function saveRemotePost(post: Post): Promise<Post | null> {
     bumpPostMutationEpoch();
     if (res.ok) {
       const savedPost: Post = await res.json();
-      // 2. Mirror accepted post to Firebase Firestore only if not collapsed into a different duplicate ID
-      if (isFirebaseReady() && savedPost && savedPost.id === post.id) {
-        try {
-          await setDoc(doc(db, 'posts', savedPost.id), savedPost, { merge: true });
-        } catch (err) {
-          console.warn('Notice: Firestore save post:', err);
-        }
-      }
       return savedPost;
     }
     console.warn('Notice: Server save post returned status:', res.status);
@@ -337,20 +227,6 @@ export async function toggleRemotePostLike(
     console.warn('Notice: Server toggle post like:', err);
   }
 
-  // Also sync with Firestore if active
-  if (isFirebaseReady() && result) {
-    try {
-      await setDoc(doc(db, 'posts', postId), {
-        id: postId,
-        likedUserIds: result.likedUserIds,
-        likesCount: result.likesCount,
-        ...(postFallback?.createdAt ? { createdAt: postFallback.createdAt } : {})
-      }, { merge: true });
-    } catch (err) {
-      console.warn('Notice: Firestore like sync:', err);
-    }
-  }
-
   bumpPostMutationEpoch();
   return result;
 }
@@ -358,14 +234,6 @@ export async function toggleRemotePostLike(
 export async function deleteRemotePost(postId: string, requesterUserId?: string): Promise<void> {
   deletedPostIds.add(postId);
   bumpPostMutationEpoch();
-
-  if (isFirebaseReady()) {
-    try {
-      await deleteDoc(doc(db, 'posts', postId));
-    } catch (err) {
-      console.warn('Notice: Firestore delete post:', err);
-    }
-  }
 
   try {
     const qs = requesterUserId ? `?requesterUserId=${encodeURIComponent(requesterUserId)}` : '';
@@ -386,35 +254,6 @@ export async function syncRemoteAuthorProfile(params: {
 }): Promise<void> {
   bumpPostMutationEpoch();
 
-  if (isFirebaseReady() && params.userId) {
-    try {
-      const snap = await getDocs(query(collection(db, 'posts'), where('userId', '==', params.userId)));
-      const cleanNew = (params.newUsername || '').replace(/^@/, '').toLowerCase().trim();
-      const updates: Promise<any>[] = [];
-      snap.forEach(d => {
-        const data = d.data() as Post;
-        const isMatch = Boolean(
-          params.userId && (data.userId === params.userId || data.author?.id === params.userId)
-        );
-        if (isMatch) {
-          updates.push(
-            updateDoc(doc(db, 'posts', d.id), {
-              author: {
-                ...(data.author || {}),
-                displayName: params.displayName || data.author?.displayName,
-                username: cleanNew || data.author?.username,
-                avatar: params.avatar || data.author?.avatar
-              }
-            }).catch(() => {})
-          );
-        }
-      });
-      await Promise.all(updates);
-    } catch (err) {
-      console.warn('Notice: Firestore author sync:', err);
-    }
-  }
-
   try {
     await fetch('/api/posts/sync-author', {
       method: 'POST',
@@ -432,43 +271,7 @@ export async function syncRemoteAuthorProfile(params: {
 export function subscribeToRemotePosts(
   onUpdate: (posts: Post[], isAuthoritative?: boolean) => void
 ): () => void {
-  let unsubFirestore: Unsubscribe | null = null;
-
-  if (isFirebaseReady()) {
-    try {
-      unsubFirestore = onSnapshot(collection(db, 'posts'), (snap) => {
-        if (!snap.empty) {
-          const list: Post[] = [];
-          snap.forEach(d => {
-            const item = d.data() as Post;
-            if (
-              item &&
-              item.id &&
-              !deletedPostIds.has(item.id) &&
-              (item.title || item.description || (Array.isArray(item.media) && item.media.length > 0))
-            ) {
-              list.push(item);
-            }
-          });
-          if (list.length > 0) {
-            list.sort((a, b) => {
-              const timeA = new Date(a.createdAt || 0).getTime() || 0;
-              const timeB = new Date(b.createdAt || 0).getTime() || 0;
-              if (timeB !== timeA) return timeB - timeA;
-              return String(b.id).localeCompare(String(a.id));
-            });
-            onUpdate(list, false);
-          }
-        }
-      }, (err) => {
-        console.warn('Firestore posts realtime subscription:', err);
-      });
-    } catch (err) {
-      console.warn('Failed to attach Firestore posts listener:', err);
-    }
-  }
-
-  // Periodic polling fallback for server API to keep different browsers in sync
+  // Periodic polling against Cloudflare-backed server API to keep browsers in sync
   // Guarded by postMutationEpoch so stale in-flight polls NEVER overwrite local optimistic changes
   let pollInFlight = false;
   const pollInterval = setInterval(() => {
@@ -499,7 +302,6 @@ export function subscribeToRemotePosts(
   }, 7000);
 
   return () => {
-    if (unsubFirestore) unsubFirestore();
     clearInterval(pollInterval);
   };
 }
@@ -547,27 +349,6 @@ function sanitizeProductReviews(p: Product): Product {
 }
 
 export async function fetchRemoteProductsWithStatus(): Promise<{ products: Product[]; authoritative: boolean }> {
-  let firestoreProducts: Product[] = [];
-  let firestoreOk = false;
-
-  if (isFirebaseReady()) {
-    try {
-      const snap = await getDocs(collection(db, 'products'));
-      firestoreOk = true;
-      if (!snap.empty) {
-        snap.forEach(d => {
-          const data = d.data() as Product;
-          if (data && data.id && !deletedProductIds.has(data.id)) {
-            firestoreProducts.push(sanitizeProductReviews(data));
-          }
-        });
-      }
-    } catch (err) {
-      console.warn('Notice: Firestore products fetch:', err);
-    }
-  }
-
-  // Fetch server products
   let serverProducts: Product[] = [];
   let serverOk = false;
   try {
@@ -587,11 +368,10 @@ export async function fetchRemoteProductsWithStatus(): Promise<{ products: Produ
 
   const prodMap = new Map<string, Product>();
   serverProducts.forEach(p => { if (p && p.id) prodMap.set(p.id, p); });
-  firestoreProducts.forEach(p => { if (p && p.id) prodMap.set(p.id, p); });
 
   return {
     products: Array.from(prodMap.values()),
-    authoritative: serverOk || firestoreOk
+    authoritative: serverOk
   };
 }
 
@@ -604,14 +384,7 @@ export async function saveRemoteProduct(product: Product): Promise<void> {
       body: JSON.stringify(product)
     });
     if (!res.ok) return;
-    const saved = await res.json().catch(() => null);
-    if (isFirebaseReady() && saved && saved.id === product.id) {
-      try {
-        await setDoc(doc(db, 'products', saved.id), saved, { merge: true });
-      } catch (err) {
-        console.warn('Notice: Firestore save product:', err);
-      }
-    }
+    await res.json().catch(() => null);
   } catch (err) {
     console.warn('Notice: Server save product:', err);
   }
@@ -620,14 +393,6 @@ export async function saveRemoteProduct(product: Product): Promise<void> {
 export async function deleteRemoteProduct(productId: string, requesterUserId?: string): Promise<void> {
   deletedProductIds.add(productId);
   bumpProductMutationEpoch();
-
-  if (isFirebaseReady()) {
-    try {
-      await deleteDoc(doc(db, 'products', productId));
-    } catch (err) {
-      console.warn('Notice: Firestore delete product:', err);
-    }
-  }
 
   try {
     const qs = requesterUserId ? `?requesterUserId=${encodeURIComponent(requesterUserId)}` : '';
@@ -650,26 +415,6 @@ export async function deleteRemoteReview(productId: string, reviewId: string, re
 }
 
 export function subscribeToRemoteProducts(onUpdate: (products: Product[], isAuthoritative?: boolean) => void): () => void {
-  let unsubFirestore: Unsubscribe | null = null;
-
-  if (isFirebaseReady()) {
-    try {
-      unsubFirestore = onSnapshot(collection(db, 'products'), (snap) => {
-        const list: Product[] = [];
-        snap.forEach(d => {
-          const item = d.data() as Product;
-          if (item && item.id && !deletedProductIds.has(item.id)) {
-            list.push(sanitizeProductReviews(item));
-          }
-        });
-        onUpdate(list, true);
-      }, (err) => {
-        console.warn('Firestore products realtime subscription:', err);
-      });
-    } catch (err) {
-      console.warn('Failed to attach Firestore products listener:', err);
-    }
-  }
 
   let pollInFlight = false;
   const pollInterval = setInterval(() => {
@@ -693,7 +438,6 @@ export function subscribeToRemoteProducts(onUpdate: (products: Product[], isAuth
   }, 7000);
 
   return () => {
-    if (unsubFirestore) unsubFirestore();
     clearInterval(pollInterval);
   };
 }
@@ -706,38 +450,6 @@ export async function fetchRemoteConversations(userId: string, username?: string
   if (!userId || userId === 'guest') return [];
 
   const cleanUser = (username || '').replace(/^@/, '').toLowerCase().trim();
-  let firestoreConvs: Conversation[] = [];
-
-  if (isFirebaseReady()) {
-    try {
-      // 1. Fetch conversations from Firestore
-      const snap = await getDocs(collection(db, 'conversations'));
-      if (!snap.empty) {
-        snap.forEach(d => {
-          const conv = d.data() as Conversation;
-          if (!conv || !conv.id) return;
-          const hiddenFor = Array.isArray(conv.hiddenForUserIds) ? conv.hiddenForUserIds : [];
-          const deletedFor = Array.isArray(conv.deletedParticipantIds) ? conv.deletedParticipantIds : [];
-          if (hiddenFor.includes(userId) || deletedFor.includes(userId)) return;
-          if (conv.creatorDeleted && (conv.creatorId === userId || (!conv.creatorId && conv.userId === userId))) return;
-          if (conv.participantDeleted && conv.participantId === userId) return;
-
-          const isMatch =
-            conv.userId === userId ||
-            conv.creatorId === userId ||
-            conv.participantId === userId;
-
-          if (isMatch) {
-            firestoreConvs.push(conv);
-          }
-        });
-      }
-    } catch (err) {
-      console.warn('Notice: Firestore conversations fetch:', err);
-    }
-  }
-
-  // 2. Fetch conversations from Server API
   let serverConvs: Conversation[] = [];
   try {
     const { ok, data } = await dedupedGetJson(
@@ -753,7 +465,6 @@ export async function fetchRemoteConversations(userId: string, username?: string
 
   const convMap = new Map<string, Conversation>();
   serverConvs.forEach(c => { if (c && c.id) convMap.set(c.id, c); });
-  firestoreConvs.forEach(c => { if (c && c.id) convMap.set(c.id, c); });
 
   return Array.from(convMap.values());
 }
@@ -769,14 +480,6 @@ export async function saveRemoteConversation(conv: Conversation): Promise<void> 
     ...conv,
     participants: participants.length > 0 ? participants : (conv.participants || [])
   };
-
-  if (isFirebaseReady()) {
-    try {
-      await setDoc(doc(db, 'conversations', cleanConv.id), cleanConv, { merge: true });
-    } catch (err) {
-      console.warn('Notice: Firestore save conversation:', err);
-    }
-  }
 
   try {
     await fetch('/api/conversations', {
@@ -809,51 +512,6 @@ export async function sendRemoteMessage(
   conversation?: Conversation,
   unreadCountById?: Record<string, number>
 ): Promise<{ ok: boolean; status: number; error?: string }> {
-  // 1. Firebase Firestore
-  if (isFirebaseReady()) {
-    try {
-      const convRef = doc(db, 'conversations', convId);
-      const txResult = await runTransaction(db, async (tx) => {
-        const docSnap = await tx.get(convRef);
-        if (docSnap.exists()) {
-          const data = docSnap.data() as Conversation;
-          if (data.creatorDeleted || data.participantDeleted || (Array.isArray(data.deletedParticipantIds) && data.deletedParticipantIds.length > 0)) {
-            return { blocked: true };
-          }
-          const currentMessages = Array.isArray(data.messages) ? data.messages : [];
-          if (message.id && currentMessages.some(m => m && m.id === message.id)) {
-            return { blocked: false };
-          }
-          const updatedMessages = [...currentMessages, message];
-          tx.update(convRef, {
-            messages: updatedMessages,
-            lastMessage: message.text || (message.media?.length ? 'ملف وسائط مرفق' : ''),
-            lastMessageTime: message.createdAt,
-            unreadCountBy: { ...(data.unreadCountBy || {}), ...unreadCountBy },
-            unreadCountById: { ...(data.unreadCountById || {}), ...unreadCountById }
-          });
-        } else if (conversation) {
-          tx.set(convRef, {
-            ...conversation,
-            id: convId,
-            messages: [message],
-            lastMessage: message.text || (message.media?.length ? 'ملف وسائط مرفق' : ''),
-            lastMessageTime: message.createdAt,
-            unreadCountBy: unreadCountBy || {},
-            unreadCountById: unreadCountById || {}
-          });
-        }
-        return { blocked: false };
-      });
-      if (txResult?.blocked) {
-        return { ok: false, status: 403, error: 'CONVERSATION_PARTICIPANT_DELETED' };
-      }
-    } catch (err) {
-      console.warn('Notice: Firestore send message:', err);
-    }
-  }
-
-  // 2. Server API
   try {
     const res = await fetch(`/api/conversations/${convId}/messages`, {
       method: 'POST',
@@ -878,65 +536,6 @@ export async function markRemoteConversationRead(convId: string, username: strin
   const cleanU = (username || '').toLowerCase().trim().replace(/^@+/, '');
   const cleanId = (userId || '').trim();
   if (!cleanU && !cleanId) return;
-  const nowIso = new Date().toISOString();
-
-  if (isFirebaseReady()) {
-    try {
-      const convRef = doc(db, 'conversations', convId);
-      await runTransaction(db, async (tx) => {
-        const snap = await tx.get(convRef);
-        if (!snap.exists()) return;
-        const data = snap.data() as Conversation;
-        const unreadBy = { ...(data.unreadCountBy || {}) };
-        const unreadById = { ...(data.unreadCountById || {}) };
-        const lastReadAtBy = { ...(data.lastReadAtBy || {}) };
-        const lastReadAtById = { ...(data.lastReadAtById || {}) };
-        const hasDeleted = Boolean(data.creatorDeleted || data.participantDeleted || (data.deletedParticipantIds && data.deletedParticipantIds.length > 0));
-        let changed = false;
-
-        if (cleanId) {
-          if ((unreadById[cleanId] || 0) > 0) changed = true;
-          unreadById[cleanId] = 0;
-          lastReadAtById[cleanId] = nowIso;
-        }
-        if (cleanU && !hasDeleted) {
-          if ((unreadBy[cleanU] || 0) > 0) changed = true;
-          unreadBy[cleanU] = 0;
-          lastReadAtBy[cleanU] = nowIso;
-        }
-
-        const msgs = Array.isArray(data.messages) ? data.messages.map(m => {
-          const next = { ...m };
-          if (cleanId) {
-            const ids = Array.isArray(m.readByIds) ? m.readByIds : [];
-            if (!ids.includes(cleanId)) {
-              next.readByIds = [...ids, cleanId];
-              changed = true;
-            }
-          }
-          if (cleanU && !hasDeleted) {
-            const r = Array.isArray(m.readBy) ? m.readBy : [];
-            if (!r.includes(cleanU)) {
-              next.readBy = [...r, cleanU];
-              changed = true;
-            }
-          }
-          return next;
-        }) : [];
-
-        if (!changed && (data.unreadCount || 0) === 0) return;
-
-        tx.update(convRef, {
-          unreadCount: 0,
-          unreadCountBy: unreadBy,
-          unreadCountById: unreadById,
-          lastReadAtBy,
-          lastReadAtById,
-          messages: msgs
-        });
-      });
-    } catch (err) {}
-  }
 
   try {
     await fetch(`/api/conversations/${convId}/read`, {
@@ -961,25 +560,6 @@ export async function markRemoteConversationUnread(
   const cleanId = (userId || '').trim();
   if (!cleanU && !cleanId) return;
 
-  if (isFirebaseReady()) {
-    try {
-      const convRef = doc(db, 'conversations', convId);
-      await runTransaction(db, async (tx) => {
-        const snap = await tx.get(convRef);
-        if (!snap.exists()) return;
-        const data = snap.data() as Conversation;
-        const unreadById = cleanId ? { ...(data.unreadCountById || {}), [cleanId]: unreadCount } : (data.unreadCountById || {});
-        const hasDeleted = Boolean(data.creatorDeleted || data.participantDeleted || (data.deletedParticipantIds && data.deletedParticipantIds.length > 0));
-        const unreadBy = (cleanU && !hasDeleted) ? { ...(data.unreadCountBy || {}), [cleanU]: unreadCount } : (data.unreadCountBy || {});
-        tx.update(convRef, {
-          unreadCount,
-          unreadCountBy: unreadBy,
-          unreadCountById: unreadById
-        });
-      });
-    } catch {}
-  }
-
   try {
     await fetch(`/api/conversations/${convId}/unread`, {
       method: 'PUT',
@@ -995,11 +575,6 @@ export async function markRemoteConversationUnread(
 
 export async function deleteRemoteConversation(convId: string, userId?: string): Promise<void> {
   const cleanId = (userId || '').trim();
-  if (isFirebaseReady() && !cleanId) {
-    try {
-      await deleteDoc(doc(db, 'conversations', convId));
-    } catch (err) {}
-  }
 
   try {
     const qs = cleanId ? `?userId=${encodeURIComponent(cleanId)}` : '';
@@ -1015,40 +590,6 @@ export function subscribeToRemoteConversations(
   if (!userId || userId === 'guest') return () => {};
 
   const cleanUser = (username || '').replace(/^@/, '').toLowerCase().trim();
-  let unsubFirestore: Unsubscribe | null = null;
-
-  if (isFirebaseReady()) {
-    try {
-      unsubFirestore = onSnapshot(collection(db, 'conversations'), (snap) => {
-        if (!snap.empty) {
-          const list: Conversation[] = [];
-          snap.forEach(d => {
-            const conv = d.data() as Conversation;
-            if (!conv || !conv.id) return;
-            const hiddenFor = Array.isArray(conv.hiddenForUserIds) ? conv.hiddenForUserIds : [];
-            const deletedFor = Array.isArray(conv.deletedParticipantIds) ? conv.deletedParticipantIds : [];
-            if (hiddenFor.includes(userId) || deletedFor.includes(userId)) return;
-            if (conv.creatorDeleted && (conv.creatorId === userId || (!conv.creatorId && conv.userId === userId))) return;
-            if (conv.participantDeleted && conv.participantId === userId) return;
-
-            const isMatch =
-              conv.userId === userId ||
-              conv.creatorId === userId ||
-              conv.participantId === userId;
-
-            if (isMatch) {
-              list.push(conv);
-            }
-          });
-          onUpdate(list);
-        }
-      }, (err) => {
-        console.warn('Firestore conversations realtime listener error:', err);
-      });
-    } catch (err) {
-      console.warn('Failed to attach Firestore conversations listener:', err);
-    }
-  }
 
   let pollInFlight = false;
   let queuedRefresh = false;
@@ -1101,7 +642,6 @@ export function subscribeToRemoteConversations(
   return () => {
     active = false;
     if (debounceTimer) clearTimeout(debounceTimer);
-    if (unsubFirestore) unsubFirestore();
     clearInterval(pollInterval);
     window.removeEventListener('socialcart_conversation_updated', handleLocalUpdate);
   };
@@ -1111,33 +651,8 @@ export function subscribeToRemoteConversations(
 // 4. ORDERS PERSISTENCE
 // ==========================================
 
-export async function fetchRemoteOrders(userId: string, email?: string): Promise<Order[]> {
+export async function fetchRemoteOrders(userId: string, _email?: string): Promise<Order[]> {
   if (!userId || userId === 'guest') return [];
-
-  let firestoreOrders: Order[] = [];
-  if (isFirebaseReady()) {
-    try {
-      const [buyerSnap, sellerSnap] = await Promise.all([
-        getDocs(query(collection(db, 'orders'), where('buyerId', '==', userId))),
-        getDocs(query(collection(db, 'orders'), where('sellerId', '==', userId)))
-      ]);
-      const seen = new Set<string>();
-      buyerSnap.forEach(d => {
-        const o = d.data() as Order;
-        if (o && o.id && !o.buyerDeleted && !seen.has(o.id)) {
-          seen.add(o.id);
-          firestoreOrders.push(o);
-        }
-      });
-      sellerSnap.forEach(d => {
-        const o = d.data() as Order;
-        if (o && o.id && !o.sellerDeleted && !seen.has(o.id)) {
-          seen.add(o.id);
-          firestoreOrders.push(o);
-        }
-      });
-    } catch (err) {}
-  }
 
   let serverOrders: Order[] = [];
   try {
@@ -1147,49 +662,30 @@ export async function fetchRemoteOrders(userId: string, email?: string): Promise
 
   const orderMap = new Map<string, Order>();
   serverOrders.forEach(o => { if (o && o.id) orderMap.set(o.id, o); });
-  firestoreOrders.forEach(o => { if (o && o.id) orderMap.set(o.id, o); });
 
   return Array.from(orderMap.values());
 }
 
 export async function saveRemoteOrder(order: Order): Promise<void> {
   try {
-    const res = await fetch('/api/orders', {
+    await fetch('/api/orders', {
       method: 'POST',
       credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(order)
     });
-    if (!res.ok) return;
-    if (isFirebaseReady()) {
-      try {
-        await setDoc(doc(db, 'orders', order.id), order, { merge: true });
-      } catch (err) {}
-    }
   } catch (err) {}
 }
 
 export async function saveRemoteOrdersBatch(orders: Order[]): Promise<void> {
   if (!Array.isArray(orders) || orders.length === 0) return;
   try {
-    const res = await fetch('/api/orders', {
+    await fetch('/api/orders', {
       method: 'POST',
       credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(orders)
     });
-    if (!res.ok) return;
-    const saved = await res.json().catch(() => null);
-    const savedOrders: Order[] = Array.isArray(saved)
-      ? saved
-      : (Array.isArray(saved?.orders) ? saved.orders : orders);
-    if (isFirebaseReady() && savedOrders.length > 0) {
-      await Promise.allSettled(
-        savedOrders
-          .filter(o => o && o.id)
-          .map(o => setDoc(doc(db, 'orders', o.id), o, { merge: true }).catch(() => {}))
-      );
-    }
   } catch (err) {}
 }
 
@@ -1200,17 +696,6 @@ export async function saveRemoteOrdersBatch(orders: Order[]): Promise<void> {
 export async function fetchRemoteUser(identifier: string): Promise<User | null> {
   if (!identifier) return null;
   const rawId = identifier.trim();
-
-  if (isFirebaseReady()) {
-    try {
-      const userDoc = await getDoc(doc(db, 'users', rawId));
-      if (userDoc.exists()) {
-        const data = { ...(userDoc.data() as User) };
-        delete data.password;
-        return data;
-      }
-    } catch (err) {}
-  }
 
   try {
     const { ok, data } = await dedupedGetJson(`/api/users/${encodeURIComponent(rawId)}`, {
@@ -1259,15 +744,6 @@ export async function saveRemoteUser(user: User, signal?: AbortSignal): Promise<
       }
     } catch (err) {}
 
-    const firestoreId = resolvedUser?.id;
-    if (isFirebaseReady() && firestoreId) {
-      try {
-        const firestorePayload: Partial<User> = { ...safeUser, ...resolvedUser, id: firestoreId };
-        delete firestorePayload.password;
-        await setDoc(doc(db, 'users', firestoreId), firestorePayload, { merge: true });
-      } catch (err) {}
-    }
-
     return resolvedUser;
   };
 
@@ -1283,15 +759,8 @@ export async function saveRemoteUser(user: User, signal?: AbortSignal): Promise<
   return promise;
 }
 
-export async function deleteRemoteUser(userId: string): Promise<void> {
-  if (!userId) return;
-  if (isFirebaseReady()) {
-    try {
-      await deleteDoc(doc(db, 'users', userId));
-    } catch (err) {
-      console.warn('Firestore delete user document notice:', err);
-    }
-  }
+export async function deleteRemoteUser(_userId: string): Promise<void> {
+  // User deletion and revocation are executed atomically on the Cloudflare-backed server API.
 }
 
 // ==========================================

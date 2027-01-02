@@ -17,6 +17,14 @@ import {
   stripSearchPrefix,
   matchesOrderStatusQuery
 } from "./serverPagination";
+import {
+  initCloudflareAdapter,
+  isCloudflareConfigured,
+  getCloudflareStatus,
+  scheduleCloudflareKvMirror,
+  hydrateFilesFromCloudflareKv,
+  initCloudflareD1Schema
+} from "./serverCloudflare";
 
 dotenv.config();
 
@@ -259,13 +267,13 @@ app.use((req, res, next) => {
   } else if (process.env.NODE_ENV === "production") {
     res.setHeader(
       "Content-Security-Policy",
-      "default-src 'self'; script-src 'self' https://challenges.cloudflare.com https://apis.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' https: data: blob:; media-src 'self' https: data: blob:; connect-src 'self' https: wss:; frame-src 'self' https://challenges.cloudflare.com https://*.firebaseapp.com https://js.stripe.com; object-src 'none'; base-uri 'self'"
+      "default-src 'self'; script-src 'self' https://challenges.cloudflare.com https://accounts.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' https: data: blob:; media-src 'self' https: data: blob:; connect-src 'self' https: wss:; frame-src 'self' https://challenges.cloudflare.com https://accounts.google.com https://js.stripe.com; object-src 'none'; base-uri 'self'"
     );
   } else {
     // Dev HTML: still emit strict CSP header while keeping Turnstile origin explicit
     res.setHeader(
       "Content-Security-Policy",
-      "default-src 'self' 'unsafe-inline' https: data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://challenges.cloudflare.com https://apis.google.com; frame-src 'self' https://challenges.cloudflare.com https://*.firebaseapp.com https://js.stripe.com; connect-src 'self' https: http: ws: wss:; img-src 'self' https: data: blob:; object-src 'none'; base-uri 'self'"
+      "default-src 'self' 'unsafe-inline' https: data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://challenges.cloudflare.com https://accounts.google.com; frame-src 'self' https://challenges.cloudflare.com https://accounts.google.com https://js.stripe.com; connect-src 'self' https: http: ws: wss:; img-src 'self' https: data: blob:; object-src 'none'; base-uri 'self'"
     );
   }
 
@@ -614,6 +622,7 @@ try {
 } catch (dirErr) {
   console.warn("Notice: Persistent data directory initialization bypassed:", dirErr);
 }
+initCloudflareAdapter({ dataDir: DATA_DIR });
 
 const POSTS_FILE = path.join(DATA_DIR, "posts.json");
 const PRODUCTS_FILE = path.join(DATA_DIR, "products.json");
@@ -687,10 +696,13 @@ function writeJsonFile<T>(filePath: string, data: T): boolean {
     const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}.tmp`;
     fs.writeFileSync(tmpPath, serialized, "utf8");
     fs.renameSync(tmpPath, filePath);
+    scheduleCloudflareKvMirror(filePath, serialized);
     return true;
   } catch (err) {
     try {
-      fs.writeFileSync(filePath, JSON.stringify(data, null, 2), "utf8");
+      const serialized = JSON.stringify(data, null, 2);
+      fs.writeFileSync(filePath, serialized, "utf8");
+      scheduleCloudflareKvMirror(filePath, serialized);
       return true;
     } catch (err2) {
       console.warn(`Warning writing ${filePath}:`, err2);
@@ -995,8 +1007,33 @@ app.get(["/api/health", "/health"], (_req, res) => {
       stripe: Boolean(process.env.STRIPE_SECRET_KEY),
       gmail: Boolean(user && pass),
       virustotal: Boolean(process.env.VIRUSTOTAL_API_KEY),
-      firebase: Boolean(process.env.VITE_FIREBASE_PROJECT_ID)
+      cloudflare: isCloudflareConfigured()
     }
+  });
+});
+
+// Safe Cloudflare storage provider status (never leaks tokens or account/namespace IDs)
+app.get(["/api/cloudflare/status", "/cloudflare/status"], (_req, res) => {
+  res.json(getCloudflareStatus());
+});
+
+// Retired Firebase config route (redirects developers/clients to Cloudflare KV/D1)
+app.get(["/api/config/firebase", "/config/firebase"], (_req, res) => {
+  res.json({
+    retired: true,
+    deprecated: true,
+    provider: "cloudflare",
+    message: "تم إيقاف Firebase والانتقال إلى Cloudflare KV/D1."
+  });
+});
+
+// Public Google OAuth status endpoint (non-secret public client ID only)
+app.get(["/api/auth/google/status", "/auth/google/status"], (_req, res) => {
+  const clientId = String(process.env.GOOGLE_CLIENT_ID || "").trim();
+  res.json({
+    configured: Boolean(clientId),
+    provider: "cloudflare",
+    clientId: clientId || null
   });
 });
 
@@ -4221,8 +4258,17 @@ async function startServer() {
     });
   }
 
+  if (isCloudflareConfigured()) {
+    hydrateFilesFromCloudflareKv(DATA_DIR).catch((err) => {
+      console.warn("Cloudflare KV initial hydration notice:", err?.message || err);
+    });
+    initCloudflareD1Schema().catch((err) => {
+      console.warn("Cloudflare D1 schema initialization notice:", err?.message || err);
+    });
+  }
+
   app.listen(PORT, "0.0.0.0", () => {
-    console.log(`Server running on port ${PORT} (http://0.0.0.0:${PORT})`);
+    console.log(`Server running on port ${PORT} (http://0.0.0.0:${PORT}) — storage: ${getCloudflareStatus().mode}`);
   });
 }
 
