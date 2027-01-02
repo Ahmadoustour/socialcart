@@ -97,10 +97,16 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const handleGoogleCredentialRef = useRef<(credential: string, totpOverride?: string) => Promise<void>>(async () => {});
   const handshakeCacheRef = useRef<{ token: string; fetchedAt: number } | null>(null);
   const availabilityCacheRef = useRef<Map<string, boolean>>(new Map());
-  const [googleConfig, setGoogleConfig] = useState<{ loaded: boolean; configured: boolean; clientId: string | null }>({
+  const [googleConfig, setGoogleConfig] = useState<{
+    loaded: boolean;
+    configured: boolean;
+    clientId: string | null;
+    statusError: string | null;
+  }>({
     loaded: false,
     configured: false,
-    clientId: null
+    clientId: null,
+    statusError: null
   });
   const [googleScriptReady, setGoogleScriptReady] = useState(false);
   const [googleScriptFailed, setGoogleScriptFailed] = useState(false);
@@ -203,15 +209,34 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     let cancelled = false;
     fetch('/api/auth/google/status', { credentials: 'include' })
       .then(async (res) => {
-        const data = res.ok ? await res.json().catch(() => null) : null;
         if (cancelled) return;
-        const configured = Boolean(data?.configured && typeof data?.clientId === 'string' && data.clientId.trim());
+        if (!res.ok) {
+          setGoogleConfig({
+            loaded: true,
+            configured: false,
+            clientId: null,
+            statusError: `HTTP_${res.status}`
+          });
+          return;
+        }
+        const data = await res.json().catch(() => null);
+        if (cancelled) return;
+        if (!data || typeof data !== 'object' || !('configured' in data)) {
+          setGoogleConfig({
+            loaded: true,
+            configured: false,
+            clientId: null,
+            statusError: 'INVALID_RESPONSE'
+          });
+          return;
+        }
+        const configured = Boolean(data.configured && typeof data.clientId === 'string' && data.clientId.trim());
         const clientId = configured ? String(data.clientId).trim() : null;
-        setGoogleConfig({ loaded: true, configured, clientId });
+        setGoogleConfig({ loaded: true, configured, clientId, statusError: null });
       })
       .catch(() => {
         if (!cancelled) {
-          setGoogleConfig({ loaded: true, configured: false, clientId: null });
+          setGoogleConfig({ loaded: true, configured: false, clientId: null, statusError: 'NETWORK_ERROR' });
         }
       });
     return () => {
@@ -634,6 +659,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     if (googleSignInRef.current || isSubmittingRef.current) return;
     setErrorMsg(null);
     setSuccessMsg(null);
+    if (googleConfig.statusError) {
+      setErrorMsg(
+        googleConfig.statusError === 'NETWORK_ERROR'
+          ? 'تعذر الاتصال بخادم تسجيل الدخول عبر Google. يرجى التحقق من الشبكة والمحاولة مجدداً.'
+          : `خادم المصادقة (/api/auth/google/status) غير متاح حالياً (${googleConfig.statusError}). تأكد من نشر التحديثات الأخيرة على Vercel.`
+      );
+      return;
+    }
     if (!googleConfig.configured) {
       setErrorMsg('لتفعيل تسجيل الدخول عبر Google يرجى إضافة GOOGLE_CLIENT_ID في إعدادات الخادم (Vercel أو Secrets).');
       return;
